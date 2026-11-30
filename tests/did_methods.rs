@@ -147,21 +147,6 @@ async fn did_web_url_and_peer_key_helpers() {
 }
 
 #[tokio::test]
-async fn did_peer_one_signature_header_verifies_offline() {
-    let dir = tempfile::tempdir().unwrap();
-    let sdk = build_client_sdk(&client_config(dir.path())).unwrap();
-    sdk.generate_did_peer(PeerNumalgo::One).unwrap();
-    let header = sdk
-        .build_did_signature_header("alice@example.com", "anchor:abc", "body", "rcpt")
-        .await
-        .unwrap();
-    let result = sdk
-        .verify_did_signature_header(&header, "alice@example.com", "body", "rcpt")
-        .unwrap();
-    assert!(result.verified, "reason: {:?}", result.reason);
-}
-
-#[tokio::test]
 async fn server_dev_file_signer_can_sign() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = server_config(dir.path(), "did:web:issuer.example.com");

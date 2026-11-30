@@ -273,40 +273,6 @@ impl DidSdk {
         })
     }
 
-    /// 构造 DID-Signature header。
-    fn build_did_signature_header<'py>(
-        &self,
-        py: Python<'py>,
-        from_: String,
-        anchor_id: String,
-        body_hash: String,
-        rcpt_hash: String,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            inner
-                .build_did_signature_header(&from_, &anchor_id, &body_hash, &rcpt_hash)
-                .await
-                .map_err(to_pyerr)
-        })
-    }
-
-    /// 验证 DID-Signature header。
-    fn verify_did_signature_header(
-        &self,
-        py: Python<'_>,
-        header: &str,
-        from_: &str,
-        body_hash: &str,
-        rcpt_hash: &str,
-    ) -> PyResult<Py<PyAny>> {
-        let result = self
-            .inner
-            .verify_did_signature_header(header, from_, body_hash, rcpt_hash)
-            .map_err(to_pyerr)?;
-        to_py_object(py, &result)
-    }
-
     /// 签发授权签名（返回 bytes）。
     fn sign_issue_authorization<'py>(
         &self,
@@ -329,24 +295,6 @@ impl DidSdk {
     /// 解析后的配置。
     fn resolved_config(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         to_py_object(py, &self.config)
-    }
-
-    #[staticmethod]
-    fn did_signature_v1_bytes(
-        py: Python<'_>,
-        did: &str,
-        from_: &str,
-        timestamp: u64,
-        anchor_ref: &str,
-        body_hash: &str,
-        rcpt_hash: &str,
-    ) -> Py<PyBytes> {
-        bytes(
-            py,
-            keyvault_core::signing_input::did_signature_v1(
-                did, from_, timestamp, anchor_ref, body_hash, rcpt_hash,
-            ),
-        )
     }
 
     #[staticmethod]

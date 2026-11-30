@@ -536,35 +536,6 @@ impl DidSdk {
     }
 
     #[napi]
-    pub async fn build_did_signature_header(
-        &self,
-        from: String,
-        anchor_id: String,
-        body_hash: String,
-        rcpt_hash: String,
-    ) -> napi::Result<String> {
-        self.inner
-            .build_did_signature_header(&from, &anchor_id, &body_hash, &rcpt_hash)
-            .await
-            .map_err(to_napi_err)
-    }
-
-    #[napi]
-    pub fn verify_did_signature_header(
-        &self,
-        header: String,
-        from: String,
-        body_hash: String,
-        rcpt_hash: String,
-    ) -> napi::Result<serde_json::Value> {
-        let result = self
-            .inner
-            .verify_did_signature_header(&header, &from, &body_hash, &rcpt_hash)
-            .map_err(to_napi_err)?;
-        to_json(&result)
-    }
-
-    #[napi]
     pub async fn sign_issue_authorization(
         &self,
         subject_did: String,
@@ -664,25 +635,6 @@ impl DidSdk {
     #[napi]
     pub fn resolved_config(&self) -> napi::Result<serde_json::Value> {
         to_json(&self.config)
-    }
-
-    #[napi(js_name = "didSignatureV1Bytes")]
-    pub fn did_signature_v1_bytes(
-        did: String,
-        from: String,
-        timestamp: u32,
-        anchor_ref: String,
-        body_hash: String,
-        rcpt_hash: String,
-    ) -> Buffer {
-        Buffer::from(keyvault_core::signing_input::did_signature_v1(
-            &did,
-            &from,
-            u64::from(timestamp),
-            &anchor_ref,
-            &body_hash,
-            &rcpt_hash,
-        ))
     }
 
     #[napi(js_name = "issuedVcV1Bytes")]

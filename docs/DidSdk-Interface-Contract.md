@@ -163,13 +163,6 @@ impl DidSdk<Client> {
         &self, claims: serde_json::Value, disclosable: &[String],
     ) -> Result<(VerifiableCredential, Vec<Disclosure>), DidSdkError>;
 
-    pub async fn build_did_signature_header(
-        &self, from: &str, anchor_id: &str, body_hash: &str, rcpt_hash: &str,
-    ) -> Result<String, DidSdkError>;
-    pub fn verify_did_signature_header(
-        &self, header: &str, from: &str, body_hash: &str, rcpt_hash: &str,
-    ) -> Result<VerifyResult, DidSdkError>;
-
     pub async fn sign_issue_authorization(
         &self, subject_did: &str, vc_type: &str, vc_hash: &str, timestamp: u64,
     ) -> Result<IssueAuthorizationSignature, DidSdkError>;

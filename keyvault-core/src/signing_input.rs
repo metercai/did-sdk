@@ -3,31 +3,6 @@
 //! 三语言共享 `tests/vectors/signing_vectors.json` 作为唯一事实源；
 //! 行序、分隔符与是否带尾随换行都必须逐字节一致。
 
-/// 构造 `DID-Signature-v1` 的待签名字节。
-///
-/// 格式：
-/// ```text
-/// DID-Signature-v1
-/// {did}
-/// {from}
-/// {timestamp}
-/// {anchor_ref}
-/// {body_hash}
-/// {rcpt_hash}
-/// ```
-/// 行之间用 `\n` 分隔，**末尾不带换行**。
-pub fn did_signature_v1(
-    did: &str,
-    from: &str,
-    timestamp: u64,
-    anchor_ref: &str,
-    body_hash: &str,
-    rcpt_hash: &str,
-) -> Vec<u8> {
-    format!("DID-Signature-v1\n{did}\n{from}\n{timestamp}\n{anchor_ref}\n{body_hash}\n{rcpt_hash}")
-        .into_bytes()
-}
-
 /// 构造 `IssuedVc-v1` 的待签名字节。
 ///
 /// 格式：
@@ -193,13 +168,6 @@ pub fn delegation_authorization_v1(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-
-    #[test]
-    fn no_trailing_newline() {
-        let bytes = did_signature_v1("d", "f", 1, "a", "b", "c");
-        assert!(!bytes.ends_with(b"\n"));
-        assert_eq!(String::from_utf8(bytes).unwrap().lines().count(), 7);
-    }
 
     #[test]
     fn governance_inputs_have_stable_layout() {

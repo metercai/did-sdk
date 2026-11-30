@@ -297,19 +297,6 @@ pub enum IntegrityStatus {
     Unknown,
 }
 
-/// DID-Signature 验证结果。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct VerifyResult {
-    /// 是否通过。
-    pub verified: bool,
-    /// 完整性。
-    pub integrity: IntegrityStatus,
-    /// 地址状态。
-    pub address: AddressStatus,
-    /// 失败原因。
-    pub reason: Option<String>,
-}
-
 /// VC 验证结果。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VcVerificationResult {

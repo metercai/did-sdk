@@ -24,21 +24,6 @@ afterAll(() => {
 });
 
 describe("golden vectors", () => {
-  test("did_signature_v1", () => {
-    for (const vector of VECTORS.did_signature_v1) {
-      const input = vector.input;
-      const output = DidSdk.didSignatureV1Bytes(
-        input.did,
-        input.from,
-        input.timestamp,
-        input.anchor_ref,
-        input.body_hash,
-        input.rcpt_hash
-      );
-      expect(output.toString("utf8")).toBe(vector.expected_bytes_utf8);
-    }
-  });
-
   test("issued_vc_v1", () => {
     for (const vector of VECTORS.issued_vc_v1) {
       const input = vector.input;

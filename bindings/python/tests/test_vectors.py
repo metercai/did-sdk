@@ -14,20 +14,6 @@ VECTORS = json.loads(
 )
 
 
-def test_did_signature_v1_bytes():
-    for case in VECTORS["did_signature_v1"]:
-        data = case["input"]
-        out = DidSdk.did_signature_v1_bytes(
-            did=data["did"],
-            from_=data["from"],
-            timestamp=data["timestamp"],
-            anchor_ref=data["anchor_ref"],
-            body_hash=data["body_hash"],
-            rcpt_hash=data["rcpt_hash"],
-        )
-        assert out.decode() == case["expected_bytes_utf8"]
-
-
 def test_issued_vc_v1_bytes():
     for case in VECTORS["issued_vc_v1"]:
         data = case["input"]
@@ -152,14 +138,6 @@ def test_async_roundtrip():
             vp = await sdk.build_vp([vc], "challenge-1", "example.com")
             assert vp["holder"] == record["did"]
             assert vp["proof"]["jws"]
-
-            header = await sdk.build_did_signature_header(
-                "alice@example.com", "anchor:abc", "body-hash", "rcpt-hash"
-            )
-            result = sdk.verify_did_signature_header(
-                header, "alice@example.com", "body-hash", "rcpt-hash"
-            )
-            assert result["verified"] is True
 
             auth = await sdk.sign_issue_authorization(
                 record["did"], "TestCredential", "vc-hash", 1700000000

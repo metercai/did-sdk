@@ -180,19 +180,6 @@ async fn vault_user_rejected_maps_to_did_sdk_error() {
 }
 
 #[tokio::test]
-async fn handler_rejection_propagates() {
-    let dir = tempfile::tempdir().unwrap();
-    let sdk = build_client_sdk(&config(dir.path())).unwrap();
-    sdk.set_request_handler(Arc::new(RejectingHandler));
-    sdk.generate_did_key().unwrap();
-    let error = sdk
-        .build_did_signature_header("alice@example.com", "anchor:abc", "body", "rcpt")
-        .await
-        .unwrap_err();
-    assert!(matches!(error, DidSdkError::UserRejected));
-}
-
-#[tokio::test]
 async fn handler_rejection_propagates_for_vp_and_authorization() {
     let dir = tempfile::tempdir().unwrap();
     let sdk = build_client_sdk(&config(dir.path())).unwrap();
@@ -230,12 +217,6 @@ async fn mock_auto_reject_blocks_all_signing_paths() {
 
     assert!(matches!(
         sdk.issue_self_asserted_vc(serde_json::json!({"name": "Alice"}))
-            .unwrap_err(),
-        DidSdkError::UserRejected
-    ));
-    assert!(matches!(
-        sdk.build_did_signature_header("alice@example.com", "a", "b", "c")
-            .await
             .unwrap_err(),
         DidSdkError::UserRejected
     ));

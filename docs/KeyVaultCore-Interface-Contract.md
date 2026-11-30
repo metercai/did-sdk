@@ -61,7 +61,7 @@ chain-owner-sdk ─┘    KeyVault trait + FileKeystore + namespace + signing_in
 |---|---|---|---|
 | `ChainAccount` | `chain-account/` | `Sr25519` only | chain account / extrinsic |
 | `ParticipantDid` | `participant-did/` | `Ed25519` only | server participant DID / VC / assertions |
-| `ClientDid` | `client-did/` | `Ed25519` only | client DID / DID-Signature / VP |
+| `ClientDid` | `client-did/` | `Ed25519` only | client DID / VP（邮件签名头已移出，见 §8） |
 
 Invalid namespace × algorithm combinations are rejected with `AlgorithmMismatch`.
 
@@ -314,12 +314,13 @@ model in `did-sdk`.
 
 ## 8. Signing Inputs
 
-`signing_input` is the **single implementation** of all protocol-level signing byte layouts.
+`signing_input` is the **single implementation** of the chain/DID protocol signing byte layouts it still ships.
+The mail layer (`DID-Signature` header and its six-field object) **was removed in 2026-12-01**: mail bytes belong to
+the consumer's protocol crate, which must rebuild the envelope anyway. Do not re-add it here.
 All functions return the exact bytes to sign; no trailing newline unless stated.
 
 | Function | Purpose | Layout summary |
 |---|---|---|
-| `did_signature_v1` | DID-Signature header | `DID-Signature-v1` + 6 lines |
 | `issued_vc_v1` | VC issuance | `IssuedVc-v1` + issuer/subject/type/hash |
 | `gateway_access_v1` | HTTP gateway auth | `GatewayAccess-v1` + DID/email/challenge |
 | `vp_v1` | ordinary VP | `VP-v1` + holder/challenge/domain/VC hashes |

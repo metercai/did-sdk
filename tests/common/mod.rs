@@ -35,29 +35,6 @@ pub async fn assert_roundtrip(sdk: &DidSdk<Client>) {
         &signature.0
     ));
 
-    let header = sdk
-        .build_did_signature_header(
-            "alice@example.com",
-            "anchor:abc",
-            "blake2b:1111",
-            "blake2b:2222",
-        )
-        .await
-        .expect("header");
-    let verified = sdk
-        .verify_did_signature_header(&header, "alice@example.com", "blake2b:1111", "blake2b:2222")
-        .expect("verify header");
-    assert!(verified.verified, "reason: {:?}", verified.reason);
-
-    let wrong_from = sdk
-        .verify_did_signature_header(&header, "bob@example.com", "blake2b:1111", "blake2b:2222")
-        .expect("verify wrong from");
-    assert!(!wrong_from.verified);
-    let malformed = sdk
-        .verify_did_signature_header("not-a-header", "alice@example.com", "b", "r")
-        .expect("verify malformed");
-    assert!(!malformed.verified);
-
     let vc = sdk
         .issue_self_asserted_vc(json!({"name": "Alice", "type": "TestCredential"}))
         .expect("issue vc");

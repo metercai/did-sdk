@@ -14,7 +14,6 @@ pub mod backend;
 mod centralized;
 mod core;
 pub mod did;
-mod did_signature;
 mod mock;
 mod storage;
 mod vc;
@@ -501,64 +500,6 @@ impl DidSdk<Client> {
         disclosable: &[String],
     ) -> Result<(VerifiableCredential, Vec<Disclosure>), DidSdkError> {
         self.issue_vc_local(claims, disclosable)
-    }
-
-    /// 构造 DID-Signature header。
-    pub async fn build_did_signature_header(
-        &self,
-        from: &str,
-        anchor_id: &str,
-        body_hash: &str,
-        rcpt_hash: &str,
-    ) -> Result<String, DidSdkError> {
-        self.backend.confirm_signing().await?;
-        self.core.confirm_challenge(anchor_id, from).await?;
-        let did = self.holder_did()?;
-        let key_id = self.active_key().await?;
-        let vault = self
-            .vault
-            .as_ref()
-            .ok_or_else(|| DidSdkError::Unsupported("no KeyVault".into()))?;
-        let timestamp = vc::now_ts();
-        let signing_input = keyvault_core::signing_input::did_signature_v1(
-            &did, from, timestamp, anchor_id, body_hash, rcpt_hash,
-        );
-        let signature = vault
-            .sign_checked(
-                &key_id,
-                &signing_input,
-                KeyNamespace::ClientDid,
-                KeyAlgorithm::Ed25519,
-            )
-            .await
-            .map_err(map_vault_err)?;
-        did_signature::encode_header(&did_signature::HeaderBody {
-            v: 1,
-            did,
-            from: from.to_string(),
-            timestamp,
-            anchor_ref: anchor_id.to_string(),
-            body_hash: body_hash.to_string(),
-            rcpt_hash: rcpt_hash.to_string(),
-            sig: bs58::encode(&signature.0).into_string(),
-        })
-    }
-
-    /// 校验 DID-Signature header。
-    pub fn verify_did_signature_header(
-        &self,
-        header: &str,
-        from: &str,
-        body_hash: &str,
-        rcpt_hash: &str,
-    ) -> Result<VerifyResult, DidSdkError> {
-        let docs = self
-            .docs
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Ok(did_signature::verify_header_with_docs(
-            header, from, body_hash, rcpt_hash, &docs,
-        ))
     }
 
     /// 签发发行授权签名（`IssuedVc-v1`）。

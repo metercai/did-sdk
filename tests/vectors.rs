@@ -15,24 +15,6 @@ fn hex_decode(value: &str) -> Vec<u8> {
 }
 
 #[test]
-fn did_signature_v1_bytes() {
-    let json = vectors();
-    for case in json["did_signature_v1"].as_array().expect("array") {
-        let input = &case["input"];
-        let bytes = keyvault_core::signing_input::did_signature_v1(
-            input["did"].as_str().unwrap(),
-            input["from"].as_str().unwrap(),
-            input["timestamp"].as_u64().unwrap(),
-            input["anchor_ref"].as_str().unwrap(),
-            input["body_hash"].as_str().unwrap(),
-            input["rcpt_hash"].as_str().unwrap(),
-        );
-        let expected = case["expected_bytes_utf8"].as_str().unwrap();
-        assert_eq!(String::from_utf8(bytes).unwrap(), expected);
-    }
-}
-
-#[test]
 fn issued_vc_v1_bytes() {
     let json = vectors();
     for case in json["issued_vc_v1"].as_array().expect("array") {

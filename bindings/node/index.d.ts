@@ -60,8 +60,6 @@ export declare class DidSdk {
   listVcs(): Promise<Array<any>>
   removeVc(anchorId: string): Promise<void>
   buildVp(vcs: Array<any>, challenge: string, domain: string): Promise<any>
-  buildDidSignatureHeader(from: string, anchorId: string, bodyHash: string, rcptHash: string): Promise<string>
-  verifyDidSignatureHeader(header: string, from: string, bodyHash: string, rcptHash: string): any
   signIssueAuthorization(subjectDid: string, vcType: string, vcHash: string, timestamp: number): Promise<Buffer>
   issueSelectiveVc(claims: any, disclosable: Array<string>): Promise<any>
   storeVcWithDisclosures(vc: any, disclosures: Array<any>): Promise<void>
@@ -69,7 +67,6 @@ export declare class DidSdk {
   listDisclosableAttributes(anchorId: string): Promise<Array<string>>
   buildVpSelective(requests: Array<any>, challenge: string, domain: string): Promise<any>
   resolvedConfig(): any
-  static didSignatureV1Bytes(did: string, from: string, timestamp: number, anchorRef: string, bodyHash: string, rcptHash: string): Buffer
   static issuedVcV1Bytes(issuerDid: string, subjectDid: string, vcType: string, vcHash: string): Buffer
   static vpV1Bytes(holder: string, challenge: string, domain: string, vcHashes: Array<string>): Buffer
   static gatewayAccessV1Bytes(did: string, agentEmail: string, challenge: string): Buffer

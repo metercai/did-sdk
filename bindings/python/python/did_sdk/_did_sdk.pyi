@@ -55,25 +55,10 @@ class DidSdk:
     async def build_vp(
         self, vcs: List[Any], challenge: str, domain: str
     ) -> Dict[str, Any]: ...
-    async def build_did_signature_header(
-        self, from_: str, anchor_id: str, body_hash: str, rcpt_hash: str
-    ) -> str: ...
-    def verify_did_signature_header(
-        self, header: str, from_: str, body_hash: str, rcpt_hash: str
-    ) -> Dict[str, Any]: ...
     async def sign_issue_authorization(
         self, subject_did: str, vc_type: str, vc_hash: str, timestamp: int
     ) -> bytes: ...
     def resolved_config(self) -> Dict[str, Any]: ...
-    @staticmethod
-    def did_signature_v1_bytes(
-        did: str,
-        from_: str,
-        timestamp: int,
-        anchor_ref: str,
-        body_hash: str,
-        rcpt_hash: str,
-    ) -> bytes: ...
     @staticmethod
     def issued_vc_v1_bytes(
         issuer_did: str, subject_did: str, vc_type: str, vc_hash: str
