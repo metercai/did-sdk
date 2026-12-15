@@ -2,11 +2,11 @@
 
 #![allow(dead_code)]
 
-use did_sdk::{Client, DidSdk, SigningContext};
+use did_sdk::{DidSdk, SigningContext};
 use serde_json::json;
 
 /// 对任意 Client SDK 跑同一组本地语义断言。
-pub async fn assert_roundtrip(sdk: &DidSdk<Client>) {
+pub async fn assert_roundtrip(sdk: &DidSdk) {
     let created = sdk.create_did().expect("create_did");
     assert!(created.did.starts_with("did:key:z"));
     assert_eq!(

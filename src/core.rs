@@ -7,14 +7,12 @@ use async_lock::RwLock;
 use keyvault_core::{KeyId, KeyVaultError};
 
 use crate::DidSdkError;
-use crate::server_request::{
-    ServerRequestHandler, approve_authorization, approve_signature, approve_vp,
-};
+use crate::server_request::{RequestHandler, approve_authorization, approve_signature, approve_vp};
 use crate::vc::VcStore;
 
 pub(crate) struct SdkCore {
     pub(crate) vcs: VcStore,
-    pub(crate) handler: StdRwLock<Option<Arc<dyn ServerRequestHandler>>>,
+    pub(crate) handler: StdRwLock<Option<Arc<dyn RequestHandler>>>,
     pub(crate) active_key: RwLock<Option<KeyId>>,
 }
 
@@ -30,7 +28,7 @@ impl SdkCore {
         })
     }
 
-    pub(crate) fn set_handler(&self, handler: Arc<dyn ServerRequestHandler>) {
+    pub(crate) fn set_handler(&self, handler: Arc<dyn RequestHandler>) {
         let mut guard = self
             .handler
             .write()
@@ -38,7 +36,7 @@ impl SdkCore {
         *guard = Some(handler);
     }
 
-    fn current_handler(&self) -> Option<Arc<dyn ServerRequestHandler>> {
+    fn current_handler(&self) -> Option<Arc<dyn RequestHandler>> {
         self.handler
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -90,34 +88,6 @@ impl SdkCore {
 /// async-lock + 同步文件 IO，因此可用。
 pub(crate) fn block_on_future<F: Future>(future: F) -> F::Output {
     futures::executor::block_on(future)
-}
-
-/// 同步桥接：用于 Centralized/Chain 后端。在 Tokio runtime 内调用时，切到
-/// 独立线程 + 独立 runtime，避免嵌套 runtime panic。
-pub(crate) fn block_on_backend<F, Fut, T>(make_future: F) -> Result<T, DidSdkError>
-where
-    F: FnOnce() -> Fut + Send,
-    Fut: Future<Output = Result<T, DidSdkError>> + Send,
-    T: Send,
-{
-    let run = || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| DidSdkError::BackendUnavailable(format!("build runtime: {error}")))?;
-        runtime.block_on(make_future())
-    };
-
-    if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::scope(|scope| {
-            scope
-                .spawn(run)
-                .join()
-                .map_err(|_| DidSdkError::BackendUnavailable("blocking bridge panicked".into()))?
-        })
-    } else {
-        run()
-    }
 }
 
 /// 把 `KeyVaultError` 映射为 `DidSdkError`。

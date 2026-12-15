@@ -1,12 +1,11 @@
 //! 最小可执行示例：生成 did:key、签一段字节、打印结果。
 
-use did_sdk::config::resolve_config;
-use did_sdk::{SigningContext, build_client_sdk};
+use did_sdk::{DidSdkConfig, SigningContext, build_did_sdk};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = resolve_config(Default::default())?;
-    let sdk = build_client_sdk(&config)?;
+    let config = DidSdkConfig::default();
+    let sdk = build_did_sdk(&config)?;
 
     let did = sdk.generate_did_key()?;
     let signature = sdk

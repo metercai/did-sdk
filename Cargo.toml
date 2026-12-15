@@ -11,7 +11,7 @@ readme = "README.md"
 [workspace]
 # resolver = "3" 启用 MSRV 感知解析。详见 docs/DidSdk-Interface-Contract.md。
 resolver = "3"
-members = [".", "keyvault-core", "bindings/python", "bindings/python-server", "bindings/node", "bindings/node-server", "crates/did-sdk-client", "crates/did-sdk-server"]
+members = [".", "keyvault-core", "bindings/python", "bindings/node"]
 default-members = [".", "keyvault-core"]
 
 [workspace.package]
@@ -53,11 +53,9 @@ tracing = "0.1"
 
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "fs", "time"] }
 # 关键：musl 静态下必须用 rustls（纯 Rust TLS），不能拉 OpenSSL/native-tls。
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 dirs = "6"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-wiremock = "0.6"
 tempfile = "3"
 criterion = { version = "0.5", features = ["html_reports"] }
 proptest = "1"
@@ -88,12 +86,10 @@ multibase = { workspace = true }
 bs58 = { workspace = true }
 secrecy = { workspace = true }
 tokio = { workspace = true }
-reqwest = { workspace = true }
 dirs = { workspace = true }
 hex = { workspace = true }
 
 [dev-dependencies]
-wiremock = { workspace = true }
 tempfile = { workspace = true }
 serial_test = { workspace = true }
 temp-env = "0.3"

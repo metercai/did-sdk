@@ -413,24 +413,6 @@ pub(crate) fn build_vc(
 }
 
 /// 组装 Server 模式的 VC（proof 外部注入）。
-pub(crate) fn assemble_vc(
-    issuer: &str,
-    claims: serde_json::Value,
-    subject: &str,
-    proof: Proof,
-) -> Result<VerifiableCredential, DidSdkError> {
-    if subject.is_empty() {
-        return Err(DidSdkError::InvalidArgument("empty VC subject".into()));
-    }
-    let mut vc = build_vc(issuer, claims, Some(proof));
-    if let Some(object) = vc.credential_subject.as_object_mut() {
-        object.insert("id".into(), serde_json::Value::String(subject.to_string()));
-    } else {
-        vc.credential_subject = serde_json::json!({ "id": subject });
-    }
-    Ok(vc)
-}
-
 /// VC 去掉 `proof`、保留 `anchor_id` 的 BLAKE2b-256（小写 hex，无前缀）。
 ///
 /// 用途：`IssuedVc-v1` 签名输入、VC 签发哈希。与 `chain-sdk`

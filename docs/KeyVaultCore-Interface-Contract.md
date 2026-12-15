@@ -3,8 +3,8 @@
 | Item | Value |
 |---|---|
 | Document | `keyvault-core` interface contract and implementation specification |
-| Package | `keyvault-core` v0.2.1 |
-| Status | Implemented; 28 tests passing; CI green |
+| Package | `keyvault-core` v0.3.0 |
+| Status | Implemented at did-sdk commit `c2c69ce`; v0.3.0 tag pending |
 | Audience | `did-sdk`, `chain-sdk`, `chain-owner-sdk`, binding maintainers |
 | Normative | This document is the single source of truth for the KeyVault contract. |
 
@@ -352,19 +352,21 @@ VP-SD-v1
 
 ## 9. SDK Integration
 
-### 9.1 `did-sdk<Client>`
+### 9.1 `did-sdk`（单一基础 SDK）
 
 - namespace: `client-did/`;
 - algorithm: `Ed25519`;
-- `sign_with_did_key` → `sign_checked(..., ClientDid, Ed25519)`;
-- uses `sd` and `vp_sd_v1` for selective disclosure;
+- `sign_with_did` / `sign_with_did_key` → `sign_checked(..., ClientDid, Ed25519)`;
+- uses `sd` and `vp_sd_v1` for selective disclosure and VC/VP verification;
 - never accesses chain keys.
 
-### 9.2 `did-sdk<Server>`
+### 9.2 `chain-sdk` 服务侧扩展
 
+- `did-sdk` 不再有 Server 模式；服务侧由 chain-sdk 作为 did-sdk 超集提供；
 - production: no `KeyVault`; external `Proof` injection;
 - development/test: optional `FileKeystore` with `participant-did/`;
-- `sign_with_participant_key` → `sign_checked(..., ParticipantDid, Ed25519)`.
+- `sign_with_participant_key` → `sign_checked(..., ParticipantDid, Ed25519)`
+  （chain-sdk 服务侧能力，不是 did-sdk API）。
 
 ### 9.3 `chain-sdk` / `chain-owner-sdk`
 

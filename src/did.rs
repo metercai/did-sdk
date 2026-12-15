@@ -1,4 +1,4 @@
-//! DID 方法与 DID 文档辅助（did:key / did:peer / did:web）。
+//! DID 方法与 DID 文档辅助（did:key / did:peer）。
 
 use std::collections::HashMap;
 
@@ -167,28 +167,6 @@ pub fn did_key_document_from_did(did: &str) -> Result<DidDocument, DidSdkError> 
     let pubkey = decode_did_key_pubkey(did)
         .map_err(|error| DidSdkError::DidResolutionFailed(error.to_string()))?;
     Ok(did_key_document(&pubkey))
-}
-
-/// 计算 did:web 的 HTTPS 文档 URL。
-pub fn did_web_url(did: &str) -> Result<String, DidSdkError> {
-    let rest = did
-        .strip_prefix("did:web:")
-        .ok_or_else(|| DidSdkError::DidResolutionFailed(format!("not a did:web: {did}")))?;
-    let mut parts = rest.split(':');
-    let host = parts
-        .next()
-        .ok_or_else(|| DidSdkError::DidResolutionFailed("empty did:web host".into()))?;
-    let host = percent_decode(host);
-    let path: Vec<String> = parts.map(percent_decode).collect();
-    if path.is_empty() {
-        Ok(format!("https://{host}/.well-known/did.json"))
-    } else {
-        Ok(format!("https://{host}/{}/did.json", path.join("/")))
-    }
-}
-
-fn percent_decode(value: &str) -> String {
-    value.replace("%3A", ":").replace("%3a", ":")
 }
 
 fn base64url_decode(value: &str) -> Result<Vec<u8>, DidSdkError> {

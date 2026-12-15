@@ -11,13 +11,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use did_sdk::server_request::{
-    AuthorizationResponse, ServerRequestHandler, SignatureResponse, VpResponse,
+    AuthorizationResponse, RequestHandler, SignatureResponse, VpResponse,
 };
 use did_sdk::{
-    Client, ClientConfig, DelegationAuthorization, DidSdk, DidSdkError, DidSdkMode, MockBackend,
-    PeerNumalgo, build_client_sdk, build_client_sdk_with_backend,
+    DelegationAuthorization, DidSdk, DidSdkConfig, DidSdkError, PeerNumalgo, build_did_sdk,
 };
-use keyvault_core::MemoryKeystore;
 use secrecy::SecretString;
 use serde_json::json;
 
@@ -25,24 +23,23 @@ const CHAIN_DID: &str = "did:web:identity.example.com:chain-owner";
 const CHAIN_OPERATOR: &str = "5GrwvaEF5zXb26Fz9rcQpDWSZ";
 const TIMESTAMP: u64 = 1_700_000_000;
 
-fn config(dir: &Path) -> ClientConfig {
-    let mut config = ClientConfig::default();
-    config.mode = DidSdkMode::Mock;
+fn config(dir: &Path) -> DidSdkConfig {
+    let mut config = DidSdkConfig::default();
     config.vc_storage_path = dir.join("vc");
     config.key_vault.scheme = "memory-keystore".into();
     config.resolved_password = Some(SecretString::from("test".to_string()));
     config
 }
 
-fn sdk(dir: &Path) -> Arc<DidSdk<Client>> {
-    build_client_sdk(&config(dir)).unwrap()
+fn sdk(dir: &Path) -> Arc<DidSdk> {
+    build_did_sdk(&config(dir)).unwrap()
 }
 
 /// 用户拒绝授权确认的 handler。
 struct RejectingHandler;
 
 #[async_trait]
-impl ServerRequestHandler for RejectingHandler {
+impl RequestHandler for RejectingHandler {
     async fn on_challenge(
         &self,
         _challenge: &str,
@@ -313,20 +310,6 @@ async fn user_rejection_propagates() {
     sdk.set_request_handler(Arc::new(RejectingHandler));
     sdk.generate_did_key().unwrap();
     let error = sdk
-        .sign_delegation_authorization("blake2b:abc", CHAIN_DID, CHAIN_OPERATOR, TIMESTAMP)
-        .await
-        .unwrap_err();
-    assert!(matches!(error, DidSdkError::UserRejected));
-
-    let dir = tempfile::tempdir().unwrap();
-    let rejecting = build_client_sdk_with_backend(
-        &config(dir.path()),
-        Arc::new(MockBackend::new().with_auto_reject()),
-        Arc::new(MemoryKeystore::new()),
-    )
-    .unwrap();
-    rejecting.generate_did_key().unwrap();
-    let error = rejecting
         .sign_delegation_authorization("blake2b:abc", CHAIN_DID, CHAIN_OPERATOR, TIMESTAMP)
         .await
         .unwrap_err();

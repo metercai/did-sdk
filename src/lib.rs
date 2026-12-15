@@ -1,8 +1,7 @@
-//! did-sdk: DID 方法 + VC 钱包统一能力层。
+//! did-sdk: 用户侧 DID/VC 基础 SDK。
 //!
-//! - `DidSdk<Client>`：客户端本地密钥、用户确认式签名；
-//! - `DidSdk<Server>`：服务端固定 did:web、外部注入 Proof、校验他人 VC；
-//! - 两种后端：Mock / Centralized（不承担链上查询）。
+//! - 单一 `DidSdk`：本地密钥、显式 DID 签名、VC 钱包与校验；
+//! - 非原生 DID 通过 `DidResolver` 注入。
 
 pub mod config;
 pub mod error;
@@ -10,89 +9,57 @@ pub mod sd;
 pub mod server_request;
 pub mod types;
 
-pub mod backend;
-mod centralized;
 mod core;
+pub mod crypto;
 pub mod did;
-mod mock;
+pub mod resolver;
 mod storage;
 mod vc;
 
 use std::collections::HashMap;
-use std::marker::PhantomData;
 use std::sync::{Arc, RwLock as StdRwLock};
 
 use keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault};
 
-use crate::backend::Backend;
-use crate::core::{SdkCore, block_on_backend, block_on_future, map_vault_err};
-use crate::server_request::ServerRequestHandler;
+use crate::core::{SdkCore, block_on_future, map_vault_err};
 
-pub use backend::Backend as BackendTrait;
-pub use centralized::CentralizedBackend;
 pub use config::{
-    ClientConfig, ConfigOverrides, DidSdkConfig, DidSdkMode, KeyVaultConfig, ServerConfig,
-    build_client_sdk, build_client_sdk_with_backend, build_server_sdk,
-    build_server_sdk_with_backend, resolve_config,
+    DidSdkConfig, KeyVaultConfig, build_did_sdk, build_did_sdk_with_vault,
+    build_did_sdk_with_vault_and_resolver,
 };
 pub use error::DidSdkError;
-pub use mock::{ConfirmPolicy, MockBackend};
+pub use keyvault_core;
+pub use resolver::DidResolver;
+pub use server_request::RequestHandler;
 pub use types::*;
 pub use vc::{anchor_payload_hash, vc_hash, vc_hash_without_proof};
 
-/// 运行模式标记 trait（Client / Server）。
-pub trait SdkMode: Send + Sync + 'static {
-    /// 是否为 Client 模式。
-    const IS_CLIENT: bool;
-}
-
-/// Client 运行模式。
-#[derive(Debug, Clone, Copy)]
-pub struct Client;
-
-/// Server 运行模式。
-#[derive(Debug, Clone, Copy)]
-pub struct Server;
-
-impl SdkMode for Client {
-    const IS_CLIENT: bool = true;
-}
-
-impl SdkMode for Server {
-    const IS_CLIENT: bool = false;
-}
-
-/// DID SDK。
-pub struct DidSdk<M: SdkMode> {
+/// Single user-side DID SDK.
+pub struct DidSdk {
     pub(crate) core: SdkCore,
-    pub(crate) backend: Arc<dyn Backend>,
     pub(crate) vault: Option<Arc<dyn KeyVault>>,
-    pub(crate) participant_did: Option<String>,
-    pub(crate) http: reqwest::Client,
+    pub(crate) resolver: Option<Arc<dyn DidResolver>>,
     pub(crate) docs: StdRwLock<HashMap<String, DidDocument>>,
     pub(crate) local_dids: StdRwLock<HashMap<String, DidRecord>>,
+    pub(crate) local_keys: StdRwLock<HashMap<String, LocalDid>>,
     pub(crate) active_did: StdRwLock<Option<String>>,
-    _mode: PhantomData<M>,
 }
 
-impl<M: SdkMode> DidSdk<M> {
+impl DidSdk {
     pub(crate) fn new(
-        backend: Arc<dyn Backend>,
         vault: Option<Arc<dyn KeyVault>>,
-        participant_did: Option<String>,
         vc_storage_path: std::path::PathBuf,
         vc_password: Option<secrecy::SecretString>,
+        resolver: Option<Arc<dyn DidResolver>>,
     ) -> Result<Self, DidSdkError> {
         Ok(Self {
             core: SdkCore::new(vc_storage_path, vc_password)?,
-            backend,
             vault,
-            participant_did,
-            http: reqwest::Client::new(),
+            resolver,
             docs: StdRwLock::new(HashMap::new()),
             local_dids: StdRwLock::new(HashMap::new()),
+            local_keys: StdRwLock::new(HashMap::new()),
             active_did: StdRwLock::new(None),
-            _mode: PhantomData,
         })
     }
 
@@ -113,9 +80,7 @@ impl<M: SdkMode> DidSdk<M> {
         if did.starts_with("did:peer:") {
             return Ok(Some(DidRecord::new(did.to_string(), DidMethod::Peer)));
         }
-        let backend = self.backend.clone();
-        let did = did.to_string();
-        block_on_backend(move || async move { backend.resolve_did(&did).await })
+        Ok(None)
     }
 
     /// 存储 VC。
@@ -183,7 +148,7 @@ impl<M: SdkMode> DidSdk<M> {
         self.core.vcs.remove(anchor_id)
     }
 
-    /// 构造 VP。Client 用 active key 签名；Server 无签名私钥，返回无 proof 的 VP。
+    /// 构造 VP；使用 active DID 的本地密钥签名。
     pub async fn build_vp(
         &self,
         vcs: Vec<VerifiableCredential>,
@@ -195,15 +160,10 @@ impl<M: SdkMode> DidSdk<M> {
         types.sort();
         types.dedup();
         self.core.confirm_vp(&types, challenge).await?;
-        self.backend.confirm_vp().await?;
         let signing_input = vc::vp_signing_input(&holder, challenge, domain, &vcs)?;
         let proof = if let Some(vault) = &self.vault {
             let key_id = self.active_key().await?;
-            let namespace = if M::IS_CLIENT {
-                KeyNamespace::ClientDid
-            } else {
-                KeyNamespace::ParticipantDid
-            };
+            let namespace = KeyNamespace::ClientDid;
             let signature = vault
                 .sign_checked(&key_id, &signing_input, namespace, KeyAlgorithm::Ed25519)
                 .await
@@ -235,7 +195,6 @@ impl<M: SdkMode> DidSdk<M> {
         types.sort();
         types.dedup();
         self.core.confirm_vp(&types, challenge).await?;
-        self.backend.confirm_vp().await?;
 
         let mut vcs = Vec::with_capacity(requests.len());
         let mut disclosures = Vec::new();
@@ -266,11 +225,7 @@ impl<M: SdkMode> DidSdk<M> {
         );
         let proof = if let Some(vault) = &self.vault {
             let key_id = self.active_key().await?;
-            let namespace = if M::IS_CLIENT {
-                KeyNamespace::ClientDid
-            } else {
-                KeyNamespace::ParticipantDid
-            };
+            let namespace = KeyNamespace::ClientDid;
             let signature = vault
                 .sign_checked(&key_id, &signing_input, namespace, KeyAlgorithm::Ed25519)
                 .await
@@ -289,8 +244,8 @@ impl<M: SdkMode> DidSdk<M> {
         ))
     }
 
-    /// 安装用户确认 handler（仅 Client 有意义）。
-    pub fn set_request_handler(&self, handler: Arc<dyn ServerRequestHandler>) {
+    /// 安装用户确认 handler。
+    pub fn set_request_handler(&self, handler: Arc<dyn RequestHandler>) {
         self.core.set_handler(handler);
     }
 
@@ -303,15 +258,9 @@ impl<M: SdkMode> DidSdk<M> {
             .vault
             .as_ref()
             .ok_or_else(|| DidSdkError::Unsupported("no local signer".into()))?;
-        let backend = self.backend.clone();
-        block_on_backend(move || async move { backend.confirm_signing().await })?;
         let issuer = self.holder_did()?;
         let key_id = block_on_future(self.active_key())?;
-        let namespace = if M::IS_CLIENT {
-            KeyNamespace::ClientDid
-        } else {
-            KeyNamespace::ParticipantDid
-        };
+        let namespace = KeyNamespace::ClientDid;
         let (claims, disclosures) = if disclosable.is_empty() {
             (claims, Vec::new())
         } else {
@@ -339,9 +288,6 @@ impl<M: SdkMode> DidSdk<M> {
         {
             return Ok(did);
         }
-        if let Some(participant) = &self.participant_did {
-            return Ok(participant.clone());
-        }
         Err(DidSdkError::InvalidArgument(
             "no active DID / participant DID".into(),
         ))
@@ -355,11 +301,7 @@ impl<M: SdkMode> DidSdk<M> {
             .vault
             .as_ref()
             .ok_or_else(|| DidSdkError::Unsupported("no KeyVault".into()))?;
-        let namespace = if M::IS_CLIENT {
-            KeyNamespace::ClientDid
-        } else {
-            KeyNamespace::ParticipantDid
-        };
+        let namespace = KeyNamespace::ClientDid;
         let mut keys = vault
             .list_keys(Some(namespace))
             .await
@@ -384,298 +326,28 @@ impl<M: SdkMode> DidSdk<M> {
         let mut guard = block_on_future(self.core.active_key.write());
         *guard = Some(key_id.clone());
     }
-}
 
-impl DidSdk<Client> {
-    /// 生成 did:key。
-    pub fn generate_did_key(&self) -> Result<String, DidSdkError> {
-        let key_id = self.new_client_key()?;
-        let did = did_from_key_id(&key_id)?;
-        self.set_active(&key_id, &did);
-        Ok(did)
-    }
-
-    /// 生成 did:peer。
-    pub fn generate_did_peer(&self, numalgo: PeerNumalgo) -> Result<String, DidSdkError> {
-        let key_id = self.new_client_key()?;
-        let public_key = block_on_future(
-            self.vault
-                .as_ref()
-                .ok_or_else(|| DidSdkError::Unsupported("no KeyVault".into()))?
-                .public_key(&key_id),
-        )
-        .map_err(map_vault_err)?;
-        let public_key = match public_key {
-            keyvault_core::PublicKey::Ed25519(bytes) => bytes,
-            keyvault_core::PublicKey::Sr25519(_) => {
-                return Err(DidSdkError::UnsupportedDidMethod(
-                    "sr25519 cannot be used for did:peer".into(),
-                ));
-            }
+    async fn resolve_public_key(&self, did: &str) -> Result<[u8; 32], DidSdkError> {
+        let builtin = {
+            let docs = self
+                .docs
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            did::public_key_from_did_with_docs(did, &docs)
         };
-        let (did, document) = did::encode_peer_did(&public_key, numalgo);
-        self.docs
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(did.clone(), document);
-        self.set_active(&key_id, &did);
-        Ok(did)
-    }
-
-    fn new_client_key(&self) -> Result<KeyId, DidSdkError> {
-        let vault = self
-            .vault
-            .as_ref()
-            .ok_or_else(|| DidSdkError::Unsupported("no KeyVault".into()))?;
-        block_on_future(vault.generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519))
-            .map_err(map_vault_err)
-    }
-
-    /// 用 active key 签名。
-    pub async fn sign_with_did_key(
-        &self,
-        message: &[u8],
-        ctx: SigningContext,
-    ) -> Result<Signature, DidSdkError> {
-        self.backend.confirm_signing().await?;
-        self.core
-            .confirm_challenge(&ctx.purpose, &ctx.requestor.unwrap_or_default())
-            .await?;
-        let key_id = self.active_key().await?;
-        let vault = self
-            .vault
-            .as_ref()
-            .ok_or_else(|| DidSdkError::Unsupported("no KeyVault".into()))?;
-        let signature = vault
-            .sign_checked(
-                &key_id,
-                message,
-                KeyNamespace::ClientDid,
-                KeyAlgorithm::Ed25519,
-            )
-            .await
-            .map_err(map_vault_err)?;
-        Ok(Signature(signature.0))
-    }
-
-    /// 解析 did:key。
-    pub fn resolve_did_key(&self, did: &str) -> Result<Ed25519PublicKey, DidSdkError> {
-        keyvault_core::crypto::decode_did_key_pubkey(did)
-            .map(Ed25519PublicKey)
-            .map_err(|error| DidSdkError::DidResolutionFailed(error.to_string()))
-    }
-
-    /// 解析 did:peer（本地文档缓存）。
-    pub fn resolve_did_peer(&self, did: &str) -> Result<DidDocument, DidSdkError> {
-        let docs = self
-            .docs
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        did::resolve_peer(did, &docs)
-    }
-
-    /// 创建 did:key 记录。
-    pub fn create_did(&self) -> Result<DidRecord, DidSdkError> {
-        let did = self.generate_did_key()?;
-        let record = DidRecord::new(did.clone(), DidMethod::Key);
-        self.local_dids
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(did, record.clone());
-        Ok(record)
-    }
-
-    /// 签发 self-asserted VC（本地签名）。
-    pub fn issue_self_asserted_vc(
-        &self,
-        claims: serde_json::Value,
-    ) -> Result<VerifiableCredential, DidSdkError> {
-        self.issue_vc_local(claims, &[]).map(|(vc, _)| vc)
-    }
-
-    /// 签发带选择性披露属性的 VC，返回 VC 与对应 Disclosures。
-    pub fn issue_selective_vc(
-        &self,
-        claims: serde_json::Value,
-        disclosable: &[String],
-    ) -> Result<(VerifiableCredential, Vec<Disclosure>), DidSdkError> {
-        self.issue_vc_local(claims, disclosable)
-    }
-
-    /// 签发发行授权签名（`IssuedVc-v1`）。
-    ///
-    /// `timestamp` **当前不参与** `IssuedVc-v1`，它不是防重放字段；
-    /// 需要时间绑定的委托授权请使用
-    /// [`DidSdk::<Client>::sign_delegation_authorization`]。
-    /// 如需为 VC 签发授权增加时间绑定，应新增 `IssuedVc-v2`，不得修改本格式。
-    pub async fn sign_issue_authorization(
-        &self,
-        subject_did: &str,
-        vc_type: &str,
-        vc_hash: &str,
-        _timestamp: u64,
-    ) -> Result<IssueAuthorizationSignature, DidSdkError> {
-        self.backend.confirm_authorization().await?;
-        self.core
-            .confirm_authorization(&[vc_type.to_string()], "issue-vc", subject_did)
-            .await?;
-        let issuer_did = self.holder_did()?;
-        let key_id = self.active_key().await?;
-        let vault = self
-            .vault
-            .as_ref()
-            .ok_or_else(|| DidSdkError::Unsupported("no KeyVault".into()))?;
-        let signing_input =
-            keyvault_core::signing_input::issued_vc_v1(&issuer_did, subject_did, vc_type, vc_hash);
-        let signature = vault
-            .sign_checked(
-                &key_id,
-                &signing_input,
-                KeyNamespace::ClientDid,
-                KeyAlgorithm::Ed25519,
-            )
-            .await
-            .map_err(map_vault_err)?;
-        Ok(IssueAuthorizationSignature(signature.0))
-    }
-
-    /// 用户 A 对“授权链主代提交锚定”签名（`DelegationAuthorization-v1`）。
-    ///
-    /// - `vc_hash` 必须由调用方用 [`crate::anchor_payload_hash`] 计算；
-    /// - `delegate_did` / `delegate_operator` 是链主的 `did:web` / SS58；
-    /// - `timestamp` 参与签名，调用方负责选取当前 Unix 秒；
-    /// - 使用当前 active did:key 的 `ClientDid`/Ed25519 密钥；
-    /// - 返回自包含的 [`DelegationAuthorization`]（含 `signer_did` 与 `signature`）。
-    ///
-    /// 参数校验失败返回 [`DidSdkError::InvalidArgument`]；当前 active DID 不是
-    /// `did:key`（例如 `did:peer`）返回
-    /// [`DidSdkError::Unsupported`]（POC 限制：委托授权只支持 `did:key`）。
-    /// 用户拒绝确认时 `UserRejected` 1:1 透传。
-    ///
-    /// 签名输入只覆盖：
-    ///
-    /// ```text
-    /// DelegationAuthorization-v1
-    /// {vc_hash}
-    /// {delegate_did}
-    /// {delegate_operator}
-    /// {timestamp}
-    /// ```
-    ///
-    /// 由 `keyvault_core::signing_input::delegation_authorization_v1` 生成，
-    /// 不覆盖 JSON 外壳。
-    pub async fn sign_delegation_authorization(
-        &self,
-        vc_hash: &str,
-        delegate_did: &str,
-        delegate_operator: &str,
-        timestamp: u64,
-    ) -> Result<DelegationAuthorization, DidSdkError> {
-        if vc_hash.is_empty() {
-            return Err(DidSdkError::InvalidArgument("empty vc_hash".into()));
+        match builtin {
+            Ok(key) => Ok(key),
+            Err(DidSdkError::UnsupportedDidMethod(_)) => {
+                let Some(resolver) = self.resolver.as_ref() else {
+                    return Err(DidSdkError::UnsupportedDidMethod(did.to_string()));
+                };
+                match resolver.resolve_did(did).await? {
+                    Some(document) => did::document_public_key(&document),
+                    None => Err(DidSdkError::UnsupportedDidMethod(did.to_string())),
+                }
+            }
+            Err(error) => Err(error),
         }
-        if delegate_did.is_empty() {
-            return Err(DidSdkError::InvalidArgument("empty delegate_did".into()));
-        }
-        if !delegate_did.starts_with("did:") {
-            return Err(DidSdkError::InvalidArgument(format!(
-                "delegate_did must start with the did: scheme: {delegate_did}"
-            )));
-        }
-        if delegate_operator.is_empty() {
-            return Err(DidSdkError::InvalidArgument(
-                "empty delegate_operator".into(),
-            ));
-        }
-        if timestamp == 0 {
-            return Err(DidSdkError::InvalidArgument("timestamp must be > 0".into()));
-        }
-
-        self.backend.confirm_authorization().await?;
-        self.core
-            .confirm_authorization(
-                &["DelegationAuthorization".to_string()],
-                "delegation",
-                delegate_did,
-            )
-            .await?;
-
-        let signer_did = self.holder_did()?;
-        if !signer_did.starts_with("did:key:") {
-            return Err(DidSdkError::Unsupported(
-                "delegation authorization requires did:key".into(),
-            ));
-        }
-        let key_id = self.active_key().await?;
-        let vault = self
-            .vault
-            .as_ref()
-            .ok_or_else(|| DidSdkError::Unsupported("no KeyVault".into()))?;
-        let signing_input = keyvault_core::signing_input::delegation_authorization_v1(
-            vc_hash,
-            delegate_did,
-            delegate_operator,
-            timestamp,
-        );
-        let signature = vault
-            .sign_checked(
-                &key_id,
-                &signing_input,
-                KeyNamespace::ClientDid,
-                KeyAlgorithm::Ed25519,
-            )
-            .await
-            .map_err(map_vault_err)?;
-        Ok(DelegationAuthorization {
-            version: DelegationAuthorization::VERSION,
-            vc_hash: vc_hash.to_string(),
-            delegate_did: delegate_did.to_string(),
-            delegate_operator: delegate_operator.to_string(),
-            timestamp,
-            signer_did,
-            signature: signature.0,
-        })
-    }
-}
-
-impl DidSdk<Server> {
-    /// 服务端参与方 did:web。
-    pub fn participant_did(&self) -> &str {
-        self.participant_did.as_deref().unwrap_or_default()
-    }
-
-    /// 解析 did:web（HTTPS 文档）。
-    pub async fn resolve_did_web(&self, did: &str) -> Result<DidDocument, DidSdkError> {
-        let url = did::did_web_url(did)?;
-        let response =
-            self.http.get(&url).send().await.map_err(|error| {
-                DidSdkError::DidResolutionFailed(format!("fetch {url}: {error}"))
-            })?;
-        if !response.status().is_success() {
-            return Err(DidSdkError::DidResolutionFailed(format!(
-                "fetch {url}: HTTP {}",
-                response.status()
-            )));
-        }
-        let document: DidDocument = response
-            .json()
-            .await
-            .map_err(|error| DidSdkError::DidResolutionFailed(format!("parse {url}: {error}")))?;
-        self.docs
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(did.to_string(), document.clone());
-        Ok(document)
-    }
-
-    /// 组装 VC（proof 由外部 Signer 注入）。
-    pub fn assemble_vc_with_proof(
-        &self,
-        claims: serde_json::Value,
-        subject: &str,
-        proof: Proof,
-    ) -> Result<VerifiableCredential, DidSdkError> {
-        vc::assemble_vc(self.participant_did(), claims, subject, proof)
     }
 
     /// 校验他人 VC。
@@ -683,28 +355,9 @@ impl DidSdk<Server> {
         &self,
         vc: &VerifiableCredential,
     ) -> Result<VcVerificationResult, DidSdkError> {
-        let mut issuer_resolved = false;
-        let issuer_key = if vc.issuer.starts_with("did:web:") {
-            match self.resolve_did_web(&vc.issuer).await {
-                Ok(document) => {
-                    issuer_resolved = true;
-                    did::document_public_key(&document)
-                }
-                Err(error) => Err(error),
-            }
-        } else {
-            let document = if vc.issuer.starts_with("did:key:") {
-                did::did_key_document_from_did(&vc.issuer)
-            } else {
-                self.resolve_did_peer_document(&vc.issuer)
-            };
-            match document {
-                Ok(document) => {
-                    issuer_resolved = true;
-                    did::document_public_key(&document)
-                }
-                Err(error) => Err(error),
-            }
+        let (issuer_key, issuer_resolved) = match self.resolve_public_key(&vc.issuer).await {
+            Ok(key) => (Ok(key), true),
+            Err(error) => (Err(error), false),
         };
 
         let mut reason = None;
@@ -763,14 +416,10 @@ impl DidSdk<Server> {
             reason = Some("challenge mismatch".into());
         }
 
-        let holder_key = {
-            let docs = self
-                .docs
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            did::public_key_from_did_with_docs(&vp.holder, &docs)
+        let (holder_key, holder_resolved) = match self.resolve_public_key(&vp.holder).await {
+            Ok(key) => (Ok(key), true),
+            Err(error) => (Err(error), false),
         };
-        let holder_resolved = holder_key.is_ok();
         let holder_ok = match (holder_key, &vp.proof) {
             (Ok(key), Some(proof)) => match keyvault_core::crypto::base58::decode(&proof.jws) {
                 Ok(signature) => {
@@ -854,30 +503,208 @@ impl DidSdk<Server> {
             reason,
         })
     }
+}
 
-    /// 是否配置了本地签名器（开发/测试/试运行）。
-    pub fn has_signer(&self) -> bool {
-        self.vault.is_some()
+impl DidSdk {
+    fn register_local_did(&self, did: &str, key_id: &KeyId, label: Option<String>) -> LocalDid {
+        let local = LocalDid {
+            did: did.to_string(),
+            key_id: key_id.clone(),
+            label,
+        };
+        self.local_keys
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(did.to_string(), local.clone());
+        let method = if did.starts_with("did:key:") {
+            DidMethod::Key
+        } else {
+            DidMethod::Peer
+        };
+        self.local_dids
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(did.to_string())
+            .or_insert_with(|| DidRecord::new(did.to_string(), method));
+        local
     }
 
-    /// 用 `participant-did/` 本地密钥签名（仅配置了 key_vault 时可用）。
-    pub async fn sign_with_participant_key(
+    fn local_did(&self, did: &str) -> Result<LocalDid, DidSdkError> {
+        self.local_keys
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(did)
+            .cloned()
+            .ok_or_else(|| DidSdkError::KeyNotFound(did.to_string()))
+    }
+
+    /// List local DIDs/key handles in stable DID order.
+    pub fn list_local_dids(&self) -> Vec<LocalDid> {
+        let mut dids: Vec<LocalDid> = self
+            .local_keys
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        dids.sort_by(|left, right| left.did.cmp(&right.did));
+        dids
+    }
+
+    /// Generate did:key, returning the full local DID handle.
+    pub fn generate_did_key_with_label(
+        &self,
+        label: Option<&str>,
+    ) -> Result<LocalDid, DidSdkError> {
+        let key_id = self.new_client_key()?;
+        let did = did_from_key_id(&key_id)?;
+        let local = self.register_local_did(&did, &key_id, label.map(str::to_owned));
+        self.set_active(&key_id, &did);
+        Ok(local)
+    }
+
+    /// Generate did:key.
+    pub fn generate_did_key(&self) -> Result<String, DidSdkError> {
+        self.generate_did_key_with_label(None)
+            .map(|local| local.did)
+    }
+
+    /// Attach an existing KeyVault key to a local DID handle.
+    pub fn attach_did_key(
+        &self,
+        did: &str,
+        key_id: KeyId,
+        label: Option<String>,
+    ) -> Result<LocalDid, DidSdkError> {
+        if key_id.namespace() != Some(KeyNamespace::ClientDid) {
+            return Err(DidSdkError::InvalidArgument(format!(
+                "key {} is not in the client-did namespace",
+                key_id.0
+            )));
+        }
+        let vault = self
+            .vault
+            .as_ref()
+            .ok_or_else(|| DidSdkError::Unsupported("no KeyVault".into()))?;
+        let vault_key = block_on_future(vault.public_key(&key_id)).map_err(map_vault_err)?;
+        let vault_key = match vault_key {
+            keyvault_core::PublicKey::Ed25519(bytes) => bytes,
+            keyvault_core::PublicKey::Sr25519(_) => {
+                return Err(DidSdkError::UnsupportedDidMethod(
+                    "sr25519 cannot back a local did:key".into(),
+                ));
+            }
+        };
+        let docs = self
+            .docs
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let did_key = did::public_key_from_did_with_docs(did, &docs)?;
+        if did_key != vault_key {
+            return Err(DidSdkError::InvalidArgument(format!(
+                "DID {did} does not match the public key for {}",
+                key_id.0
+            )));
+        }
+        if let Some(existing) = self
+            .local_keys
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(did)
+        {
+            if existing.key_id != key_id {
+                return Err(DidSdkError::InvalidArgument(format!(
+                    "DID {did} is already attached to {}",
+                    existing.key_id.0
+                )));
+            }
+        }
+        Ok(self.register_local_did(did, &key_id, label))
+    }
+
+    /// Make an attached/generated local DID active for the active-DID convenience API.
+    pub fn set_active_did(&self, did: &str) -> Result<(), DidSdkError> {
+        let local = self.local_did(did)?;
+        self.set_active(&local.key_id, did);
+        Ok(())
+    }
+
+    /// 生成 did:peer。
+    pub fn generate_did_peer(&self, numalgo: PeerNumalgo) -> Result<String, DidSdkError> {
+        let key_id = self.new_client_key()?;
+        let public_key = block_on_future(
+            self.vault
+                .as_ref()
+                .ok_or_else(|| DidSdkError::Unsupported("no KeyVault".into()))?
+                .public_key(&key_id),
+        )
+        .map_err(map_vault_err)?;
+        let public_key = match public_key {
+            keyvault_core::PublicKey::Ed25519(bytes) => bytes,
+            keyvault_core::PublicKey::Sr25519(_) => {
+                return Err(DidSdkError::UnsupportedDidMethod(
+                    "sr25519 cannot be used for did:peer".into(),
+                ));
+            }
+        };
+        let (did, document) = did::encode_peer_did(&public_key, numalgo);
+        self.docs
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(did.clone(), document);
+        self.register_local_did(&did, &key_id, None);
+        self.set_active(&key_id, &did);
+        Ok(did)
+    }
+
+    fn new_client_key(&self) -> Result<KeyId, DidSdkError> {
+        let vault = self
+            .vault
+            .as_ref()
+            .ok_or_else(|| DidSdkError::Unsupported("no KeyVault".into()))?;
+        block_on_future(vault.generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519))
+            .map_err(map_vault_err)
+    }
+
+    /// 用 active key 签名。
+    pub async fn sign_with_did_key(
         &self,
         message: &[u8],
         ctx: SigningContext,
     ) -> Result<Signature, DidSdkError> {
-        let _ = ctx;
-        self.backend.confirm_signing().await?;
         let key_id = self.active_key().await?;
+        self.sign_with_key_id(&key_id, message, ctx).await
+    }
+
+    /// 用指定本地 DID 的 key 签名；不改变 active DID。
+    pub async fn sign_with_did(
+        &self,
+        did: &str,
+        message: &[u8],
+        ctx: SigningContext,
+    ) -> Result<Signature, DidSdkError> {
+        let local = self.local_did(did)?;
+        self.sign_with_key_id(&local.key_id, message, ctx).await
+    }
+
+    async fn sign_with_key_id(
+        &self,
+        key_id: &KeyId,
+        message: &[u8],
+        ctx: SigningContext,
+    ) -> Result<Signature, DidSdkError> {
+        self.core
+            .confirm_challenge(&ctx.purpose, &ctx.requestor.unwrap_or_default())
+            .await?;
         let vault = self
             .vault
             .as_ref()
-            .ok_or_else(|| DidSdkError::Unsupported("server has no local signer".into()))?;
+            .ok_or_else(|| DidSdkError::Unsupported("no KeyVault".into()))?;
         let signature = vault
             .sign_checked(
-                &key_id,
+                key_id,
                 message,
-                KeyNamespace::ParticipantDid,
+                KeyNamespace::ClientDid,
                 KeyAlgorithm::Ed25519,
             )
             .await
@@ -885,7 +712,51 @@ impl DidSdk<Server> {
         Ok(Signature(signature.0))
     }
 
-    /// 使用本地 `participant-did/` 密钥签发 VC（开发/测试/试运行）。
+    /// Verify a message signature against a built-in did:key/did:peer DID.
+    pub async fn verify_with_did(
+        &self,
+        did: &str,
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<bool, DidSdkError> {
+        let docs = self
+            .docs
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = did::public_key_from_did_with_docs(did, &docs)?;
+        Ok(keyvault_core::crypto::ed25519::verify(
+            &key, message, signature,
+        ))
+    }
+
+    /// 解析 did:key。
+    pub fn resolve_did_key(&self, did: &str) -> Result<Ed25519PublicKey, DidSdkError> {
+        keyvault_core::crypto::decode_did_key_pubkey(did)
+            .map(Ed25519PublicKey)
+            .map_err(|error| DidSdkError::DidResolutionFailed(error.to_string()))
+    }
+
+    /// 解析 did:peer（本地文档缓存）。
+    pub fn resolve_did_peer(&self, did: &str) -> Result<DidDocument, DidSdkError> {
+        let docs = self
+            .docs
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        did::resolve_peer(did, &docs)
+    }
+
+    /// 创建 did:key 记录。
+    pub fn create_did(&self) -> Result<DidRecord, DidSdkError> {
+        let did = self.generate_did_key()?;
+        let record = DidRecord::new(did.clone(), DidMethod::Key);
+        self.local_dids
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(did, record.clone());
+        Ok(record)
+    }
+
+    /// 签发 self-asserted VC（本地签名）。
     pub fn issue_self_asserted_vc(
         &self,
         claims: serde_json::Value,
@@ -893,7 +764,7 @@ impl DidSdk<Server> {
         self.issue_vc_local(claims, &[]).map(|(vc, _)| vc)
     }
 
-    /// 用本地签名器签发带选择性披露属性的 VC。
+    /// 签发带选择性披露属性的 VC，返回 VC 与对应 Disclosures。
     pub fn issue_selective_vc(
         &self,
         claims: serde_json::Value,
@@ -902,12 +773,137 @@ impl DidSdk<Server> {
         self.issue_vc_local(claims, disclosable)
     }
 
-    fn resolve_did_peer_document(&self, did: &str) -> Result<DidDocument, DidSdkError> {
-        let docs = self
-            .docs
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        did::resolve_peer(did, &docs)
+    /// 签发发行授权签名（`IssuedVc-v1`）。
+    ///
+    /// `timestamp` **当前不参与** `IssuedVc-v1`，它不是防重放字段；
+    /// 需要时间绑定的委托授权请使用
+    /// [`DidSdk::<Client>::sign_delegation_authorization`]。
+    /// 如需为 VC 签发授权增加时间绑定，应新增 `IssuedVc-v2`，不得修改本格式。
+    pub async fn sign_issue_authorization(
+        &self,
+        subject_did: &str,
+        vc_type: &str,
+        vc_hash: &str,
+        _timestamp: u64,
+    ) -> Result<IssueAuthorizationSignature, DidSdkError> {
+        self.core
+            .confirm_authorization(&[vc_type.to_string()], "issue-vc", subject_did)
+            .await?;
+        let issuer_did = self.holder_did()?;
+        let key_id = self.active_key().await?;
+        let vault = self
+            .vault
+            .as_ref()
+            .ok_or_else(|| DidSdkError::Unsupported("no KeyVault".into()))?;
+        let signing_input =
+            keyvault_core::signing_input::issued_vc_v1(&issuer_did, subject_did, vc_type, vc_hash);
+        let signature = vault
+            .sign_checked(
+                &key_id,
+                &signing_input,
+                KeyNamespace::ClientDid,
+                KeyAlgorithm::Ed25519,
+            )
+            .await
+            .map_err(map_vault_err)?;
+        Ok(IssueAuthorizationSignature(signature.0))
+    }
+
+    /// 用户 A 对“授权链主代提交锚定”签名（`DelegationAuthorization-v1`）。
+    ///
+    /// - `vc_hash` 必须由调用方用 [`crate::anchor_payload_hash`] 计算；
+    /// - `delegate_did` / `delegate_operator` 是链主的 `did:web` / SS58；
+    /// - `timestamp` 参与签名，调用方负责选取当前 Unix 秒；
+    /// - 使用当前 active did:key 的 `ClientDid`/Ed25519 密钥；
+    /// - 返回自包含的 [`DelegationAuthorization`]（含 `signer_did` 与 `signature`）。
+    ///
+    /// 参数校验失败返回 [`DidSdkError::InvalidArgument`]；当前 active DID 不是
+    /// `did:key`（例如 `did:peer`）返回
+    /// [`DidSdkError::Unsupported`]（POC 限制：委托授权只支持 `did:key`）。
+    /// 用户拒绝确认时 `UserRejected` 1:1 透传。
+    ///
+    /// 签名输入只覆盖：
+    ///
+    /// ```text
+    /// DelegationAuthorization-v1
+    /// {vc_hash}
+    /// {delegate_did}
+    /// {delegate_operator}
+    /// {timestamp}
+    /// ```
+    ///
+    /// 由 `keyvault_core::signing_input::delegation_authorization_v1` 生成，
+    /// 不覆盖 JSON 外壳。
+    pub async fn sign_delegation_authorization(
+        &self,
+        vc_hash: &str,
+        delegate_did: &str,
+        delegate_operator: &str,
+        timestamp: u64,
+    ) -> Result<DelegationAuthorization, DidSdkError> {
+        if vc_hash.is_empty() {
+            return Err(DidSdkError::InvalidArgument("empty vc_hash".into()));
+        }
+        if delegate_did.is_empty() {
+            return Err(DidSdkError::InvalidArgument("empty delegate_did".into()));
+        }
+        if !delegate_did.starts_with("did:") {
+            return Err(DidSdkError::InvalidArgument(format!(
+                "delegate_did must start with the did: scheme: {delegate_did}"
+            )));
+        }
+        if delegate_operator.is_empty() {
+            return Err(DidSdkError::InvalidArgument(
+                "empty delegate_operator".into(),
+            ));
+        }
+        if timestamp == 0 {
+            return Err(DidSdkError::InvalidArgument("timestamp must be > 0".into()));
+        }
+
+        self.core
+            .confirm_authorization(
+                &["DelegationAuthorization".to_string()],
+                "delegation",
+                delegate_did,
+            )
+            .await?;
+
+        let signer_did = self.holder_did()?;
+        if !signer_did.starts_with("did:key:") {
+            return Err(DidSdkError::Unsupported(
+                "delegation authorization requires did:key".into(),
+            ));
+        }
+        let key_id = self.active_key().await?;
+        let vault = self
+            .vault
+            .as_ref()
+            .ok_or_else(|| DidSdkError::Unsupported("no KeyVault".into()))?;
+        let signing_input = keyvault_core::signing_input::delegation_authorization_v1(
+            vc_hash,
+            delegate_did,
+            delegate_operator,
+            timestamp,
+        );
+        let signature = vault
+            .sign_checked(
+                &key_id,
+                &signing_input,
+                KeyNamespace::ClientDid,
+                KeyAlgorithm::Ed25519,
+            )
+            .await
+            .map_err(map_vault_err)?;
+        Ok(DelegationAuthorization {
+            version: DelegationAuthorization::VERSION,
+            vc_hash: vc_hash.to_string(),
+            delegate_did: delegate_did.to_string(),
+            delegate_operator: delegate_operator.to_string(),
+            timestamp,
+            signer_did,
+            signature: signature.0,
+        })
     }
 }
 

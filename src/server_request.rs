@@ -1,4 +1,4 @@
-//! 客户端交互式确认回调（仅 Client 模式）。
+//! 用户交互式确认回调。
 
 use async_trait::async_trait;
 
@@ -42,7 +42,7 @@ fn ensure_approved(approved: bool, reason: Option<String>) -> Result<(), DidSdkE
 
 /// 用户确认回调。Server 模式无交互式用户，不实现该 trait。
 #[async_trait]
-pub trait ServerRequestHandler: Send + Sync {
+pub trait RequestHandler: Send + Sync {
     /// 确认挑战签名。
     async fn on_challenge(
         &self,
@@ -71,7 +71,7 @@ pub trait ServerRequestHandler: Send + Sync {
 pub struct AutoConfirmHandler;
 
 #[async_trait]
-impl ServerRequestHandler for AutoConfirmHandler {
+impl RequestHandler for AutoConfirmHandler {
     async fn on_challenge(
         &self,
         _challenge: &str,

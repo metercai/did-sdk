@@ -4,6 +4,8 @@ use serde::de::Error as _;
 use serde::ser::SerializeTuple;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use keyvault_core::KeyId;
+
 use crate::DidSdkError;
 
 /// 签名上下文。
@@ -183,8 +185,6 @@ pub enum DidMethod {
     Key,
     /// did:peer。
     Peer,
-    /// did:web。
-    Web,
 }
 
 /// did:peer numalgo。
@@ -206,12 +206,57 @@ pub struct DidRecord {
     pub did: String,
     /// DID 方法。
     pub method: DidMethod,
-    /// 文档哈希；did:key/peer:0/2 为 None，did:web/peer:1 可有值。
+    /// 文档哈希；did:key/peer:0/2 为 None，did:peer:1 可有值。
     pub doc_hash: Option<String>,
     /// owner DID。
     pub owner: Option<String>,
     /// 链上区块号（若适用）。
     pub block_number: Option<u64>,
+}
+
+/// A DID backed by a local key in the injected `KeyVault`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalDid {
+    /// DID string.
+    pub did: String,
+    /// KeyVault key identifier; not required to be a `did:key` multibase string.
+    pub key_id: KeyId,
+    /// Host-supplied opaque label (for example, an AIMail address/purpose handle).
+    pub label: Option<String>,
+}
+
+impl Serialize for LocalDid {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            did: &'a str,
+            key_id: &'a str,
+            label: Option<&'a str>,
+        }
+        Wire {
+            did: &self.did,
+            key_id: &self.key_id.0,
+            label: self.label.as_deref(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for LocalDid {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            did: String,
+            key_id: String,
+            label: Option<String>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        Ok(Self {
+            did: wire.did,
+            key_id: KeyId(wire.key_id),
+            label: wire.label,
+        })
+    }
 }
 
 /// DID 文档（W3C 精简子集）。

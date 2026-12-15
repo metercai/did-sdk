@@ -1,1 +1,0 @@
-export { ServerDidSdk } from "./index";

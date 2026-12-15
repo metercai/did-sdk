@@ -3,10 +3,11 @@
 | Item | Value |
 |---|---|
 | Document | DidSdk interface contract and implementation specification |
-| Package | `did-sdk` / `did-sdk-client` / `did-sdk-server` v0.2.1 |
-| Status | Implemented and released; 68 Rust tests passing; CI green |
-| Audience | Client applications, `aimail-sdk`, `chain-sdk`, `chain-owner-sdk`, binding maintainers |
+| Package | `did-sdk` v0.3.0 |
+| Status | **Target contract**: unified base DID SDK for SDKs/clients; single non-generic `DidSdk`, target factories, resolver/VC verification and crypto facade implemented; `Client`/`Server`, `did:web`, legacy config/backends and service artifacts removed; v0.3.0 tag pending |
+| Audience | Client applications, `aimail-sdk`, `chain-sdk`, binding maintainers |
 | Normative | This document is the single source of truth for the DidSdk contract. |
+| Legacy contract | [DidSdk Interface Contract v0.3.0 legacy](archive/DidSdk-Interface-Contract-v0.3.0-legacy.md) |
 
 ## Related Contracts
 
@@ -21,112 +22,226 @@
 
 ### 1.1 Purpose
 
-`did-sdk` is the **DID method, VC wallet and selective-disclosure contract** shared by client
-applications and service-side Rust applications. It is parameterised by two modes:
+`did-sdk` is the **base DID, VC-wallet and selective-disclosure SDK for user-facing SDKs and
+clients**. It is one SDK and one runtime type: there is **no `Client`/`Server` mode split** and no
+`did-sdk-client` / `did-sdk-server` product artifact.
 
-- `DidSdk<Client>`: local keys, `did:key` / `did:peer`, user-confirmed signing, VC issuance;
-- `DidSdk<Server>`: fixed `did:web`, VC holding/verification, optional local signer for
-  development and testing.
-
-It supports two backends: `Mock` (in-process) and `Centralized` (read-only HTTP DID resolution).
-
-The selective-disclosure mechanism is **VC-native salted-hash selective disclosure**. The same
-salted-hash construction is used inside a W3C VC/VP.
+`chain-sdk` is the **service-side SDK and a strict superset of did-sdk**: it includes the did-sdk
+base and adds the service profile (`did:web`, participant/issuer signing, service VC assembly,
+chain/anchor/participant access). DID method `did:web` and the former service profile belong to
+`chain-sdk`, not to this crate.
 
 ### 1.2 Responsibilities and boundaries
 
-```text
-client app / aimail-sdk            chain-sdk / chain-owner-sdk
-        │ DidSdk<Client>                    │ DidSdk<Server>
-        ▼                                   ▼
-                 did-sdk v0.2 (this contract)
-        DID methods + VC wallet + selective-disclosure disclosures
-        no chain access, no anchor query, no subxt
-        │ depends on
-        ▼
-                 keyvault-core v0.2
-        KeyVault, FileKeystore, namespace isolation, SD hashing
-```
+`did-sdk` owns:
 
-| Concern | Owner |
-|---|---|
-| DID methods, VC issuance/storage/presentation | **did-sdk** |
-| Selective-disclosure salt/hash, disclosure storage, selective VP | **did-sdk** |
-| Anchor queries, anchor writes, revocation checks | **chain-sdk** |
-| Participant registration, operator rotation, delegated anchoring | `chain-owner-sdk` |
-| Private keys, namespace enforcement | `keyvault-core` |
-| `subxt` | **chain-sdk only** |
+- DID methods **`did:key` and `did:peer`** (creation, resolution, signing and verification);
+- local DID/key management through the host `KeyVault` (multiple local DIDs, explicit signer,
+  attaching existing key ids, user confirmation);
+- VC wallet: issuance (self-asserted and selective), encrypted holding, presentation, and
+  **VC/VP verification**, including selective-disclosure proofs;
+- a **DID resolver extension point** for non-native methods. did-sdk does not implement
+  `did:web`; chain-sdk supplies the `did:web`/chain resolver. The base defaults to
+  `did:key`/`did:peer`;
+- the DID/VC/SD primitives and wire formats in this contract.
 
-**R1 boundary (normative).** `did-sdk` has no `Chain` backend, no `get_anchor` method and no
-`subxt` / `scale-value` dependency. Signing and verification must not depend on anchor queries.
+`did-sdk` does **not** own:
+
+- `did:web` resolution/serving; it is a chain-sdk service extension;
+- service participant DIDs, service issuance/assembly (`assemble_vc_with_proof`), chain-account/
+  issuer signing, or the former `did-sdk-server` profile;
+- chain access, anchors, participants, governance, events, or `Substrate`/`subxt`;
+- mail bytes or `DID-Signature` (they belong to the mail protocol crate);
+- a centralized/service DID backend. `chain-sdk` is the service side.
+
+The former `DidSdk<Client>` / `DidSdk<Server>` modes, `Mock`/`Centralized` backend switching,
+`did-sdk-client` / `did-sdk-server` artifacts, and `did:web` support are **legacy** and must be
+removed from did-sdk in the v0.3.0 target. Service capabilities move to chain-sdk. See §1.5.
 
 ### 1.3 Non-goals
 
-- Chain RPC, anchor existence/revocation checks, extrinsic submission.
-- BBS+ or predicate proofs; salted-hash selective disclosure is the current mechanism.
-- UI rendering of attribute-selection screens; the SDK exposes the selection API.
-- Production HSM/device secure enclave implementations (future `keyvault-*` crates).
+- chain access, anchor records, participant records, governance or HA;
+- `did:web`, service participant identity or service VC assembly;
+- production HSM/secure-enclave implementation (host `KeyVault` is the integration point);
+- BBS+ selective disclosure;
+- mail/anchor byte definitions.
+
+### 1.4 Layer contract (normative)
+
+```text
+user-facing SDK / client app  -> did-sdk (base: DID methods + VC wallet + SD)
+chain-sdk (service-side SDK; superset: did-sdk + did:web/participant/service VC/chain)
+                              -> includes did-sdk (base)
+chain-owner / chain-owner-sdk -> chain-sdk -> did-sdk
+did-sdk                       -> keyvault-core (no chain-sdk/chain-owner dependency)
+```
+
+Rules:
+
+1. `did-sdk` is the **base user-side SDK**: no chain access, no chain-account keys, no `did:web`,
+   no service participant and no server-only APIs.
+2. `chain-sdk` includes the did-sdk base and adds the service side (including `did:web`,
+   participant/issuer signing, service VC assembly, chain/anchor access). It must re-export the
+   did-sdk/types it exposes. There is no second DID base SDK.
+3. For chain-derived DIDs and anchor information, the user-side SDK goes through its host gateway
+   (which embeds `chain-sdk`), not directly to chain-owner or a chain node.
+4. `did-sdk` must never depend on `chain-sdk`, `chain-owner` or `chain-owner-sdk`.
+5. Mail bytes and `DID-Signature` are not part of did-sdk; they belong to the mail protocol.
+6. `did-sdk` has no `did-sdk-client`/`did-sdk-server` artifact split; the service artifact is
+   provided by chain-sdk.
+
+### 1.5 M3 target and current-code gap
+
+AIMail's M3 decision **D3/D4** is:
+
+- D3: did-sdk is a single base SDK for SDK/client; chain-sdk is the service-side superset;
+  `did:web` and service features belong to chain-sdk.
+- D4=S3: AIMail's user-side DID/signing/keystore code moves to did-sdk, with SDK-first scenarios;
+  AIMail keeps mail/anchor bytes and address policy.
+
+Target changes required before the v0.3.0 tag:
+
+1. remove `DidSdk<Client>`/`DidSdk<Server>` mode types and the `did-sdk-client`/`did-sdk-server`
+   artifacts; introduce the single `DidSdk`;
+2. remove `did:web`, `Centralized` backend and the server profile from did-sdk; move them to
+   chain-sdk; chain-sdk now owns `did:web` resolution and service assembly;
+3. make **VC holding + verification** a first-class base capability (`verify_vc`/`verify_vp`), not
+   a server-only method; VC verification covers the DID methods did-sdk supports;
+4. support multiple local DIDs/keys, explicit signer, `attach_did_key` for existing
+   `did/keys/<keyid>` material, and formal host `KeyVault` injection;
+5. keep `did:key`/`did:peer` VC/SD wire formats and the KeyVault/VC-encryption formats
+   compatible; keep `DelegationAuthorization`/`IssueAuthorization` helpers as user-side signatures;
+6. release only one base artifact (`did-sdk`); AIMail user crates use it (with the crypto facade)
+   instead of depending on `keyvault-core` directly.
+7. expose a DID resolver extension point so chain-sdk can supply `did:web`/chain resolution without
+   adding a did:web implementation to the base.
+
+The current working tree has moved past the legacy Client/Server split; the target is frozen
+through M3.0a and implemented in M3.0c/M3.0d. Work in progress: target `LocalDid`/`list_local_dids`/
+`generate_did_key_with_label`/`attach_did_key`/`set_active_did`/`sign_with_did`/`verify_with_did`
+are implemented on the current client path and covered by `tests/local_dids.rs`; base
+`verify_vc`/`verify_vp` and the `DidResolver` extension are implemented in the shared path
+(`tests/base_verification.rs`). The target `DidSdk` name, `DidSdkConfig` and
+`build_did_sdk`/`build_did_sdk_with_vault`/`build_did_sdk_with_vault_and_resolver` are now
+available (`tests/base_factories.rs`); `DidSdk` is now a single non-generic struct, and
+`Client`/`Server`, `did:web`, and the `did-sdk-client`/`did-sdk-server` artifacts have been removed.
+Legacy `ClientConfig`/`DidSdkMode`, Mock/Centralized backends, old `build_client_sdk`
+constructors and service bindings have been removed; v0.3.0 tag remains pending. A minimal `crypto` facade (Ed25519 sign/verify/public
+derivation, did:key encode/decode, BLAKE2b-256) is available and AIMail's protocol/store/engine
+crates have moved off direct `keyvault-core` imports. See AIMail's `aimail-m3-did-sdk-s3-requirements.md` for the SDK-first scenario matrix and
+evidence.
 
 ---
 
-## 2. Modes and Backends
+## 2. Runtime model and capabilities
 
-### 2.1 Runtime mode
+### 2.1 One base SDK
 
-| Mode | DID methods | Keys | VC capabilities |
-|---|---|---|---|
-| `Client` | `did:key`, `did:peer` | `KeyVault` (`client-did/`) | issue + hold + present + selective disclosure |
-| `Server` | fixed `did:web` | production: none; dev/test: optional `FileKeystore` (`participant-did/`) | hold + assemble + verify + selective disclosure |
+The crate re-exports `keyvault_core` so host `KeyVault` implementers can use the canonical
+trait, `KeyId`, and error types without adding a separate dependency.
 
-`Client` and `Server` are distinct Rust types. Invalid mode calls fail at compile time.
+`DidSdk` is a single non-generic type. It owns:
 
-### 2.2 Backends
+- a host-provided `KeyVault` (or the built-in `FileKeystore` POC);
+- a local DID/key index and VC wallet storage;
+- optional user-confirmation handler.
 
-| Backend | DID resolution | External dependency | Use |
-|---|---|---|---|
-| `Mock` | in-process `DidRecord` map | none | unit tests |
-| `Centralized` | `GET /dids/{did}` | centralized service (optional) | integration / staging |
+There is no runtime mode, centralized backend, participant DID, service signer, `did:web`
+resolution or chain backend.
 
-`Centralized` caches DID records for `cache_ttl_secs` (default 600). It has no anchor endpoint.
+### 2.2 Capability matrix
 
-### 2.3 Capability matrix
-
-| Capability | Client | Server |
+| Capability | did-sdk base | chain-sdk service superset |
 |---|---|---|
-| `resolve_did` | yes | yes |
-| `generate_did_key` / `generate_did_peer` | yes | no |
-| `sign_with_did_key` | yes | no |
-| `sign_issue_authorization` | yes | no |
-| `sign_delegation_authorization` | yes | no |
-| `resolve_did_key` / `resolve_did_peer` | yes | no |
-| `create_did` | yes | no |
-| `resolve_did_web` | no | yes |
-| `issue_self_asserted_vc` | yes | local signer only |
-| `issue_selective_vc` | yes | local signer only |
-| `assemble_vc_with_proof` | no | yes |
-| `verify_vc` | no | yes |
-| `verify_vp` | no | yes |
-| VC wallet | yes | yes |
+| did:key generate/resolve/sign/verify | yes | inherited from did-sdk |
+| did:peer generate/resolve/sign/verify | yes | inherited |
+| did:web resolve/verify/issue | **no** | **yes** |
+| DID resolver extension (host/chain-sdk supplied) | yes (generic hook) | supplies did:web/chain resolver |
+| local key management / host KeyVault | yes | inherited |
+| multi-DID / explicit signer | yes | inherited |
+| VC wallet: issue/store/list/present | yes | inherited |
+| VC/VP verification | yes (did:key/did:peer) | yes + did:web/chain resolution |
+| selective disclosure | yes | inherited + service SD/anchor operations |
+| service participant / issuer signing | no | yes |
+| service VC assembly (`assemble_vc_with_proof`) | no | yes |
+| chain/anchor/participant/governance access | no | chain/anchors; governance in chain-owner-sdk |
+| chain-account keys / extrinsics | no | chain-sdk Issuer role (chain-owner-sdk for governance) |
+
+`did:web` is deliberately absent from did-sdk's built-in methods. If a service needs to verify a
+VC issued by a `did:web` issuer, chain-sdk supplies the resolver and performs that extension; it
+must not be implemented as a hidden did-sdk backend.
+
+### 2.3 Verification scope
+
+- `did-sdk` verifies VCs/VP where the issuer/holder DID method is supported by the built-in
+  resolver (`did:key`, `did:peer`) or an injected non-native resolver, and all proofs/disclosures
+  validate.
+- `chain-sdk` extends verification to `did:web`/chain-resolved DIDs via the resolver extension.
+  Anchor/identity-registry
+  checks remain chain-sdk/chain-owner concerns; did-sdk's `verify_vc`/`verify_vp` does not read
+  anchors.
 
 ---
 
 ## 3. Public Contract
 
-### 3.1 Shared API
+### 3.1 Unified API (target shape)
+
+Names in this section are the v0.3.0 target. M1/M2 are not production; old mode/API names are removed with no compatibility aliases (bindings are rewritten directly).
 
 ```rust
-impl<M: SdkMode> DidSdk<M> {
-    pub fn resolve_did(&self, did: &str) -> Result<Option<DidRecord>, DidSdkError>;
+pub struct DidSdk { /* vault, local DID index, VC wallet, handler */ }
 
+pub struct LocalDid {
+    pub did: String,
+    pub key_id: KeyId,
+    pub label: Option<String>,   // host metadata; did-sdk does not interpret email/address
+}
+
+impl DidSdk {
+    // local DID/key lifecycle
+    pub fn list_local_dids(&self) -> Vec<LocalDid>;
+    pub fn generate_did_key(&self) -> Result<String, DidSdkError>;
+    pub fn generate_did_key_with_label(&self, label: Option<&str>)
+        -> Result<LocalDid, DidSdkError>;
+    pub fn generate_did_peer(&self, numalgo: PeerNumalgo) -> Result<String, DidSdkError>;
+    pub fn attach_did_key(&self, did: &str, key_id: KeyId, label: Option<String>)
+        -> Result<LocalDid, DidSdkError>;
+    pub fn set_active_did(&self, did: &str) -> Result<(), DidSdkError>;
+    pub fn create_did(&self) -> Result<DidRecord, DidSdkError>;
+
+    // resolution / signing
+    pub fn resolve_did_key(&self, did: &str) -> Result<Ed25519PublicKey, DidSdkError>;
+    pub fn resolve_did_peer(&self, did: &str) -> Result<DidDocument, DidSdkError>;
+    pub async fn sign_with_did_key(
+        &self, message: &[u8], ctx: SigningContext,
+    ) -> Result<Signature, DidSdkError>;
+    pub async fn sign_with_did(
+        &self, did: &str, message: &[u8], ctx: SigningContext,
+    ) -> Result<Signature, DidSdkError>;
+    pub async fn verify_with_did(
+        &self, did: &str, message: &[u8], signature: &[u8],
+    ) -> Result<bool, DidSdkError>;
+
+    // VC wallet + verification
+    pub fn issue_self_asserted_vc(&self, claims: serde_json::Value)
+        -> Result<VerifiableCredential, DidSdkError>;
+    pub fn issue_selective_vc(
+        &self, claims: serde_json::Value, disclosable: &[String],
+    ) -> Result<(VerifiableCredential, Vec<Disclosure>), DidSdkError>;
     pub async fn store_vc(&self, vc: VerifiableCredential) -> Result<(), DidSdkError>;
     pub async fn get_vc(&self, anchor_id: &str)
         -> Result<Option<VerifiableCredential>, DidSdkError>;
     pub async fn list_vcs(&self) -> Result<Vec<VerifiableCredential>, DidSdkError>;
     pub async fn remove_vc(&self, anchor_id: &str) -> Result<(), DidSdkError>;
-    pub async fn build_vp(
-        &self, vcs: Vec<VerifiableCredential>, challenge: &str, domain: &str,
-    ) -> Result<VerifiablePresentation, DidSdkError>;
+    pub async fn build_vp(&self, vcs: Vec<VerifiableCredential>, challenge: &str,
+        domain: &str) -> Result<VerifiablePresentation, DidSdkError>;
+    pub async fn verify_vc(&self, vc: &VerifiableCredential)
+        -> Result<VcVerificationResult, DidSdkError>;
+    pub async fn verify_vp(&self, vp: &VerifiablePresentation, expected_challenge: &str)
+        -> Result<VpVerificationResult, DidSdkError>;
 
+    // selective disclosure + storage
     pub async fn store_vc_with_disclosures(
         &self, vc: VerifiableCredential, disclosures: Vec<Disclosure>,
     ) -> Result<(), DidSdkError>;
@@ -138,95 +253,45 @@ impl<M: SdkMode> DidSdk<M> {
         &self, requests: Vec<SelectiveVpRequest>, challenge: &str, domain: &str,
     ) -> Result<VerifiablePresentation, DidSdkError>;
 
-    pub fn set_request_handler(&self, handler: Arc<dyn ServerRequestHandler>);
-}
-```
-
-`get_vc(anchor_id)` is a **local VC storage key**, not a chain anchor query.
-
-### 3.2 Client API
-
-```rust
-impl DidSdk<Client> {
-    pub fn generate_did_key(&self) -> Result<String, DidSdkError>;
-    pub fn generate_did_peer(&self, numalgo: PeerNumalgo) -> Result<String, DidSdkError>;
-    pub async fn sign_with_did_key(
-        &self, message: &[u8], ctx: SigningContext,
-    ) -> Result<Signature, DidSdkError>;
-    pub fn resolve_did_key(&self, did: &str) -> Result<Ed25519PublicKey, DidSdkError>;
-    pub fn resolve_did_peer(&self, did: &str) -> Result<DidDocument, DidSdkError>;
-    pub fn create_did(&self) -> Result<DidRecord, DidSdkError>;
-
-    pub fn issue_self_asserted_vc(&self, claims: serde_json::Value)
-        -> Result<VerifiableCredential, DidSdkError>;
-    pub fn issue_selective_vc(
-        &self, claims: serde_json::Value, disclosable: &[String],
-    ) -> Result<(VerifiableCredential, Vec<Disclosure>), DidSdkError>;
-
+    // user-side authorization helpers (holder/issuer; not chain access)
     pub async fn sign_issue_authorization(
         &self, subject_did: &str, vc_type: &str, vc_hash: &str, timestamp: u64,
     ) -> Result<IssueAuthorizationSignature, DidSdkError>;
-
     pub async fn sign_delegation_authorization(
         &self, vc_hash: &str, delegate_did: &str, delegate_operator: &str, timestamp: u64,
     ) -> Result<DelegationAuthorization, DidSdkError>;
+
+    pub fn set_request_handler(&self, handler: Arc<dyn RequestHandler>);
 }
 ```
 
-### 3.3 Server API
+Notes:
 
-```rust
-impl DidSdk<Server> {
-    pub fn participant_did(&self) -> &str;
+- `sign_with_did` is the target explicit-signer API; `sign_with_did_key` is an active-DID
+  convenience API in the target, not a legacy compatibility alias.
+- `IssueAuthorization`/`DelegationAuthorization` are **signing helpers** for user/holder flows;
+  they do not submit anchors or access chains.
+- `assemble_vc_with_proof`, `resolve_did_web`, `participant_did`, `sign_with_participant_key`,
+  `DidSdk<Server>` and `ServerConfig` are **not** did-sdk APIs; they belong to chain-sdk.
+- A host/chain-sdk may supply a non-native DID resolver through the target extension point
+  (`DidResolver`, shape finalized and implemented in the shared path); the base ships only did:key/did:peer resolution and has
+  no built-in did:web.
 
-    pub fn has_signer(&self) -> bool;
-    pub async fn sign_with_participant_key(
-        &self, message: &[u8], ctx: SigningContext,
-    ) -> Result<Signature, DidSdkError>;
-    pub fn issue_self_asserted_vc(&self, claims: serde_json::Value)
-        -> Result<VerifiableCredential, DidSdkError>;
-    pub fn issue_selective_vc(
-        &self, claims: serde_json::Value, disclosable: &[String],
-    ) -> Result<(VerifiableCredential, Vec<Disclosure>), DidSdkError>;
-
-    pub async fn resolve_did_web(&self, did: &str) -> Result<DidDocument, DidSdkError>;
-
-    pub fn assemble_vc_with_proof(
-        &self, claims: serde_json::Value, subject: &str, proof: Proof,
-    ) -> Result<VerifiableCredential, DidSdkError>;
-
-    pub async fn verify_vc(&self, vc: &VerifiableCredential)
-        -> Result<VcVerificationResult, DidSdkError>;
-
-    pub async fn verify_vp(
-        &self, vp: &VerifiablePresentation, expected_challenge: &str,
-    ) -> Result<VpVerificationResult, DidSdkError>;
-}
-```
-
-**Semantics**
-
-- `Server` never generates a DID. `participant_did` is fixed by configuration.
-- Production `Server` sets `key_vault = None`; issuance uses `assemble_vc_with_proof` with an
-  externally produced `Proof`.
-- Development/test `Server` may load `FileKeystore` and use the local signer methods.
-- `verify_vc` checks issuer resolution, issuer proof and expiration; it does **not** query anchors.
-- `verify_vp` checks holder proof, challenge, VC proofs, disclosures and `_sd_alg`.
-
-### 3.4 Data types
+### 3.2 Data types
 
 | Type | Normative fields |
 |---|---|
+| `LocalDid` | `did`, `key_id`, `label: Option<String>` |
+| `DidResolver` | host-supplied async resolver for non-native DID methods; base ships did:key/did:peer only |
 | `SigningContext` | `purpose`, `payload_summary`, `requestor: Option<String>` |
 | `Signature` | newtype over `Vec<u8>` |
 | `Ed25519PublicKey` | newtype over `[u8; 32]` |
 | `IssueAuthorizationSignature` | newtype over `Vec<u8>` |
 | `DelegationAuthorization` | `version` (fixed `1`), `vc_hash`, `delegate_did`, `delegate_operator`, `timestamp: u64`, `signer_did`, `signature: Vec<u8>` |
-| `DidRecord` | `did`, `method: DidMethod`, `doc_hash`, `owner`, `block_number` |
-| `DidMethod` | `Key`, `Peer`, `Web` |
+| `DidRecord` | `did`, `method: DidMethod`, `doc_hash` (local did:key/did:peer record) |
+| `DidMethod` | `Key`, `Peer` (no `Web`) |
 | `PeerNumalgo` | `Zero`, `One`, `Two` |
-| `VerifyResult` | `verified`, `integrity: IntegrityStatus`, `address: AddressStatus`, `reason` |
-| `VcVerificationResult` | `verified`, `issuer_resolved`, `issuer_registered`, `reason` |
+| `VcVerificationResult` | `verified`, `issuer_resolved`, `reason` |
 | `Proof` | `type_`, `created`, `verification_method`, `jws` (base58btc POC) |
 | `VerifiableCredential` | W3C fields, `credentialSubject: serde_json::Value`, `proof`, `anchor_id` |
 | `VerifiablePresentation` | W3C fields, `holder`, `verifiableCredential`, `challenge`, `domain`, `disclosures`, `proof` |
@@ -234,30 +299,23 @@ impl DidSdk<Server> {
 | `SelectiveVpRequest` | `credential: VerifiableCredential`, `disclose: Vec<String>` |
 | `VpVerificationResult` | `verified`, `holder_resolved`, `credentials`, `disclosure_count`, `reason` |
 
-Enums:
-
-- `AddressStatus`: `Active`, `Revoked`, `Expired`, `Pending`.
-- `IntegrityStatus`: `Valid`, `Invalid`, `Revoked`, `Expired`, `Unknown`.
-
-`Disclosure` is serialised as `[salt, name, value]`.
-
-### 3.5 Errors
+### 3.3 Errors
 
 | Group | Variants |
 |---|---|
 | Key / signing | `KeyGenerationFailed`, `SigningFailed`, `KeyNotFound`, `UserRejected`, `Timeout` |
 | VC / DID | `VcNotFound`, `UnsupportedDidMethod`, `DidResolutionFailed`, `VcVerificationFailed` |
 | Selective disclosure | `DisclosureHashMismatch`, `DisclosureDuplicate`, `DisclosureMissing`, `SdAlgUnsupported` |
-| Backend / input | `BackendUnavailable`, `InvalidArgument`, `Unsupported`, `ConfigError` |
+| Input / availability | `InvalidArgument`, `Unsupported`, `ConfigError` |
 
 `UserRejected` is a first-class variant and maps 1:1 to Python `UserRejectedError` and Node
 `code === "UserRejected"`.
 
-### 3.6 Server request handler
+### 3.4 User request handler
 
 ```rust
 #[async_trait]
-pub trait ServerRequestHandler: Send + Sync {
+pub trait RequestHandler: Send + Sync {
     async fn on_challenge(&self, challenge: &str, requestor: &str)
         -> Result<SignatureResponse, DidSdkError>;
     async fn on_vp_request(&self, credential_types: &[String], challenge: &str)
@@ -267,17 +325,17 @@ pub trait ServerRequestHandler: Send + Sync {
 }
 ```
 
-Responses contain `approved: bool` and `reason: Option<String>`; rejection maps to
-`DidSdkError::UserRejected`.
+`RequestHandler` replaces the legacy `ServerRequestHandler`. Responses contain `approved: bool`
+and `reason: Option<String>`; rejection maps to `DidSdkError::UserRejected`.
 
-### 3.7 Signing objects
+### 3.5 Signing objects
 
-`did-sdk` produces two different authorization declarations. They are not interchangeable.
+`did-sdk` produces two authorization declarations. They are not interchangeable.
 
 | Signing object | Produced by | Purpose |
 |---|---|---|
-| `IssuedVc-v1` → `IssueAuthorizationSignature` | issuer (`DidSdk<Client>`) | authorise issuance of a VC |
-| `DelegationAuthorization-v1` → `DelegationAuthorization` | user A / holder (`DidSdk<Client>`) | authorise a chain owner to submit an anchor on the user's behalf (path 3) |
+| `IssuedVc-v1` → `IssueAuthorizationSignature` | issuer (`DidSdk`) | authorise issuance of a VC |
+| `DelegationAuthorization-v1` → `DelegationAuthorization` | holder (`DidSdk`) | authorise a service/chain owner to submit an anchor on the user's behalf |
 
 Byte layouts (UTF-8, `\n` between lines, no trailing newline, built only by
 `keyvault_core::signing_input::*`):
@@ -290,6 +348,10 @@ IssuedVc-v1
 {vc_hash}
 ```
 
+`sign_issue_authorization(subject_did, vc_type, vc_hash, timestamp)` uses the active local
+`did:key`; the `timestamp` argument is **not** part of `IssuedVc-v1`. Adding time binding requires
+`IssuedVc-v2`.
+
 ```text
 DelegationAuthorization-v1
 {vc_hash}
@@ -298,23 +360,13 @@ DelegationAuthorization-v1
 {timestamp}
 ```
 
-`sign_issue_authorization(subject_did, vc_type, vc_hash, timestamp)`:
-
-- the `timestamp` argument is **not** part of `IssuedVc-v1`; it is not a replay-protection field;
-- use `sign_delegation_authorization` when a time-bound authorization is required;
-- adding time binding to issuance requires a new `IssuedVc-v2`; `IssuedVc-v1` must not change.
-
 `sign_delegation_authorization(vc_hash, delegate_did, delegate_operator, timestamp)`:
 
-- signs `DelegationAuthorization-v1` with the active `did:key` `ClientDid`/Ed25519 key;
-- requires an active `did:key`; with `did:peer` it returns
-  `DidSdkError::Unsupported("delegation authorization requires did:key")`;
-- validates non-empty `vc_hash` / `delegate_did` / `delegate_operator`, a `did:` prefixed
-  `delegate_did`, and `timestamp > 0`; violations return `DidSdkError::InvalidArgument`;
-- goes through `ServerRequestHandler::on_authorization_request` (`fields = ["DelegationAuthorization"]`,
-  `purpose = "delegation"`, `requestor = delegate_did`); rejection returns `UserRejected`;
-- `DelegationAuthorization` is self-contained: `signer_did` is the did:key whose public key verifies
-  `signature`, so the chain owner needs no did-sdk internals.
+- requires a local `did:key`; with `did:peer` returns `Unsupported`;
+- validates non-empty fields, `did:`-prefixed `delegate_did`, and `timestamp > 0`;
+- goes through `RequestHandler::on_authorization_request`; rejection returns `UserRejected`;
+- `DelegationAuthorization` is self-contained (`signer_did` + `signature`); chain-owner verifies
+  independently.
 
 JSON envelope (`DelegationAuthorization::to_bytes`, compact `serde_json::to_vec`):
 
@@ -322,17 +374,11 @@ JSON envelope (`DelegationAuthorization::to_bytes`, compact `serde_json::to_vec`
 {"version":1,"vc_hash":"blake2b:<hex>","delegate_did":"did:web:...","delegate_operator":"5...","timestamp":1700000000,"signer_did":"did:key:z...","signature":[0,1,...]}
 ```
 
-- the signature covers only the `DelegationAuthorization-v1` bytes above, never the JSON envelope
-  (field order is therefore irrelevant to verification);
-- `signature` is a raw 64-byte Ed25519 signature, JSON-encoded as an array of byte values;
-- `from_bytes` re-validates `version == 1`, non-empty fields, `did:` `delegate_did`,
-  `did:key:` `signer_did` and `timestamp > 0`;
-- `DelegationAuthorization::verify()` re-derives the signing input and verifies it with the
-  `signer_did` key (client-side self-check and tests; the chain owner must still verify independently).
+The signature covers only the `DelegationAuthorization-v1` bytes, never the JSON envelope.
 
-### 3.8 VC hash functions
+### 3.6 VC hash functions
 
-The three hash functions are exported at the crate root (`did_sdk::...`).
+Exported at the crate root:
 
 | Function | Drops `proof` | Drops `anchor_id` | Returns |
 |---|---|---|---|
@@ -340,13 +386,9 @@ The three hash functions are exported at the crate root (`did_sdk::...`).
 | `vc_hash` | no | no | lowercase hex (64 chars, no prefix) |
 | `anchor_payload_hash` | yes | yes | `blake2b:<lowercase hex>` |
 
-- all three hash the compact `serde_json::to_vec` JSON with BLAKE2b-256; field order is fixed by the
-  `VerifiableCredential` struct (no canonical-JSON sorting);
-- `anchor_payload_hash` is byte-identical to `chain-sdk::sd::payload_hash` (v0.1.1);
-  `vc_hash_without_proof` matches the per-VC hash used by `chain-sdk::sd::vc_signing_input`, and
-  `vc_hash` matches the per-VC hash used by `chain-sdk::sd::vp_signing_input`;
-- `anchor_payload_hash` is the value user A signs in `DelegationAuthorization.vc_hash`; the chain
-  owner recomputes it from the VC when verifying (see 8.4).
+All three hash compact `serde_json::to_vec` with BLAKE2b-256; field order is fixed by the
+`VerifiableCredential` struct. `anchor_payload_hash` is byte-identical to chain-sdk's
+payload hash; `vc_hash_without_proof`/`vc_hash` match chain-sdk's per-VC hashes.
 
 ---
 
@@ -354,165 +396,48 @@ The three hash functions are exported at the crate root (`did_sdk::...`).
 
 | Method | Generation / resolution | Offline proof verification | Rotation |
 |---|---|---|---|
-| `did:key` | client generates; decode Ed25519 key from string | yes | replace DID |
-| `did:peer:0/2` | client generates; key embedded | yes | static |
-| `did:peer:1` | client generates; document hash + local document | yes, with local document | static |
-| `did:web` | server resolves HTTPS `did.json` | requires document | document-defined |
+| `did:key` | local generate; decode Ed25519 key from string | yes | replace DID |
+| `did:peer:0/2` | local generate; key embedded | yes | static |
+| `did:peer:1` | local generate; document hash + local document | yes, with local document | static |
+| `did:web` | **not supported by did-sdk; chain-sdk service extension** | chain-sdk | chain-sdk |
 
-POC encoding:
+### 4.1 Resolution rules
 
-- `did:peer:0/2`: `did:peer:<0|2>z<multibase(0xED01 || key)>`;
-- `did:peer:1`: `did:peer:1z<base58btc(blake2b256(document))>`, document cached locally.
-
-`did:web`:
-
-- `did:web:example.com` → `https://example.com/.well-known/did.json`;
-- `did:web:example.com:user:alice` → `https://example.com/user/alice/did.json`;
-- percent-encoded port (`%3A`) is decoded.
+- did-sdk resolves its local `did:key`/`did:peer` without network access.
+- `did:web`, chain-resolved DIDs and their documents are chain-sdk capabilities; did-sdk must not
+  silently fetch them.
 
 ---
 
-## 5. Configuration and Construction
+## 5. Key Management
 
-### 5.1 Client TOML
+- Private keys remain in the host `KeyVault`; did-sdk never exports seed/private bytes.
+- The default `FileKeystore` (Argon2id + ChaCha20-Poly1305, namespace subdirectories) is a POC;
+  user-facing hosts should inject their own `KeyVault`.
+- AIMail's per-address `did/keys/<keyid>` layout is a host `KeyVault` implementation; did-sdk
+  owns the DID/key operations and the injection interface, not the address directory policy.
+- A local DID may carry a generic `label`/handle; did-sdk does not interpret email/address.
+- Signing is user-confirmed by default; rejection maps to `UserRejected`. The target model is
+  `LocalDid` + explicit `sign_with_did`. There is no M1/M2 compatibility alias.
 
-```toml
-[did_sdk]
-mode = "mock"                 # mock | centralized
-subject_kind = "client"
-vc_storage_path = "./vc_store"
-cache_ttl_secs = 600
+---
 
-[did_sdk.key_vault]
-scheme = "file-keystore"      # file-keystore | memory-keystore
-path = "./identity-keys"
-password_env = "DID_SDK_KEYVAULT_PASSWORD"
+## 6. VC Wallet, Verification and Selective Disclosure
 
-[did_sdk.centralized]
-endpoint = "http://127.0.0.1:8080"
-```
+### 6.1 VC wallet capabilities
 
-### 5.2 Server TOML
-
-```toml
-[did_sdk]
-mode = "centralized"
-subject_kind = "server"
-participant_did = "did:web:issuer.example.com:mail"
-vc_storage_path = "./participant-vc-store"
-
-# enabled by default; set key_vault = None for production
-[did_sdk.key_vault]
-scheme = "file-keystore"
-path = "./participant-keys"
-
-[did_sdk.centralized]
-endpoint = "http://127.0.0.1:8080"
-```
-
-`[did_sdk.chain]`, `DID_SDK_CHAIN_ENDPOINT` and `DID_SDK_CHAIN_PALLET` do not exist.
-
-### 5.3 Factories
-
-```rust
-pub fn build_client_sdk(cfg: &ClientConfig) -> Result<Arc<DidSdk<Client>>, DidSdkError>;
-pub fn build_server_sdk(cfg: &ServerConfig) -> Result<Arc<DidSdk<Server>>, DidSdkError>;
-
-pub fn build_client_sdk_with_backend(
-    cfg: &ClientConfig, backend: Arc<dyn Backend>, vault: Arc<dyn KeyVault>,
-) -> Result<Arc<DidSdk<Client>>, DidSdkError>;
-pub fn build_server_sdk_with_backend(
-    cfg: &ServerConfig, backend: Arc<dyn Backend>,
-) -> Result<Arc<DidSdk<Server>>, DidSdkError>;
-```
-
-`ServerConfig.key_vault` defaults to `Some(FileKeystore)`; `None` disables the local signer.
-
-### 5.4 Environment variables
-
-| Variable | Overrides |
+| Capability | did-sdk base |
 |---|---|
-| `DID_SDK_HOME` | root directory |
-| `DID_SDK_MODE` | `mock` / `centralized` |
-| `DID_SDK_CONFIG_FILE` | TOML path |
-| `DID_SDK_VC_STORAGE_PATH` | VC directory |
-| `DID_SDK_KEYVAULT_SCHEME` | file / memory |
-| `DID_SDK_KEYVAULT_PATH` | key directory |
-| `DID_SDK_KEYVAULT_PASSWORD` | password |
-| `DID_SDK_KEYVAULT_PASSWORD_FILE` | password file |
-| `DID_SDK_CENTRALIZED_ENDPOINT` | centralized endpoint |
-| `DID_SDK_CACHE_TTL_SECS` | DID cache TTL |
-| `DID_SDK_VC_STORAGE_PASSWORD` | VC encryption password when no KeyVault |
+| `store_vc` / `get_vc` / `list_vcs` / `remove_vc` | yes |
+| `build_vp` | yes |
+| `assemble_vc_with_proof` | **no** (chain-sdk service) |
+| `verify_vc` | yes (methods supported by did-sdk) |
+| `store_vc_with_disclosures` / `get_vc_with_disclosures` | yes |
+| `list_disclosable_attributes` | yes |
+| `build_vp_selective` | yes |
+| `verify_vp` | yes (methods supported by did-sdk; anchor checks in chain-sdk) |
 
-### 5.5 Distribution artifacts
-
-| Artifact | Client | Server |
-|---|---|---|
-| Rust | `did-sdk-client` | `did-sdk-server` |
-| Python | `did-sdk-client` (`did_sdk`) | `did-sdk-server` (`did_sdk_server`) |
-| Node | `@did-sdk/client` | `@did-sdk/server` |
-
----
-
-## 6. Backends
-
-### 6.1 Mock
-
-```rust
-impl MockBackend {
-    pub fn new() -> Self;
-    pub fn with_auto_confirm(self) -> Self;
-    pub fn with_auto_reject(self) -> Self;
-    pub fn with_signing_delay(self, ms: u64) -> Self;
-    pub async fn insert_did(&self, record: DidRecord);
-}
-```
-
-No anchor state and no `get_anchor`.
-
-### 6.2 Centralized
-
-Only `GET /dids/{did}`. DID records are cached for `cache_ttl_secs`. There is no anchor preview
-endpoint in `did-sdk`; anchor checks belong to `chain-sdk`.
-
-### 6.3 R1 boundary
-
-- No `ChainBackend`, no `DidSdkMode::Chain`.
-- No `get_anchor` on `DidSdk`, `Backend` or bindings.
-- No `subxt` / `scale-value` in `Cargo.toml` or the dependency tree.
-- Signing and verification are independent of anchor state.
-
----
-
-## 7. Key Management
-
-| Mode | Namespace | Key type | Notes |
-|---|---|---|---|
-| Client | `client-did/` | Ed25519 | `FileKeystore` POC; device keystore in production |
-| Server (dev/test) | `participant-did/` | Ed25519 | optional local signer |
-| Server (production) | — | — | `key_vault = None`; external `Proof` |
-
-- Private keys never leave `KeyVault`.
-- Client signing is user-confirmed; rejection is `UserRejected`.
-- Neither mode holds chain-account private keys or submits extrinsics.
-- FileKeystore uses Argon2id + ChaCha20-Poly1305 and namespace subdirectories.
-
----
-
-## 8. VC Wallet and Encryption
-
-| Capability | Client | Server |
-|---|---|---|
-| `store_vc` / `get_vc` / `list_vcs` / `remove_vc` | yes | yes |
-| `build_vp` | signed | signed if signer, otherwise unsigned |
-| `assemble_vc_with_proof` | — | yes |
-| `verify_vc` | — | yes |
-| `store_vc_with_disclosures` / `get_vc_with_disclosures` | yes | yes |
-| `list_disclosable_attributes` | yes | yes |
-| `build_vp_selective` | yes | signed if signer |
-| `verify_vp` | — | yes |
-
-### 8.1 Encrypted storage
+### 6.2 Encrypted storage
 
 Each VC file:
 
@@ -526,9 +451,9 @@ DVCS | version | nonce(12) | ciphertext | tag(16)
 - the encrypted envelope contains `{ vc, disclosures }`;
 - legacy plaintext VC files are migrated on read.
 
-### 8.2 Selective Disclosure for VCs
+### 6.3 Selective Disclosure for VCs
 
-#### 8.2.1 VC shape
+#### 6.3.1 VC shape
 
 ```json
 {
@@ -544,7 +469,7 @@ DVCS | version | nonce(12) | ciphertext | tag(16)
 Mandatory claims stay in plaintext. Disclosable claims are removed from the subject and represented
 only by salted hashes in `_sd`.
 
-#### 8.2.2 Hash and disclosure
+#### 6.3.2 Hash and disclosure
 
 ```text
 Disclosure = [salt, name, value]
@@ -556,7 +481,7 @@ H = SHA-256( base64url(salt) || base64url(name) || base64url(value) )
 - `_sd` stores base64url(H), `_sd_alg = "sha-256"`;
 - disclosures are not part of the VC body; they are stored in the same encrypted envelope.
 
-#### 8.2.3 Issuance
+#### 6.3.3 Issuance
 
 ```rust
 let (vc, disclosures) =
@@ -564,9 +489,7 @@ let (vc, disclosures) =
 sdk.store_vc_with_disclosures(vc, disclosures).await?;
 ```
 
-Supported by `DidSdk<Client>` and by `DidSdk<Server>` when a local signer is configured.
-
-#### 8.2.4 Presentation
+#### 6.3.4 Presentation
 
 ```rust
 let vp = sdk.build_vp_selective(
@@ -579,8 +502,7 @@ let vp = sdk.build_vp_selective(
 ).await?;
 ```
 
-- only selected disclosures are sent;
-- `disclosures` is present (possibly `[]`);
+- only selected disclosures are sent; `disclosures` is present (possibly `[]`);
 - holder signature uses `vp_sd_v1`:
 
 ```text
@@ -596,7 +518,7 @@ VP-SD-v1
 `disclosures_hash` is SHA-256 (hex) of the canonical disclosure array; `vc_hash` is SHA-256 (hex)
 of the full VC JSON. See `selective-disclosure-interop.md` for the byte-level contract.
 
-#### 8.2.5 Verification
+#### 6.3.5 Verification
 
 `verify_vp` order:
 
@@ -606,134 +528,160 @@ of the full VC JSON. See `selective-disclosure-interop.md` for the byte-level co
 4. each disclosure hash matches an `_sd` entry;
 5. reject duplicate names;
 6. reject unsupported `_sd_alg`;
-7. anchor/revocation checks are performed separately by `chain-sdk`.
+7. anchor/revocation/chain resolution is performed separately by chain-sdk.
 
-### 8.3 Privacy boundaries
+`verify_vc` verifies issuer proof/expiration/disclosures for DID methods supported by did-sdk.
+`did:web` VC verification and chain anchor checks belong to chain-sdk.
+
+### 6.4 Privacy boundaries
 
 - Prevented: hidden claims, forged disclosures, cross-VC linkability, dictionary attacks.
 - Not prevented: linkability across presentations of the same VC, colluding verifiers, verifier
   retention of disclosed data.
 - BBS+ is not included; it is a future upgrade path for unlinkability and predicates.
 
-### 8.4 Delegated anchoring (path 3)
+### 6.5 Delegated anchoring (user-side helper)
 
 User A issues a VC with `did-sdk` and authorises a chain owner to submit the anchor on the user's
-behalf. `did-sdk` does not submit anchors or query chains; it only produces the self-contained
+behalf. did-sdk does **not** submit anchors or query chains; it produces the self-contained
 authorization that the chain owner carries to `submit_delegated_anchor`.
 
 ```rust
 let now = std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)?
-    .as_secs(); // caller-chosen Unix seconds
+    .as_secs();
 let (vc, disclosures) = sdk.issue_selective_vc(claims, &["name".into()])?;
 sdk.store_vc_with_disclosures(vc.clone(), disclosures).await?;
-
-// Anchor payload hash: VC without proof / anchor_id, "blake2b:<hex>".
 let vc_hash = did_sdk::anchor_payload_hash(&vc)?;
-
 let authorization = sdk
     .sign_delegation_authorization(
         &vc_hash,
-        "did:web:identity.example.com:chain-owner", // chain owner did:web
-        "5GrwvaEF5zXb26Fz9rcQpDWSZ",                // chain owner SS58
+        "did:web:identity.example.com:chain-owner",
+        "5GrwvaEF5zXb26Fz9rcQpDWSZ",
         now,
     )
     .await?;
-let bytes = authorization.to_bytes()?; // passed to the chain owner as authorization_signature
 ```
 
-Chain-owner verification (outside `did-sdk`):
-
-1. parse with `DelegationAuthorization::from_bytes` (or the JSON shape in 3.7);
-2. verify `signature` with the `signer_did` did:key public key (`DelegationAuthorization::verify`
-   may be used for a self-check);
-3. check `signer_did == issuer_did`, `vc_hash` matches the submitted VC, and `timestamp` freshness;
-4. check `delegate_did` / `delegate_operator` against the chain owner's own identity;
-5. submit the anchor with `payload_hash = "blake2b:" + H(IssuedVc-v1 input)`.
-
-The chain owner recomputes `anchor_payload_hash` from the VC and compares it with the signed
-`vc_hash`; it never trusts unsigned fields.
+Chain-owner verification (outside did-sdk) recomputes `anchor_payload_hash` and verifies
+`signature` with `signer_did`; it never trusts unsigned fields.
 
 ---
 
-## 9. Security Constraints
+## 7. Configuration and Construction
+
+### 7.1 Unified config
+
+Target config has no mode, centralized endpoint, participant DID or did:web fields:
+
+```toml
+[did_sdk]
+vc_storage_path = "./vc_store"
+
+[did_sdk.key_vault]
+scheme = "file-keystore"
+path = "./identity-keys"
+password_env = "DID_SDK_KEYVAULT_PASSWORD"
+password_file = "./keyvault.password"
+```
+
+Host-supplied Vault implementations are injected through the constructor; the config file only
+configures the built-in POC.
+
+### 7.2 Factories
+
+```rust
+pub fn build_did_sdk(cfg: &DidSdkConfig) -> Result<Arc<DidSdk>, DidSdkError>;
+pub fn build_did_sdk_with_vault(
+    cfg: &DidSdkConfig, vault: Arc<dyn KeyVault>,
+) -> Result<Arc<DidSdk>, DidSdkError>;
+pub fn build_did_sdk_with_vault_and_resolver(
+    cfg: &DidSdkConfig, vault: Arc<dyn KeyVault>, resolver: Arc<dyn DidResolver>,
+) -> Result<Arc<DidSdk>, DidSdkError>;
+```
+
+`DidResolver` is the non-native DID resolver extension point. Its shape is:
+
+```rust
+#[async_trait]
+pub trait DidResolver: Send + Sync {
+    async fn resolve_did(&self, did: &str) -> Result<Option<DidDocument>, DidSdkError>;
+}
+```
+
+The base does not implement `did:web`; chain-sdk supplies the `did:web`/chain resolver. The
+current legacy `Server` path still injects a private transitional HTTP resolver until M3.0c/M3.0d
+removes that path. `build_did_sdk`/`build_did_sdk_with_vault` use only built-in did:key/did:peer;
+`build_did_sdk_with_vault_and_resolver` takes the host vault and resolver together.
+
+Final factory names: `build_did_sdk`, `build_did_sdk_with_vault`,
+`build_did_sdk_with_vault_and_resolver`. They are constructor names only; wire/storage/key formats
+are unaffected. Legacy `build_client_sdk`/`build_server_sdk`/`ServerConfig` names are removed with
+no compatibility aliases (M1/M2 were not production; bindings are rewritten directly).
+
+### 7.3 Distribution artifacts
+
+- Base SDK: `did-sdk` (Rust), plus base client bindings.
+- Service SDK: `chain-sdk` (Rust) provides did:web, participant/service signing, service VC
+  assembly and chain access.
+- `did-sdk-client` and `did-sdk-server` artifacts are removed with no migration aliases; M1/M2
+  were not production. Python/Node bindings are rewritten directly: base bindings in did-sdk,
+  service bindings in chain-sdk. The service artifact is owned by chain-sdk.
+
+---
+
+## 8. Security Constraints
 
 | Constraint | Requirement |
 |---|---|
-| Mode isolation | no illegal Client/Server calls |
-| Client key isolation | keys never leave `KeyVault` |
-| User confirmation | `UserRejected` on denial |
-| Server production | no signing private key |
-| Chain account keys | never held; no extrinsics |
-| Chain queries | none; no `get_anchor` / `subxt` |
+| Key isolation | private keys never leave `KeyVault`; no export API |
+| User confirmation | user may reject; `UserRejected` |
+| Service separation | did-sdk has no participant/server signing and no did:web |
+| Chain separation | no chain-account keys, extrinsics, anchors or chain queries |
 | VC encryption | `DVCS` ciphertext for VC + disclosures |
 | SD signatures | `vp_sd_v1` covers VC hashes and disclosure hash |
 | Delegation signatures | `DelegationAuthorization-v1` covers `vc_hash`, `delegate_did`, `delegate_operator`, `timestamp` |
+| Multi-DID | signer is selected explicitly; wrong DID/key is rejected |
 
 ---
 
-## 10. Acceptance
-
-### 10.1 Core contract
+## 9. Acceptance (target)
 
 | ID | Criterion |
 |---|---|
-| D1 | Contract covers DID methods, VC wallet and selective disclosure |
-| D2 | Client/Server methods are compile-time isolated |
-| D3 | `mock` / `centralized` mode switching |
-| D4 | Both backends have identical semantics and errors |
-| D5 | `did:key`, `did:peer:0/1/2`, `did:web` |
-| D6 | Mock confirm/reject/delay policies |
-| D7 | Centralized performs only read-only DID GETs |
-| D8 | No Chain backend and no `subxt` |
-| D9 | Client keys stay in KeyVault; user confirmation |
-| D10 | No chain-account private keys or extrinsics |
-| D11 | `keyvault-core` integration with namespace isolation |
-| D12 | One VC wallet semantic for both modes |
-| D13 | Production Server holds no signing key |
-| D14 | Cross-backend consistency tests |
-| D15 | `verify_vc`: issuer + proof + expiration |
-| D16 | `cargo tree -p did-sdk` has no `subxt` |
-| D17 | No `get_anchor` / chain-query interface |
-| D18 | Signing/verification do not read anchor state |
-| D19 | `DelegationAuthorization` / `sign_delegation_authorization` match `DelegationAuthorization-v1`; tampering fails verification and `UserRejected` propagates |
-| D20 | `anchor_payload_hash` is byte-identical to `chain-sdk::sd::payload_hash`; hash functions follow the 3.8 table |
+| D1 | One `DidSdk` type; no Client/Server modes, no did-sdk-client/server artifacts |
+| D2 | Built-in DID methods did:key/did:peer; no did:web implementation in did-sdk (resolver extension may accept chain-sdk-supplied docs) |
+| D3 | VC wallet supports issue/store/list/present/verify and SD |
+| D4 | `verify_vc`/`verify_vp` available in base for supported methods |
+| D5 | did-sdk has no chain access, no subxt, no anchor/participant/governance |
+| D6 | Multi-DID, explicit signer, attach existing key id, host KeyVault |
+| D7 | User confirmation and `UserRejected` |
+| D8 | Chain-sdk is the service superset; it owns did:web and service VC assembly |
+| D9 | `cargo tree -p did-sdk` has no chain-sdk/chain-owner/subxt dependency |
+| D10 | Existing VC/SD wire formats and VC encryption remain compatible |
+| D11 | `DelegationAuthorization`/`IssuedVc-v1` helpers remain user-side and verify against specification |
+| D12 | Selective-disclosure wire tests pass (see §6.3 and SD interop) |
 
-### 10.2 Selective disclosure
+### 9.1 Release evidence
 
-| ID | Criterion |
-|---|---|
-| I1–I6 | Salt, `_sd`, independent salts, disclosures, encrypted delivery |
-| SD-D1–D5 | Bound encrypted storage, user selection, filtering, VP field, signature coverage |
-| V1–V7 | Holder/VC signatures, hash matching, hidden claims, tamper and duplicate detection |
-| P1–P3 | Per-VC salt uniqueness, same-VC linkability documented, dictionary resistance |
-
-### 10.3 Release evidence
-
-`v0.2.1` (additive delegation authorization):
-
-- Implementation commit: `8fe8ba3`; Rust tests: keyvault-core 28, did-sdk 68 (96 total).
-- Local gates: `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features -- -D warnings`,
-  `cargo test --locked --all-features`, `cargo doc --no-deps` — all green.
-- Release tag: `v0.2.1` (annotated tag object `e51c8af` → commit `6f8afb6`); `.github/workflows/release.yml` runs on tag push.
-
-`v0.2.0` (selective disclosure):
-
-- Implementation commit: `ffd59fd`; tests: keyvault-core 28, did-sdk 55, Python 13, Node 11.
-- Release tag: `v0.2.0` (`6e1b97d`); release workflow: `43271664581`.
-- CI: `ci` 43268561991, `rust-musl` 43268561636, `python` 43268561958,
-  `node` 43268561892, `cross-lang` 43268561597.
+- v0.2.1 and earlier evidence remains historical; see the legacy contract archive.
+- v0.3.0 target evidence must include the unified-surface ABI tests, VC verification, multi-DID,
+  existing-key attach, host KeyVault injection, and the chain-sdk service-superset handoff.
+- Current working tree has the fully single `DidSdk`; legacy config/backends are removed
+  implementation. The v0.3.0 tag is pending.
 
 ---
 
-## 11. Compatibility and Change Control
+## 10. Compatibility and Change Control
 
-- `v0.1.0` did not contain selective disclosure; `v0.2.0` does.
-- `v0.2.1` is additive over `v0.2.0`: `DelegationAuthorization`, `sign_delegation_authorization`,
-  `anchor_payload_hash`, public `vc_hash` / `vc_hash_without_proof`, and
-  `DelegationAuthorization::verify`. Existing signatures, wire formats and error variants are unchanged.
-- `v0.1.0` used `chain` backend; R1 removed it before `v0.2.0`.
-- Breaking changes require a major/minor version decision and updates to this document,
-  `KeyVaultCore-Interface-Contract.md` and `selective-disclosure-interop.md`.
-- The code is authoritative; this document must be updated in the same change as any public API
-  modification.
+- v0.2.1 is additive over v0.2.0 (DelegationAuthorization, anchor hash helpers).
+- v0.3.0 target is a **breaking restructuring** of the legacy Client/Server split: single base
+  SDK; `did:web` and service features move to chain-sdk; VC verification becomes base.
+- IDs/types that move to chain-sdk must be defined there and re-exported from did-sdk's base only
+  where they are generic; no second copy of the base API.
+- Wire formats for existing VC/SD/DelegationAuthorization objects remain unchanged.
+- Breaking changes require version decision and updates to this document,
+  `KeyVaultCore-Interface-Contract.md`, `selective-disclosure-interop.md` and the chain-sdk
+  contract.
+- The code is authoritative once implemented; this contract and target tests must be updated in
+  the same change.

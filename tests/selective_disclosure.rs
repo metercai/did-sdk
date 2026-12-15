@@ -8,34 +8,21 @@
 
 use std::path::Path;
 
-use did_sdk::{
-    ClientConfig, DidSdkError, DidSdkMode, SelectiveVpRequest, ServerConfig, build_client_sdk,
-    build_server_sdk,
-};
+use did_sdk::{DidSdkConfig, DidSdkError, SelectiveVpRequest, build_did_sdk};
 use secrecy::SecretString;
 
-fn client_config(dir: &Path) -> ClientConfig {
-    let mut config = ClientConfig::default();
-    config.mode = DidSdkMode::Mock;
+fn client_config(dir: &Path) -> DidSdkConfig {
+    let mut config = DidSdkConfig::default();
     config.vc_storage_path = dir.join("client-vc");
     config.key_vault.scheme = "memory-keystore".into();
     config.resolved_password = Some(SecretString::from("test".to_string()));
     config
 }
 
-fn server_config(dir: &Path) -> ServerConfig {
-    let mut config = ServerConfig::default();
-    config.mode = DidSdkMode::Mock;
-    config.participant_did = "did:web:issuer.example.com".into();
-    config.vc_storage_path = dir.join("server-vc");
-    config.key_vault = None;
-    config
-}
-
 #[tokio::test]
 async fn issue_selective_store_and_verify_vp() {
     let dir = tempfile::tempdir().unwrap();
-    let client = build_client_sdk(&client_config(dir.path())).unwrap();
+    let client = build_did_sdk(&client_config(dir.path())).unwrap();
     client.generate_did_key().unwrap();
 
     let (vc, disclosures) = client
@@ -83,8 +70,7 @@ async fn issue_selective_store_and_verify_vp() {
     assert_eq!(vp_disclosures[0].name, "name");
     assert!(vp.proof.is_some());
 
-    let server = build_server_sdk(&server_config(dir.path())).unwrap();
-    let result = server.verify_vp(&vp, "challenge-1").await.unwrap();
+    let result = client.verify_vp(&vp, "challenge-1").await.unwrap();
     assert!(result.verified, "reason: {:?}", result.reason);
     assert_eq!(result.disclosure_count, 1);
     assert!(result.credentials[0].verified);
@@ -93,7 +79,7 @@ async fn issue_selective_store_and_verify_vp() {
 #[tokio::test]
 async fn empty_selection_hides_everything_but_still_verifies() {
     let dir = tempfile::tempdir().unwrap();
-    let client = build_client_sdk(&client_config(dir.path())).unwrap();
+    let client = build_did_sdk(&client_config(dir.path())).unwrap();
     client.generate_did_key().unwrap();
     let (vc, disclosures) = client
         .issue_selective_vc(
@@ -117,14 +103,13 @@ async fn empty_selection_hides_everything_but_still_verifies() {
         .await
         .unwrap();
     assert!(vp.disclosures.as_ref().unwrap().is_empty());
-    let server = build_server_sdk(&server_config(dir.path())).unwrap();
-    assert!(server.verify_vp(&vp, "c").await.unwrap().verified);
+    assert!(client.verify_vp(&vp, "c").await.unwrap().verified);
 }
 
 #[tokio::test]
 async fn tampered_disclosure_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
-    let client = build_client_sdk(&client_config(dir.path())).unwrap();
+    let client = build_did_sdk(&client_config(dir.path())).unwrap();
     client.generate_did_key().unwrap();
     let (vc, disclosures) = client
         .issue_selective_vc(
@@ -148,9 +133,8 @@ async fn tampered_disclosure_is_rejected() {
         .await
         .unwrap();
     vp.disclosures.as_mut().unwrap()[0].value = serde_json::json!("Mallory");
-    let server = build_server_sdk(&server_config(dir.path())).unwrap();
     assert!(matches!(
-        server.verify_vp(&vp, "c").await,
+        client.verify_vp(&vp, "c").await,
         Err(DidSdkError::DisclosureHashMismatch(_))
     ));
 }
@@ -158,7 +142,7 @@ async fn tampered_disclosure_is_rejected() {
 #[tokio::test]
 async fn duplicate_selection_and_unknown_attribute_are_rejected() {
     let dir = tempfile::tempdir().unwrap();
-    let client = build_client_sdk(&client_config(dir.path())).unwrap();
+    let client = build_did_sdk(&client_config(dir.path())).unwrap();
     client.generate_did_key().unwrap();
     let (vc, disclosures) = client
         .issue_selective_vc(
