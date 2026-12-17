@@ -12,14 +12,17 @@ use async_trait::async_trait;
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 use ed25519_dalek::Signer as _;
+use hkdf::Hkdf;
 use secrecy::{ExposeSecret, SecretString};
+use sha2::Sha256;
 use zeroize::Zeroize;
 
 use crate::crypto::blake2::blake2b256;
 use crate::crypto::{account_id_to_ss58, encode_did_key, ss58_to_account_id};
 use crate::fsutil::{atomic_write, now_unix};
 use crate::{
-    KeyAlgorithm, KeyId, KeyNamespace, KeyVault, KeyVaultError, Keypair, PublicKey, Signature,
+    DerivedSecret, KeyAlgorithm, KeyId, KeyNamespace, KeyVault, KeyVaultError, Keypair, PublicKey,
+    Signature,
 };
 
 pub mod format;
@@ -52,6 +55,9 @@ impl FileKeystore {
             KeyNamespace::ChainAccount,
             KeyNamespace::ParticipantDid,
             KeyNamespace::ClientDid,
+            KeyNamespace::ServiceDid,
+            KeyNamespace::IssuerDid,
+            KeyNamespace::Attestation,
         ] {
             std::fs::create_dir_all(path.join(namespace.dir_name()))?;
         }
@@ -466,6 +472,62 @@ impl KeyVault for FileKeystore {
             });
         }
         self.sign(key_id, payload).await
+    }
+
+    async fn derive_key(
+        &self,
+        key_id: &KeyId,
+        expected_namespace: KeyNamespace,
+        context: &[u8],
+        length: usize,
+    ) -> Result<DerivedSecret, KeyVaultError> {
+        let actual_namespace = key_id.namespace().ok_or_else(|| {
+            KeyVaultError::InvalidKeyFormat(format!("missing namespace prefix: {}", key_id.0))
+        })?;
+        if actual_namespace != expected_namespace {
+            return Err(KeyVaultError::NamespaceViolation {
+                key: key_id.0.clone(),
+                actual: actual_namespace,
+                expected: expected_namespace,
+            });
+        }
+        if expected_namespace != KeyNamespace::ServiceDid {
+            return Err(KeyVaultError::Unsupported);
+        }
+        if length == 0 || length > 255 * 32 {
+            return Err(KeyVaultError::DerivationFailed(format!(
+                "invalid derived length {length}"
+            )));
+        }
+        let mut guard = self.unlocked.write().await;
+        if !guard.contains_key(key_id) {
+            let entry = self.unlock(key_id).await?;
+            guard.insert(key_id.clone(), entry);
+        }
+        let (_, algorithm, keypair) = guard
+            .get(key_id)
+            .ok_or_else(|| KeyVaultError::KeyNotFound(key_id.0.clone()))?;
+        if *algorithm != KeyAlgorithm::Ed25519 {
+            return Err(KeyVaultError::AlgorithmMismatch {
+                key: key_id.0.clone(),
+                actual: *algorithm,
+                expected: KeyAlgorithm::Ed25519,
+            });
+        }
+        let Keypair::Ed25519(signing_key) = keypair else {
+            return Err(KeyVaultError::AlgorithmMismatch {
+                key: key_id.0.clone(),
+                actual: *algorithm,
+                expected: KeyAlgorithm::Ed25519,
+            });
+        };
+        let mut seed = signing_key.to_bytes();
+        let hkdf = Hkdf::<Sha256>::new(None, &seed);
+        seed.zeroize();
+        let mut out = vec![0u8; length];
+        hkdf.expand(context, &mut out)
+            .map_err(|error| KeyVaultError::DerivationFailed(error.to_string()))?;
+        Ok(DerivedSecret::new(out))
     }
 }
 

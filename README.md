@@ -4,12 +4,12 @@
 一个 `DidSdk` 类型，不再区分 `did-sdk-client` / `did-sdk-server`；服务侧能力由 `chain-sdk` 作为
 did-sdk 的超集提供（`did:web`、参与方/发行方签名、服务侧 VC 组装、链访问）。
 
-> **状态：目标契约 v0.3.0（实现中）。** `DidSdk` 已是单一非泛型结构体（无 `Client`/`Server`、无
+> **状态：目标契约 v0.4.0（实现中）。** `DidSdk` 已是单一非泛型结构体（无 `Client`/`Server`、无
 > `did:web`）；S3 多 DID/显式 signer/已有 key 挂接/离线 DID 验签、基础 VC/VP verification、
 > `DidResolver` 扩展点与最小 `did_sdk::crypto` facade 已落地（AIMail 用户侧 crates 已切到该
 > facade）。`did-sdk-client`/`did-sdk-server` 产物与 Python/Node server 绑定已删除。
 > 旧 `ClientConfig`/`DidSdkMode`、Mock/Centralized backend、旧 `build_client_sdk` 路径与
-> 服务侧绑定均已移除；v0.3.0 tag 尚未打。目标接口与迁移要求见 [DidSdk Interface Contract](docs/DidSdk-Interface-Contract.md)
+> 服务侧绑定均已移除；v0.4.0 tag 尚未打。目标接口与迁移要求见 [DidSdk Interface Contract](docs/DidSdk-Interface-Contract.md)
 > §1.4/§1.5；旧契约归档于
 > [legacy contract](docs/archive/DidSdk-Interface-Contract-v0.3.0-legacy.md)。
 >
@@ -37,7 +37,7 @@ DID method `did:web` 属于 chain-sdk 的服务侧扩展，不是 did-sdk 的隐
 ## 目标 API 概览
 
 ```rust
-// did-sdk v0.3.0 target (names final after M3.0a validation)
+// did-sdk v0.4.0 target (names final after M3.0a validation)
 let sdk = build_did_sdk(&cfg)?; // 或 build_did_sdk_with_vault(&cfg, host_vault)
 
 // 多 DID / 显式 signer / 已有密钥挂接

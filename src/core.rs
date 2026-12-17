@@ -102,6 +102,9 @@ pub(crate) fn map_vault_err(error: KeyVaultError) -> DidSdkError {
         KE::InvalidPassword => DidSdkError::SigningFailed("invalid password".into()),
         KE::Locked => DidSdkError::SigningFailed("keystore locked".into()),
         KE::SigningFailed(message) => DidSdkError::SigningFailed(message),
+        KE::DerivationFailed(message) => {
+            DidSdkError::SigningFailed(format!("key derivation failed: {message}"))
+        }
         KE::IoError(message) => DidSdkError::BackendUnavailable(message),
         KE::InvalidKeyFormat(message) => DidSdkError::InvalidArgument(message),
         KE::DecryptionFailed => DidSdkError::SigningFailed("decryption failed".into()),

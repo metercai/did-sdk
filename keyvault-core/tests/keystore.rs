@@ -394,3 +394,156 @@ async fn index_algorithm_mismatch_is_rejected() {
         Err(KeyVaultError::InvalidKeyFormat(_))
     ));
 }
+
+#[tokio::test]
+async fn self_identity_namespaces_are_isolated() {
+    let vault = MemoryKeystore::new();
+    let service = vault
+        .generate(KeyNamespace::ServiceDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    let issuer = vault
+        .generate(KeyNamespace::IssuerDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    let attestation = vault
+        .generate(KeyNamespace::Attestation, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+
+    assert!(service.0.starts_with("service-did/"));
+    assert!(issuer.0.starts_with("issuer-did/"));
+    assert!(attestation.0.starts_with("attestation/"));
+    assert_eq!(service.namespace(), Some(KeyNamespace::ServiceDid));
+    assert_eq!(issuer.namespace(), Some(KeyNamespace::IssuerDid));
+    assert_eq!(attestation.namespace(), Some(KeyNamespace::Attestation));
+
+    assert!(
+        vault
+            .generate(KeyNamespace::ServiceDid, KeyAlgorithm::Sr25519)
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        vault
+            .sign_checked(
+                &service,
+                b"payload",
+                KeyNamespace::IssuerDid,
+                KeyAlgorithm::Ed25519,
+            )
+            .await,
+        Err(KeyVaultError::NamespaceViolation { .. })
+    ));
+
+    // FileKeystore must create the new namespace directories on construction.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys");
+    let password = SecretString::from("password".to_string());
+    let file_vault = FileKeystore::new(path.clone(), password).unwrap();
+    let _ = file_vault
+        .generate(KeyNamespace::ServiceDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    assert!(path.join("service-did").is_dir());
+    assert!(path.join("issuer-did").is_dir());
+    assert!(path.join("attestation").is_dir());
+}
+
+#[tokio::test]
+async fn service_did_derivation_is_deterministic_and_domain_separated() {
+    let vault = MemoryKeystore::new();
+    let service = vault
+        .generate(KeyNamespace::ServiceDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    let db_a = vault
+        .derive_key(
+            &service,
+            KeyNamespace::ServiceDid,
+            b"AIMail:advanced:db:v1",
+            32,
+        )
+        .await
+        .unwrap();
+    let db_b = vault
+        .derive_key(
+            &service,
+            KeyNamespace::ServiceDid,
+            b"AIMail:advanced:db:v1",
+            32,
+        )
+        .await
+        .unwrap();
+    let seal = vault
+        .derive_key(
+            &service,
+            KeyNamespace::ServiceDid,
+            b"AIMail:advanced:seal:v1",
+            32,
+        )
+        .await
+        .unwrap();
+    assert_eq!(db_a.as_bytes(), db_b.as_bytes());
+    assert_ne!(db_a.as_bytes(), seal.as_bytes());
+    assert_eq!(db_a.len(), 32);
+
+    let client = vault
+        .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    assert!(matches!(
+        vault
+            .derive_key(&client, KeyNamespace::ServiceDid, b"x", 32)
+            .await,
+        Err(KeyVaultError::NamespaceViolation { .. })
+    ));
+    assert!(matches!(
+        vault
+            .derive_key(&service, KeyNamespace::IssuerDid, b"x", 32)
+            .await,
+        Err(KeyVaultError::NamespaceViolation { .. })
+    ));
+    assert!(
+        vault
+            .derive_key(&service, KeyNamespace::ServiceDid, b"x", 0)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn file_keystore_derived_secret_survives_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys");
+    let password = SecretString::from("password".to_string());
+    let first = FileKeystore::new(path.clone(), password.clone()).unwrap();
+    let service = first
+        .generate(KeyNamespace::ServiceDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    let before = first
+        .derive_key(
+            &service,
+            KeyNamespace::ServiceDid,
+            b"AIMail:advanced:db:v1",
+            32,
+        )
+        .await
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    drop(first);
+
+    let reopened = FileKeystore::new(path, password).unwrap();
+    let after = reopened
+        .derive_key(
+            &service,
+            KeyNamespace::ServiceDid,
+            b"AIMail:advanced:db:v1",
+            32,
+        )
+        .await
+        .unwrap();
+    assert_eq!(before, after.as_bytes());
+}

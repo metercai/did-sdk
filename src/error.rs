@@ -54,4 +54,16 @@ pub enum DidSdkError {
     /// 配置错误。
     #[error("Configuration error: {0}")]
     ConfigError(String),
+    /// 本地 self identity 不存在。
+    #[error("Self identity not found: {0}")]
+    SelfIdentityNotFound(String),
+    /// 本地 self identity 已撤销。
+    #[error("Self identity revoked: {0}")]
+    SelfIdentityRevoked(String),
+    /// 没有稳定 ID binding provider。
+    #[error("Self identity binding is unavailable")]
+    SelfIdentityBindingUnavailable,
+    /// binding 验证无效。
+    #[error("Self identity binding is invalid")]
+    SelfIdentityBindingInvalid,
 }

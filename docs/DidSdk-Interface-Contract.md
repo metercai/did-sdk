@@ -3,8 +3,8 @@
 | Item | Value |
 |---|---|
 | Document | DidSdk interface contract and implementation specification |
-| Package | `did-sdk` v0.3.0 |
-| Status | **Target contract**: unified base DID SDK for SDKs/clients; single non-generic `DidSdk`, target factories, resolver/VC verification and crypto facade implemented; `Client`/`Server`, `did:web`, legacy config/backends and service artifacts removed; v0.3.0 tag pending |
+| Package | `did-sdk` v0.4.0 |
+| Status | **Target contract**: unified base DID SDK for SDKs/clients; single non-generic `DidSdk`, target factories, resolver/VC verification and crypto facade implemented; `Client`/`Server`, `did:web`, legacy config/backends and service artifacts removed; v0.4.0 tag pending; **M3 Self Identity supplement normative addition (2026-12-17)** |
 | Audience | Client applications, `aimail-sdk`, `chain-sdk`, binding maintainers |
 | Normative | This document is the single source of truth for the DidSdk contract. |
 | Legacy contract | [DidSdk Interface Contract v0.3.0 legacy](archive/DidSdk-Interface-Contract-v0.3.0-legacy.md) |
@@ -38,6 +38,8 @@ chain/anchor/participant access). DID method `did:web` and the former service pr
 - DID methods **`did:key` and `did:peer`** (creation, resolution, signing and verification);
 - local DID/key management through the host `KeyVault` (multiple local DIDs, explicit signer,
   attaching existing key ids, user confirmation);
+- generic `SelfIdentityManager` ID=DID lifecycle and `SelfIdentityBindingProvider` extension
+  point for higher layers (no service/chain semantics);
 - VC wallet: issuance (self-asserted and selective), encrypted holding, presentation, and
   **VC/VP verification**, including selective-disclosure proofs;
 - a **DID resolver extension point** for non-native methods. did-sdk does not implement
@@ -685,3 +687,157 @@ no compatibility aliases (M1/M2 were not production; bindings are rewritten dire
   contract.
 - The code is authoritative once implemented; this contract and target tests must be updated in
   the same change.
+
+## 11. M3 Self Identity supplement (normative)
+
+This supplement is part of the M3 target for did-sdk v0.4.0. It adds a generic local self-identity
+lifecycle used by AIMail client and, through its extension point, by chain-sdk service identity.
+It does not add service/chain semantics to did-sdk.
+
+### 11.1 Scope and non-goals
+
+- `SelfIdentityManager` manages **local process self identities in ID=DID mode** only:
+  `self_id == active_did`; key/DID generation, loading, activation, rotation, revocation,
+  history, and backup/restore.
+- It uses `KeyVault`/keyvault-core for all key material. It must not own a second seed store or
+  expose seed bytes.
+- It does not implement ServiceID, roles, authority, delegation, chain access, anchor, G8, or
+  AIMail membership. Those belong to chain-sdk/chain-owner/AIMail layers.
+- Stable-ID + DIDs is an extension using `SelfIdentityBindingProvider`; it is not an ID=DID
+  lifecycle mode of this core.
+- AIMail's `AimailClientId` remains the client DID; this supplement does not change client wire
+  identity or the `clients/<did>/did/keys` path. That path is supplied by a KeyVault backend.
+
+### 11.2 Types
+
+```rust
+pub struct SelfIdentity {
+    pub self_id: String,       // in ID=DID mode: equals active_did
+    pub active_did: String,
+    pub key_id: KeyId,
+    pub label: Option<String>,
+    pub state: SelfIdentityState,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+pub enum SelfIdentityState { Active, Revoked }
+
+pub struct SelfIdentityBindingView {
+    pub self_id: String,
+    pub did: String,
+    pub role: String,          // opaque; interpreted by the provider/higher layer
+    pub valid_until: Option<u64>,
+    pub epoch: u64,
+}
+
+pub struct SelfIdentityBindingVerification {
+    pub valid: bool,
+    pub reason: Option<String>,
+}
+```
+
+`SelfIdentityBindingView` is a read-only view supplied by an extension provider; it is not a second
+signed credential format. The signed service credential is defined by chain-sdk
+(`SelfIdentityBinding-v1`).
+
+### 11.3 `SelfIdentityManager`
+
+```rust
+pub struct SelfIdentityManager { /* KeyVault + local index + optional provider */ }
+
+impl SelfIdentityManager {
+    pub fn new(
+        vault: Arc<dyn KeyVault>,
+        namespace: KeyNamespace,
+        provider: Option<Arc<dyn SelfIdentityBindingProvider>>,
+    ) -> Self;
+
+    pub async fn generate(&self, label: Option<&str>)
+        -> Result<SelfIdentity, DidSdkError>;
+    pub fn list(&self) -> Vec<SelfIdentity>;
+    pub fn load(&self, self_id: &str) -> Result<Option<SelfIdentity>, DidSdkError>;
+    pub fn active_did(&self, self_id: &str) -> Result<Option<String>, DidSdkError>;
+    pub async fn rotate(&self, self_id: &str) -> Result<SelfIdentity, DidSdkError>;
+    pub async fn activate(&self, self_id: &str, did: &str)
+        -> Result<SelfIdentity, DidSdkError>;
+    pub async fn revoke(&self, self_id: &str, did: &str) -> Result<(), DidSdkError>;
+    pub fn history(&self, self_id: &str) -> Result<Vec<SelfIdentity>, DidSdkError>;
+    pub async fn backup(&self) -> Result<Vec<u8>, DidSdkError>;
+    pub async fn restore(&self, backup: &[u8]) -> Result<(), DidSdkError>;
+}
+```
+
+Rules:
+
+- `generate` creates a key in the manager's `KeyNamespace`, derives its did:key, and records the
+  local identity; the generated `self_id` equals its DID.
+- `rotate` creates a new DID while retaining the old DID in local history; only one DID is
+  `Active` for the identity. IDs cannot be silently regenerated on key loss.
+- `activate` selects an existing DID for the identity; `revoke` removes it from active use while
+  retaining history.
+- The manager delegates key operations to `KeyVault`; it may use the existing did-sdk local DID
+  index, but must not create a separate seed store.
+- `backup`/`restore` preserve key metadata and identity history through the injected KeyVault;
+  restored identities must be validated against their recorded DID/key binding.
+- `SelfIdentityManager` is not a network client and does not verify authority credentials by
+  itself.
+
+### 11.4 Binding extension
+
+```rust
+#[async_trait]
+pub trait SelfIdentityBindingProvider: Send + Sync {
+    async fn bindings(&self, self_id: &str)
+        -> Result<Vec<SelfIdentityBindingView>, DidSdkError>;
+
+    async fn verify_binding(
+        &self,
+        self_id: &str,
+        did: &str,
+        credential: &[u8],
+    ) -> Result<SelfIdentityBindingVerification, DidSdkError>;
+}
+```
+
+- The provider is supplied by the higher layer (chain-sdk); did-sdk supplies no default stable-ID
+  authority or registry implementation.
+- The provider must call/use `SelfIdentityManager` for key/DID lifecycle operations; it must not
+  implement a second key store.
+- `verify_binding` takes an opaque credential (the chain-sdk service credential); did-sdk does
+  not parse role/service semantics and must not accept a self-asserted binding as verified.
+- If no provider is supplied, bindings/verification are unavailable; ID=DID lifecycle remains
+  fully functional.
+
+### 11.5 Errors
+
+The following `DidSdkError` variants are added for this supplement:
+
+| Variant | Meaning |
+|---|---|
+| `SelfIdentityNotFound` | requested local self identity does not exist |
+| `SelfIdentityRevoked` | requested identity/DID has been revoked |
+| `SelfIdentityBindingUnavailable` | no binding provider/authority is available |
+| `SelfIdentityBindingInvalid` | provider/authority returned an invalid binding |
+
+Existing `DidSdkError` variants retain their meanings.
+
+### 11.6 Storage and compatibility
+
+- did-sdk uses `keyvault-core` namespaces; `ClientDid` remains the AIMail client namespace and
+  may be backed by a KeyVault backend preserving `clients/<did>/did/keys`.
+- The new `ServiceDid`/`IssuerDid`/`Attestation` namespaces are used by chain-sdk/chain-owner,
+  not by did-sdk core; did-sdk treats the namespace parameter as an interface value.
+- AIMail client migration to this lifecycle (D9) must preserve `AimailClientId = did`, client
+  wire/headers/proofs and Host API semantics.
+- No chain-sdk, chain-owner, AIMail, service registry or anchor types may appear in did-sdk's
+  core API or dependencies.
+
+### 11.7 Acceptance
+
+- ID=DID `SelfIdentityManager` generate/load/rotate/revoke/history/backup/restore tests;
+- KeyVault-only key use; no seed exposure and no second key store;
+- provider extension tests with missing/invalid/valid credentials and no provider;
+- no chain-sdk/AIMail/service dependency in did-sdk;
+- AIMail client KeyVault backend path-preservation test;
+- wrong namespace/key purpose rejection.

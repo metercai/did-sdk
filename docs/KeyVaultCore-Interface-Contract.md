@@ -3,8 +3,8 @@
 | Item | Value |
 |---|---|
 | Document | `keyvault-core` interface contract and implementation specification |
-| Package | `keyvault-core` v0.3.0 |
-| Status | Implemented at did-sdk commit `c2c69ce`; v0.3.0 tag pending |
+| Package | `keyvault-core` v0.4.0 |
+| Status | Implemented at did-sdk commit `c2c69ce`; v0.4.0 tag pending; **M3 Self Identity supplement normative addition (2026-12-17)** |
 | Audience | `did-sdk`, `chain-sdk`, `chain-owner-sdk`, binding maintainers |
 | Normative | This document is the single source of truth for the KeyVault contract. |
 
@@ -62,6 +62,9 @@ chain-owner-sdk ─┘    KeyVault trait + FileKeystore + namespace + signing_in
 | `ChainAccount` | `chain-account/` | `Sr25519` only | chain account / extrinsic |
 | `ParticipantDid` | `participant-did/` | `Ed25519` only | server participant DID / VC / assertions |
 | `ClientDid` | `client-did/` | `Ed25519` only | client DID / VP（邮件签名头已移出，见 §8） |
+| `ServiceDid` | `service-did/` | `Ed25519` only | service instance identity（ServiceDID） |
+| `IssuerDid` | `issuer-did/` | `Ed25519` only | service anchor issuer（IssuerDID） |
+| `Attestation` | `attestation/` | `Ed25519` only | chain-owner G8 attestation signer（独立于 IssuerDID） |
 
 Invalid namespace × algorithm combinations are rejected with `AlgorithmMismatch`.
 
@@ -73,11 +76,14 @@ pub struct KeyId(pub String);
 // chain-account/chain-owner-operator
 // participant-did/did_web_issuer_example_com
 // client-did/did_key_z6Mk...
+// service-did/did_key_z6Mk...
+// issuer-did/did_key_z6Mk...
+// attestation/did_key_z6Mk...
 ```
 
 `KeyId::namespace()` and `KeyId::local_id()` parse the prefix.
 
-### 2.3 Three signing entry points
+### 2.3 Signing entry points
 
 The namespace gate is enforced by `sign_checked`:
 
@@ -86,6 +92,9 @@ The namespace gate is enforced by `sign_checked`:
 | chain extrinsic | `ChainAccount` | `Sr25519` |
 | participant assertion / VC | `ParticipantDid` | `Ed25519` |
 | client DID signature / VP | `ClientDid` | `Ed25519` |
+| service instance identity signing | `ServiceDid` | `Ed25519` |
+| issuer / anchor assertion signing | `IssuerDid` | `Ed25519` |
+| G8 attestation signing | `Attestation` | `Ed25519` |
 
 A key from one namespace cannot be used through another entry point.
 
@@ -126,6 +135,16 @@ pub trait KeyVault: Send + Sync {
         expected_namespace: KeyNamespace,
         expected_algorithm: KeyAlgorithm,
     ) -> Result<Signature, KeyVaultError>;
+
+    /// Derive a domain-separated symmetric secret without exporting the
+    /// underlying private key seed.
+    async fn derive_key(
+        &self,
+        key_id: &KeyId,
+        expected_namespace: KeyNamespace,
+        context: &[u8],
+        length: usize,
+    ) -> Result<DerivedSecret, KeyVaultError>;
 }
 ```
 
@@ -135,6 +154,11 @@ pub trait KeyVault: Send + Sync {
 - `sign` uses the stored algorithm and namespace; it never exports the private key.
 - `sign_checked` validates the key's namespace and algorithm against the caller's expectation,
   then signs. It is the only entry point used by the SDKs for namespace-sensitive signing.
+- `derive_key` is the only sanctioned bridge from a signing key to symmetric material.
+  The default trait implementation returns `Unsupported` for backends that do not
+  provide derivation; FileKeystore/MemoryKeystore implement it for `ServiceDid`/Ed25519.
+  It never exports the seed, and `DerivedSecret` is opaque, non-serializable and
+  zeroizes on drop.
 - `public_key` returns an `Ed25519([u8; 32])` or `Sr25519([u8; 32])` value.
 - `list_keys(None)` returns all keys; `Some(namespace)` filters by namespace.
 - `delete` is supported by both current implementations.
@@ -162,6 +186,7 @@ pub enum Keypair {
 | Lookup / lifecycle | `KeyNotFound`, `KeyAlreadyExists`, `Locked` |
 | Password / crypto | `InvalidPassword`, `DecryptionFailed`, `SigningFailed` |
 | Storage / format | `IoError`, `InvalidKeyFormat`, `SerializationError` |
+| Derivation | `DerivationFailed(String)` |
 | Isolation | `NamespaceViolation { key, actual, expected }`, `AlgorithmMismatch { key, actual, expected }` |
 | Other | `Unsupported`, `UserRejected` |
 
@@ -410,6 +435,7 @@ VP-SD-v1
 | K11 | `sign_checked` rejects wrong namespace / algorithm |
 | K12 | Three signing entry points are isolated |
 | K13 | Signing-input fields match protocol / chain fields |
+| K14 | `derive_key` is deterministic per key/context, rejects non-ServiceDid/Ed25519, and never exposes a seed |
 
 Additional SD tests:
 
@@ -427,3 +453,67 @@ Additional SD tests:
 - Any change to namespace prefixes, header layout, hash formula or signing-input layout is breaking
   and requires a version bump plus updates to this document and
   `selective-disclosure-interop.md`.
+
+## 13. M3 Self Identity supplement (normative)
+
+This supplement is part of the M3 target for did-sdk 0.4.0 and its consumers
+(`chain-sdk` v0.3.0, `chain-owner-sdk` v0.3.0, and AIMail gateway/client).
+
+### 13.1 Namespace isolation
+
+- `ServiceDid`, `IssuerDid`, and `Attestation` are independent namespaces; they must not reuse
+  `ClientDid`, `ParticipantDid`, or `ChainAccount` keys.
+- All four namespaces allow `Ed25519` only; `ChainAccount` remains `Sr25519` only.
+- A key from any of these namespaces cannot be used through another signing entry point.
+- A ServiceDID, IssuerDID, G8 attestation key, and chain account key are distinct keys. The
+  IssuerDID must not be used as a service instance identity or G8 signer.
+
+### 13.2 Client path preservation (D2/D2-path)
+
+- `SelfIdentityManager` and all new service identities use the `KeyVault` interface for key
+  generation, loading, signing, history and backup; no second seed storage is introduced.
+- For AIMail client compatibility, a KeyVault backend may persist `ClientDid` keys at the
+  existing path `AIMail_HOME/clients/<did>/did/keys`; the v0.4.0 target keeps this path and does
+  not require a path migration. The path is a backend concern, not a second key lifecycle.
+- Backup/restore of these namespaces must preserve the identity/key binding and must not export
+  seed material.
+
+### 13.3 G8 attestation key
+
+- The G8 attestation signer uses the `Attestation` namespace.
+- It is a dedicated `did:key` attestation identity, independent of `IssuerDid`, `ServiceDid`,
+  and `chain-account`.
+- The G8 trust root/pin is the attestation signer's did:key; trust-root rotation is explicit.
+
+### 13.4 Acceptance
+
+- namespace/algorithm separation tests for all new namespaces;
+- key reuse denied across ClientDid/ServiceDid/IssuerDid/Attestation/ParticipantDid;
+- key vault backend path-preservation test for the current client layout;
+- no seed export; backup/restore and revoked/old key behavior covered.
+
+### 13.5 ServiceDID key derivation
+
+Advanced/standalone derive DB, Seal, Code, admin and system keys directly from
+the ServiceDID. The normative derivation API is:
+
+```rust
+async fn derive_key(
+    &self,
+    key_id: &KeyId,
+    expected_namespace: KeyNamespace,
+    context: &[u8],
+    length: usize,
+) -> Result<DerivedSecret, KeyVaultError>;
+```
+
+- `expected_namespace` must be `ServiceDid`; the key must be Ed25519.
+- The implementation uses HKDF-SHA256 over the Ed25519 private seed with the
+  caller's versioned context; a signing output is not a KDF.
+- The returned `DerivedSecret` is opaque, non-`Clone`, non-`Debug`, non-`Serialize`,
+  and zeroizes on drop.
+- The seed is never exported and derived material is not persisted as a new KeyId.
+- The default trait implementation returns `Unsupported`; FileKeystore and
+  MemoryKeystore implement derivation.
+- Fixed vectors (including the three `AIMail:advanced:*:v1` labels) are part of
+  the test suite.

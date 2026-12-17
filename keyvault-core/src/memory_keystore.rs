@@ -5,11 +5,14 @@ use std::collections::HashMap;
 use async_lock::RwLock;
 use async_trait::async_trait;
 use ed25519_dalek::Signer as _;
+use hkdf::Hkdf;
+use sha2::Sha256;
 use zeroize::Zeroize;
 
 use crate::crypto::{account_id_to_ss58, encode_did_key};
 use crate::{
-    KeyAlgorithm, KeyId, KeyNamespace, KeyVault, KeyVaultError, Keypair, PublicKey, Signature,
+    DerivedSecret, KeyAlgorithm, KeyId, KeyNamespace, KeyVault, KeyVaultError, Keypair, PublicKey,
+    Signature,
 };
 
 type Entry = (KeyNamespace, KeyAlgorithm, Keypair);
@@ -171,6 +174,91 @@ impl KeyVault for MemoryKeystore {
             });
         }
         sign_with(keypair, *algorithm, payload)
+    }
+
+    async fn derive_key(
+        &self,
+        key_id: &KeyId,
+        expected_namespace: KeyNamespace,
+        context: &[u8],
+        length: usize,
+    ) -> Result<DerivedSecret, KeyVaultError> {
+        let actual_namespace = key_id.namespace().ok_or_else(|| {
+            KeyVaultError::InvalidKeyFormat(format!("missing namespace prefix: {}", key_id.0))
+        })?;
+        if actual_namespace != expected_namespace {
+            return Err(KeyVaultError::NamespaceViolation {
+                key: key_id.0.clone(),
+                actual: actual_namespace,
+                expected: expected_namespace,
+            });
+        }
+        if expected_namespace != KeyNamespace::ServiceDid {
+            return Err(KeyVaultError::Unsupported);
+        }
+        if length == 0 || length > 255 * 32 {
+            return Err(KeyVaultError::DerivationFailed(format!(
+                "invalid derived length {length}"
+            )));
+        }
+        let guard = self.keys.read().await;
+        let (_, algorithm, keypair) = guard
+            .get(key_id)
+            .ok_or_else(|| KeyVaultError::KeyNotFound(key_id.0.clone()))?;
+        if *algorithm != KeyAlgorithm::Ed25519 {
+            return Err(KeyVaultError::AlgorithmMismatch {
+                key: key_id.0.clone(),
+                actual: *algorithm,
+                expected: KeyAlgorithm::Ed25519,
+            });
+        }
+        let Keypair::Ed25519(signing_key) = keypair else {
+            return Err(KeyVaultError::AlgorithmMismatch {
+                key: key_id.0.clone(),
+                actual: *algorithm,
+                expected: KeyAlgorithm::Ed25519,
+            });
+        };
+        let seed = signing_key.to_bytes();
+        derive_ed25519_secret(seed, context, length)
+    }
+}
+
+fn derive_ed25519_secret(
+    mut seed: [u8; 32],
+    context: &[u8],
+    length: usize,
+) -> Result<DerivedSecret, KeyVaultError> {
+    let hkdf = Hkdf::<Sha256>::new(None, &seed);
+    seed.zeroize();
+    let mut out = vec![0u8; length];
+    hkdf.expand(context, &mut out)
+        .map_err(|error| KeyVaultError::DerivationFailed(error.to_string()))?;
+    Ok(DerivedSecret::new(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::derive_ed25519_secret;
+
+    #[test]
+    fn derive_ed25519_secret_has_stable_vectors() {
+        let seed: [u8; 32] = std::array::from_fn(|index| (index + 1) as u8);
+        let db = derive_ed25519_secret(seed, b"AIMail:advanced:db:v1", 32).unwrap();
+        let seal = derive_ed25519_secret(seed, b"AIMail:advanced:seal:v1", 32).unwrap();
+        let code = derive_ed25519_secret(seed, b"AIMail:advanced:code:v1", 32).unwrap();
+        assert_eq!(
+            hex::encode(db.as_bytes()),
+            "451e1c61df96d080498c84034add4044ed5f9d204b8c6452aee438ca054c2cab"
+        );
+        assert_eq!(
+            hex::encode(seal.as_bytes()),
+            "7e45cce08512697674ff9ce537b91efe7557431a181bb587d3fe27e5da66173e"
+        );
+        assert_eq!(
+            hex::encode(code.as_bytes()),
+            "7b95df641894cbad34c864d0755b834b4841edc6464b0f15c470639a3b30af57"
+        );
     }
 }
 

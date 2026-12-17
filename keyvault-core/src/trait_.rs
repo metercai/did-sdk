@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use schnorrkel::SecretKey;
+use zeroize::Zeroizing;
 
 /// namespace 前缀，用于强制隔离三类密钥。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -12,6 +13,12 @@ pub enum KeyNamespace {
     ParticipantDid,
     /// 客户端 DID 密钥（ed25519）。
     ClientDid,
+    /// 服务实例身份密钥（ed25519）。
+    ServiceDid,
+    /// 服务 anchor issuer 密钥（ed25519）。
+    IssuerDid,
+    /// G8 attestation signer 密钥（ed25519）。
+    Attestation,
 }
 
 impl KeyNamespace {
@@ -21,6 +28,9 @@ impl KeyNamespace {
             Self::ChainAccount => "chain-account/",
             Self::ParticipantDid => "participant-did/",
             Self::ClientDid => "client-did/",
+            Self::ServiceDid => "service-did/",
+            Self::IssuerDid => "issuer-did/",
+            Self::Attestation => "attestation/",
         }
     }
 
@@ -30,6 +40,9 @@ impl KeyNamespace {
             Self::ChainAccount => "chain-account",
             Self::ParticipantDid => "participant-did",
             Self::ClientDid => "client-did",
+            Self::ServiceDid => "service-did",
+            Self::IssuerDid => "issuer-did",
+            Self::Attestation => "attestation",
         }
     }
 
@@ -41,6 +54,12 @@ impl KeyNamespace {
             Some(Self::ParticipantDid)
         } else if key_id.starts_with(Self::ClientDid.prefix()) {
             Some(Self::ClientDid)
+        } else if key_id.starts_with(Self::ServiceDid.prefix()) {
+            Some(Self::ServiceDid)
+        } else if key_id.starts_with(Self::IssuerDid.prefix()) {
+            Some(Self::IssuerDid)
+        } else if key_id.starts_with(Self::Attestation.prefix()) {
+            Some(Self::Attestation)
         } else {
             None
         }
@@ -52,6 +71,9 @@ impl KeyNamespace {
             Self::ChainAccount => 0x01,
             Self::ParticipantDid => 0x02,
             Self::ClientDid => 0x03,
+            Self::ServiceDid => 0x04,
+            Self::IssuerDid => 0x05,
+            Self::Attestation => 0x06,
         }
     }
 
@@ -61,6 +83,9 @@ impl KeyNamespace {
             0x01 => Some(Self::ChainAccount),
             0x02 => Some(Self::ParticipantDid),
             0x03 => Some(Self::ClientDid),
+            0x04 => Some(Self::ServiceDid),
+            0x05 => Some(Self::IssuerDid),
+            0x06 => Some(Self::Attestation),
             _ => None,
         }
     }
@@ -69,7 +94,11 @@ impl KeyNamespace {
     pub fn allowed_algorithm(self) -> KeyAlgorithm {
         match self {
             Self::ChainAccount => KeyAlgorithm::Sr25519,
-            Self::ParticipantDid | Self::ClientDid => KeyAlgorithm::Ed25519,
+            Self::ParticipantDid
+            | Self::ClientDid
+            | Self::ServiceDid
+            | Self::IssuerDid
+            | Self::Attestation => KeyAlgorithm::Ed25519,
         }
     }
 }
@@ -129,6 +158,36 @@ impl KeyId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Signature(pub Vec<u8>);
 
+/// 从 KeyVault 中 key 派生出的对称秘密。
+///
+/// 故意不实现 `Clone` / `Debug` / `Serialize`，并在析构时清零。
+pub struct DerivedSecret(Zeroizing<Vec<u8>>);
+
+impl DerivedSecret {
+    /// 构造派生秘密；长度由调用方的 derive 请求决定。
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    /// 只读访问派生秘密字节。
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// 派生秘密长度。
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// 派生秘密是否为空（合法 derive 不会产生空结果）。
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// 公钥枚举。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublicKey {
@@ -179,6 +238,9 @@ pub enum KeyVaultError {
     /// 当前平台不支持。
     #[error("Operation not supported on this platform")]
     Unsupported,
+    /// 密钥派生失败。
+    #[error("Key derivation failed: {0}")]
+    DerivationFailed(String),
     /// 用户拒绝签名（为未来设备安全区预留）。
     #[error("User rejected signing")]
     UserRejected,
@@ -250,4 +312,22 @@ pub trait KeyVault: Send + Sync {
         expected_namespace: KeyNamespace,
         expected_algorithm: KeyAlgorithm,
     ) -> Result<Signature, KeyVaultError>;
+
+    /// 从指定 key 派生一个 domain-separated 对称秘密。
+    ///
+    /// 当前实现仅支持 `ServiceDid` / Ed25519。派生材料不离开 KeyVault；
+    /// 返回的 [`DerivedSecret`] 只允许调用方按字节使用，不可序列化/打印。
+    ///
+    /// 默认实现返回 `Unsupported`，以便未实现派生能力的嵌入后端保持兼容；
+    /// 需要派生能力的 FileKeystore/MemoryKeystore 必须显式实现。
+    async fn derive_key(
+        &self,
+        key_id: &KeyId,
+        expected_namespace: KeyNamespace,
+        context: &[u8],
+        length: usize,
+    ) -> Result<DerivedSecret, KeyVaultError> {
+        let _ = (key_id, expected_namespace, context, length);
+        Err(KeyVaultError::Unsupported)
+    }
 }

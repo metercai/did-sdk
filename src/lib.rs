@@ -13,6 +13,7 @@ mod core;
 pub mod crypto;
 pub mod did;
 pub mod resolver;
+pub mod self_identity;
 mod storage;
 mod vc;
 
@@ -30,6 +31,10 @@ pub use config::{
 pub use error::DidSdkError;
 pub use keyvault_core;
 pub use resolver::DidResolver;
+pub use self_identity::{
+    SelfIdentity, SelfIdentityBindingProvider, SelfIdentityBindingVerification,
+    SelfIdentityBindingView, SelfIdentityManager, SelfIdentityState,
+};
 pub use server_request::RequestHandler;
 pub use types::*;
 pub use vc::{anchor_payload_hash, vc_hash, vc_hash_without_proof};
@@ -907,7 +912,7 @@ impl DidSdk {
     }
 }
 
-fn did_from_key_id(key_id: &KeyId) -> Result<String, DidSdkError> {
+pub(crate) fn did_from_key_id(key_id: &KeyId) -> Result<String, DidSdkError> {
     let local = key_id.local_id().ok_or_else(|| {
         DidSdkError::InvalidArgument(format!("missing namespace prefix: {}", key_id.0))
     })?;
