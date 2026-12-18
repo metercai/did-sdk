@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 did-sdk = { path = "../.." }
-pyo3 = { workspace = true, features = ["multiple-pymethods"] }
+pyo3 = { workspace = true, features = ["multiple-pymethods", "abi3-py38"] }
 pyo3-async-runtimes = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 serde = { workspace = true }
