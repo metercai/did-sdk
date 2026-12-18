@@ -15,7 +15,7 @@ use did_sdk::keyvault_core::{
     Signature,
 };
 use did_sdk::server_request::{
-    AuthorizationResponse, RequestHandler, SignatureResponse, VpResponse,
+    AuthorizationResponse, AutoConfirmHandler, RequestHandler, SignatureResponse, VpResponse,
 };
 use did_sdk::{DidSdkConfig, DidSdkError, SigningContext, build_did_sdk, build_did_sdk_with_vault};
 use secrecy::SecretString;
@@ -121,6 +121,18 @@ impl RequestHandler for RejectingHandler {
             reason: Some("rejected".into()),
         })
     }
+
+    async fn on_vc_issue(
+        &self,
+        _issuer: &str,
+        _credential_types: &[String],
+        _credential_subject: &serde_json::Value,
+    ) -> Result<AuthorizationResponse, DidSdkError> {
+        Ok(AuthorizationResponse {
+            approved: false,
+            reason: Some("rejected".into()),
+        })
+    }
 }
 
 #[tokio::test]
@@ -128,7 +140,8 @@ async fn vault_user_rejected_maps_to_did_sdk_error() {
     let dir = tempfile::tempdir().unwrap();
     let sdk =
         build_did_sdk_with_vault(&config(dir.path()), Arc::new(RejectingVault::new())).unwrap();
-    sdk.generate_did_key().unwrap();
+    sdk.set_request_handler(Arc::new(AutoConfirmHandler));
+    sdk.generate_did_key().await.unwrap();
     let error = sdk
         .sign_with_did_key(
             b"payload",
@@ -147,25 +160,25 @@ async fn vault_user_rejected_maps_to_did_sdk_error() {
 async fn handler_rejection_propagates_for_vp_and_authorization() {
     let dir = tempfile::tempdir().unwrap();
     let sdk = build_did_sdk(&config(dir.path())).unwrap();
+    sdk.set_request_handler(Arc::new(AutoConfirmHandler));
+    let did = sdk.generate_did_key().await.unwrap();
+    let vc = sdk
+        .issue_self_asserted_vc(serde_json::json!({"type": "TestCredential"}))
+        .await
+        .unwrap();
+
     sdk.set_request_handler(Arc::new(RejectingHandler));
-    let did = sdk.generate_did_key().unwrap();
     let error = sdk
-        .sign_issue_authorization(&did, "TestCredential", "hash", 1)
+        .sign_issue_authorization(
+            &did,
+            "TestCredential",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            1,
+        )
         .await
         .unwrap_err();
     assert!(matches!(error, DidSdkError::UserRejected));
 
-    let vc = did_sdk::VerifiableCredential {
-        context: vec![],
-        id: "urn:test".into(),
-        types: vec!["VerifiableCredential".into()],
-        issuer: did,
-        issuance_date: String::new(),
-        expiration_date: None,
-        credential_subject: serde_json::json!({}),
-        proof: None,
-        anchor_id: Some("a".into()),
-    };
     let error = sdk
         .build_vp(vec![vc], "challenge", "example.com")
         .await

@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use crate::{DidSdkError, Disclosure, VerifiableCredential};
 
 /// 支持的 `_sd_alg`。
-pub const SD_ALG: &str = "sha-256";
+pub const SD_ALG: &str = crate::keyvault_core::sd::SD_ALG;
 
 fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
@@ -17,7 +17,7 @@ fn sha256_hex(data: &[u8]) -> String {
 ///
 /// - `id` / 不存在的属性返回 `disclosure_missing`；
 /// - 每个可披露属性生成独立 16 字节盐；
-/// - `_sd` 使用 base64url(SHA-256(...))，`_sd_alg = "sha-256"`。
+/// - `_sd` 使用 base64url(SHA-256(...))，`_sd_alg = "sha-256-v2"`。
 pub fn split_selective_claims(
     claims: Value,
     disclosable: &[String],
@@ -102,9 +102,11 @@ pub fn select_disclosures(
 
 /// Disclosures 数组 canonical JSON 的 SHA-256（hex）。
 pub fn disclosures_hash(disclosures: &[Disclosure]) -> Result<String, DidSdkError> {
-    let bytes = serde_json::to_vec(disclosures)
+    let value = serde_json::to_value(disclosures)
         .map_err(|error| DidSdkError::InvalidArgument(format!("serialize disclosures: {error}")))?;
-    Ok(sha256_hex(&bytes))
+    Ok(sha256_hex(
+        crate::keyvault_core::sd::canonical_json(&value).as_bytes(),
+    ))
 }
 
 /// 返回 VC `credentialSubject._sd` 中的哈希集合。
@@ -117,6 +119,11 @@ pub fn sd_hashes(
         ));
     };
     let Some(sd) = subject.get("_sd") else {
+        if subject.contains_key("_sd_alg") {
+            return Err(DidSdkError::SdAlgUnsupported(
+                "_sd_alg present without _sd".into(),
+            ));
+        }
         return Ok(std::collections::HashSet::new());
     };
     let alg = subject
@@ -137,6 +144,11 @@ pub fn sd_hashes(
         out.insert(hash.to_string());
     }
     Ok(out)
+}
+
+/// 校验一个 VC 的 SD 结构：存在 `_sd` 时必须存在且只支持 `SD_ALG`。
+pub fn validate_vc_sd(vc: &VerifiableCredential) -> Result<(), DidSdkError> {
+    sd_hashes(vc).map(|_| ())
 }
 
 /// 校验一组 Disclosure 是否都能匹配 `_sd`，并拒绝重复属性。
@@ -178,7 +190,7 @@ mod tests {
         });
         let (claims, disclosures) =
             split_selective_claims(claims, &["name".into(), "gender".into()]).unwrap();
-        assert_eq!(claims["credentialSubject"]["_sd_alg"], "sha-256");
+        assert_eq!(claims["credentialSubject"]["_sd_alg"], SD_ALG);
         assert_eq!(
             claims["credentialSubject"]["_sd"].as_array().unwrap().len(),
             2

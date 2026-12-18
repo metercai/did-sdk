@@ -1,5 +1,5 @@
 # did-sdk configuration example.
-# Deserialize into `DidSdkConfig`; all fields have defaults.
+# Load with `DidSdkConfig::from_toml_file`; all fields have defaults.
 # `resolved_password` is not serialized; configure the vault through the fields below
 # or inject a host `KeyVault` with `build_did_sdk_with_vault`.
 

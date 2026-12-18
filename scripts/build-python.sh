@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../bindings/python"
 
 target="${1:-}"
-args=(--release --out dist)
+args=(--release --locked --out dist)
 if [[ -n "$target" ]]; then
   args+=(--target "$target")
 fi

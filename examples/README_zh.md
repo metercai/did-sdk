@@ -16,17 +16,18 @@ cargo run --example mini_cli
 1. **KeyVault**：创建 `MemoryKeystore`，同时注入 `SelfIdentityManager` 和 `DidSdk`；演示使用
    内存 keystore，生产宿主应注入自己的 `KeyVault` 实现。
 2. **Self Identity**：`generate` 创建身份，`rotate` 轮换 DID，`history` 读取轮换记录；生成的
-   DID 来自同一个 KeyVault 中的 Ed25519 密钥。
+   DID 来自同一个 KeyVault 中的 Ed25519 密钥；元数据通过 `FileSelfIdentityStateStore` 持久化。
 3. **DIDs**：将 Self Identity 的 active DID 通过 `attach_did_key` 接入 `DidSdk`，再用
    `sign_with_did` / `verify_with_did` 完成显式签名和验签。
 4. **VC wallet**：使用 `issue_selective_vc` 签发带可披露属性的 VC，`verify_vc` 校验签名，
    `store_vc_with_disclosures` 将 VC 与 disclosures 写入加密钱包。
 5. **Selective disclosure**：`build_vp_selective` 只披露 `name`，`verify_vp` 校验 holder 签名、
    challenge、VC 和 disclosure 哈希；`disclosure_count` 为实际披露的属性数量。
+6. **确认策略**：示例显式安装 `AutoConfirmHandler`；生产宿主应安装自己的 `RequestHandler`。
 
-示例使用临时目录作为 VC 钱包路径，进程退出后自动清理。运行结果会打印 Self Identity 的
-`self_id` / `active_did`、DID 轮换历史数量、KeyVault key 数量、签名与签名校验结果、VC 校验结果、
-存储的 `anchor_id`、可披露属性，以及 VP 校验结果。
+示例使用临时目录保存 VC 钱包和身份状态文件，进程退出后自动清理。运行结果会打印 Self
+Identity 的 `self_id` / `active_did`、DID 轮换历史数量、KeyVault key 数量、签名与签名校验结果、
+VC 校验结果、存储的 `anchor_id`、可披露属性，以及 VP 校验结果。
 
 相关文档：
 

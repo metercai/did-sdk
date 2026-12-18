@@ -90,14 +90,14 @@ describe("golden vectors", () => {
       "ParticipantRegistration-v1\n7\ndid:web:issuer.example.com\n" +
         "5Operator\nIssuer\nEmailGateway,Warrant\nexample.com"
     );
-    expect(DidSdk.operatorRotationV1Bytes(7, "5New", 9).toString("utf8")).toBe(
+    expect(DidSdk.operatorRotationV1Bytes(7, "5New", 9n).toString("utf8")).toBe(
       "OperatorRotation-v1\n7\n5New\n9"
     );
     expect(
-      DidSdk.controllerDidRotationV1Bytes(7, "did:web:new", 9).toString("utf8")
+      DidSdk.controllerDidRotationV1Bytes(7, "did:web:new", 9n).toString("utf8")
     ).toBe("ControllerDidRotation-v1\n7\ndid:web:new\n9");
     expect(
-      DidSdk.delegationAuthorizationV1Bytes("h", "did:key:z", "op", 9).toString(
+      DidSdk.delegationAuthorizationV1Bytes("h", "did:key:z", "op", 9n).toString(
         "utf8"
       )
     ).toBe("DelegationAuthorization-v1\nh\ndid:key:z\nop\n9");
@@ -121,6 +121,7 @@ describe("SDK roundtrip", () => {
       keyVaultPassword: "p",
       vcStoragePath: tempDir(),
     });
+    sdk.setRequestHandler(() => ({ approved: true }));
     await sdk.generateDidKey();
     const issued = await sdk.issueSelectiveVc(
       {
@@ -132,7 +133,7 @@ describe("SDK roundtrip", () => {
       },
       ["name", "gender", "birthday"]
     );
-    expect(issued.vc.credentialSubject._sd_alg).toBe("sha-256");
+    expect(issued.vc.credentialSubject._sd_alg).toBe("sha-256-v2");
     expect(issued.vc.credentialSubject.name).toBeUndefined();
     expect(issued.disclosures.length).toBe(3);
     await sdk.storeVcWithDisclosures(issued.vc, issued.disclosures);
@@ -151,6 +152,10 @@ describe("SDK roundtrip", () => {
     expect(vp.disclosures.length).toBe(1);
     expect(vp.disclosures[0][1]).toBe("name");
     expect(vp.proof.jws).toBeTruthy();
+    const vpResult = await sdk.verifyVp(vp, "challenge");
+    expect(vpResult.verified).toBe(true);
+    expect(vpResult.disclosure_count).toBe(1);
+    expect(vpResult.credential_disclosures[0][0][1]).toBe("name");
   });
 
   test("async API and local VC/VP flow", async () => {
@@ -159,6 +164,7 @@ describe("SDK roundtrip", () => {
       keyVaultPassword: "test-password",
       vcStoragePath: tempDir(),
     });
+    sdk.setRequestHandler(() => ({ approved: true }));
     expect(sdk.resolvedConfig().key_vault.scheme).toBe("memory-keystore");
 
     const did = await sdk.generateDidKey();
@@ -196,8 +202,8 @@ describe("SDK roundtrip", () => {
     const authorization = await sdk.signIssueAuthorization(
       record.did,
       "TestCredential",
-      "vc-hash",
-      1700000000
+      "a".repeat(64),
+      1700000000n
     );
     expect(authorization.length).toBe(64);
 

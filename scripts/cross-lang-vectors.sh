@@ -15,9 +15,9 @@ python3 -m venv "$root/.venv-vectors"
 source "$root/.venv-vectors/bin/activate"
 python -m pip install --quiet --upgrade pip
 python -m pip install --quiet pytest
-( cd bindings/python && maturin build --release --out dist )
+( cd bindings/python && rm -rf dist/*.whl && maturin build --release --locked --out dist )
 python -m pip install --quiet --force-reinstall bindings/python/dist/*.whl
 python -m pytest bindings/python/tests
 
 echo "== Node =="
-( cd bindings/node && npm ci && npx napi build --platform --release && npm test )
+( cd bindings/node && npm ci && npx napi build --platform --release --cargo-flags=--locked && npm test )

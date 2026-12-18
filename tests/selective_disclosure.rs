@@ -7,7 +7,9 @@
 )]
 
 use std::path::Path;
+use std::sync::Arc;
 
+use did_sdk::server_request::AutoConfirmHandler;
 use did_sdk::{DidSdkConfig, DidSdkError, SelectiveVpRequest, build_did_sdk};
 use secrecy::SecretString;
 
@@ -23,7 +25,8 @@ fn client_config(dir: &Path) -> DidSdkConfig {
 async fn issue_selective_store_and_verify_vp() {
     let dir = tempfile::tempdir().unwrap();
     let client = build_did_sdk(&client_config(dir.path())).unwrap();
-    client.generate_did_key().unwrap();
+    client.set_request_handler(Arc::new(AutoConfirmHandler));
+    client.generate_did_key().await.unwrap();
 
     let (vc, disclosures) = client
         .issue_selective_vc(
@@ -36,9 +39,10 @@ async fn issue_selective_store_and_verify_vp() {
             }),
             &["name".into(), "gender".into(), "birthday".into()],
         )
+        .await
         .unwrap();
     assert_eq!(vc.credential_subject["_sd"].as_array().unwrap().len(), 3);
-    assert_eq!(vc.credential_subject["_sd_alg"], "sha-256");
+    assert_eq!(vc.credential_subject["_sd_alg"], "sha-256-v2");
     assert!(vc.credential_subject.get("name").is_none());
     assert_eq!(disclosures.len(), 3);
 
@@ -80,12 +84,14 @@ async fn issue_selective_store_and_verify_vp() {
 async fn empty_selection_hides_everything_but_still_verifies() {
     let dir = tempfile::tempdir().unwrap();
     let client = build_did_sdk(&client_config(dir.path())).unwrap();
-    client.generate_did_key().unwrap();
+    client.set_request_handler(Arc::new(AutoConfirmHandler));
+    client.generate_did_key().await.unwrap();
     let (vc, disclosures) = client
         .issue_selective_vc(
             serde_json::json!({"type": "IDCardVC", "name": "张三", "gender": "男"}),
             &["name".into(), "gender".into()],
         )
+        .await
         .unwrap();
     client
         .store_vc_with_disclosures(vc.clone(), disclosures)
@@ -110,12 +116,14 @@ async fn empty_selection_hides_everything_but_still_verifies() {
 async fn tampered_disclosure_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let client = build_did_sdk(&client_config(dir.path())).unwrap();
-    client.generate_did_key().unwrap();
+    client.set_request_handler(Arc::new(AutoConfirmHandler));
+    client.generate_did_key().await.unwrap();
     let (vc, disclosures) = client
         .issue_selective_vc(
             serde_json::json!({"type": "IDCardVC", "name": "张三"}),
             &["name".into()],
         )
+        .await
         .unwrap();
     client
         .store_vc_with_disclosures(vc.clone(), disclosures)
@@ -143,12 +151,14 @@ async fn tampered_disclosure_is_rejected() {
 async fn duplicate_selection_and_unknown_attribute_are_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let client = build_did_sdk(&client_config(dir.path())).unwrap();
-    client.generate_did_key().unwrap();
+    client.set_request_handler(Arc::new(AutoConfirmHandler));
+    client.generate_did_key().await.unwrap();
     let (vc, disclosures) = client
         .issue_selective_vc(
             serde_json::json!({"type": "IDCardVC", "name": "张三"}),
             &["name".into()],
         )
+        .await
         .unwrap();
     client
         .store_vc_with_disclosures(vc.clone(), disclosures)

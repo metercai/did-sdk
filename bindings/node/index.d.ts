@@ -17,13 +17,26 @@ export interface JsSigningContext {
   payloadSummary?: string
   requestor?: string
 }
+/** 请求处理器收到的事件。 */
+export interface JsRequestHandlerEvent {
+  type: string
+  challenge?: string
+  requestor?: string
+  credentialTypes?: Array<string>
+  fields?: Array<string>
+  purpose?: string
+  issuer?: string
+  credentialSubject?: any
+}
 /** did-sdk Node/TypeScript 客户端。 */
 export declare class DidSdk {
   constructor(overrides?: JsConfigOverrides | undefined | null)
   generateDidKey(): Promise<string>
-  generateDidKeyWithLabel(label?: string | undefined | null): any
+  generateDidKeyWithLabel(label?: string | undefined | null): Promise<any>
   listLocalDids(): any
-  attachDidKey(did: string, keyId: string, label?: string | undefined | null): any
+  attachDidKey(did: string, keyId: string, label?: string | undefined | null): Promise<any>
+  /** 安装同步请求处理器；未安装时所有需要确认的操作 fail closed。 */
+  setRequestHandler(callback: (event: JsRequestHandlerEvent) => boolean | { approved: boolean; reason?: string }): void
   setActiveDid(did: string): void
   generateDidPeer(numalgo: string): Promise<string>
   signWithDidKey(message: Buffer, context?: JsSigningContext | undefined | null): Promise<Buffer>
@@ -39,7 +52,10 @@ export declare class DidSdk {
   listVcs(): Promise<Array<any>>
   removeVc(anchorId: string): Promise<void>
   buildVp(vcs: Array<any>, challenge: string, domain: string): Promise<any>
-  signIssueAuthorization(subjectDid: string, vcType: string, vcHash: string, timestamp: number): Promise<Buffer>
+  verifyVc(vc: any): Promise<any>
+  verifyVp(vp: any, expectedChallenge: string): Promise<any>
+  signIssueAuthorization(subjectDid: string, vcType: string, vcHash: string, timestamp: bigint): Promise<Buffer>
+  signDelegationAuthorization(vcHash: string, delegateDid: string, delegateOperator: string, timestamp: bigint): Promise<any>
   issueSelectiveVc(claims: any, disclosable: Array<string>): Promise<any>
   storeVcWithDisclosures(vc: any, disclosures: Array<any>): Promise<void>
   getVcWithDisclosures(anchorId: string): Promise<any | null>
@@ -51,8 +67,8 @@ export declare class DidSdk {
   static gatewayAccessV1Bytes(did: string, agentEmail: string, challenge: string): Buffer
   static vpSdV1Bytes(holder: string, challenge: string, domain: string, disclosuresHash: string, vcHashes: Array<string>): Buffer
   static participantRegistrationV1Bytes(participantId: number, controllerDid: string, operator: string, chainRole: string, businessTypes: Array<string>, authorizedDomains: Array<string>): Buffer
-  static operatorRotationV1Bytes(participantId: number, newOperator: string, timestamp: number): Buffer
-  static controllerDidRotationV1Bytes(participantId: number, newControllerDid: string, timestamp: number): Buffer
-  static delegationAuthorizationV1Bytes(vcHash: string, delegateDid: string, delegateOperator: string, timestamp: number): Buffer
+  static operatorRotationV1Bytes(participantId: number, newOperator: string, timestamp: bigint): Buffer
+  static controllerDidRotationV1Bytes(participantId: number, newControllerDid: string, timestamp: bigint): Buffer
+  static delegationAuthorizationV1Bytes(vcHash: string, delegateDid: string, delegateOperator: string, timestamp: bigint): Buffer
   static ed25519SignWithSeed(seedHex: string, payload: Buffer): Buffer
 }

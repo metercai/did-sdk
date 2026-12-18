@@ -7,7 +7,9 @@
 )]
 
 use std::path::Path;
+use std::sync::Arc;
 
+use did_sdk::server_request::AutoConfirmHandler;
 use did_sdk::{DidSdkConfig, build_did_sdk};
 use secrecy::SecretString;
 use serde_json::json;
@@ -24,10 +26,12 @@ fn config(dir: &Path) -> DidSdkConfig {
 async fn client_verifies_its_self_asserted_vc_and_vp() {
     let dir = tempfile::tempdir().unwrap();
     let sdk = build_did_sdk(&config(dir.path())).unwrap();
-    sdk.generate_did_key().unwrap();
+    sdk.set_request_handler(Arc::new(AutoConfirmHandler));
+    sdk.generate_did_key().await.unwrap();
 
     let vc = sdk
         .issue_self_asserted_vc(json!({"name": "Alice", "type": "TestCredential"}))
+        .await
         .unwrap();
     let vc_result = sdk.verify_vc(&vc).await.unwrap();
     assert!(vc_result.verified, "issuer must resolve through did:key");
@@ -45,9 +49,11 @@ async fn client_verifies_its_self_asserted_vc_and_vp() {
 async fn client_does_not_claim_support_for_did_web_without_a_resolver() {
     let dir = tempfile::tempdir().unwrap();
     let sdk = build_did_sdk(&config(dir.path())).unwrap();
-    sdk.generate_did_key().unwrap();
+    sdk.set_request_handler(Arc::new(AutoConfirmHandler));
+    sdk.generate_did_key().await.unwrap();
     let mut vc = sdk
         .issue_self_asserted_vc(json!({"name": "Alice"}))
+        .await
         .unwrap();
     vc.issuer = "did:web:example.com".into();
 

@@ -7,7 +7,22 @@ const native = require("./index.js");
 function normalize(error) {
   if (!error || typeof error !== "object") return error;
   const message = String(error.message || "");
-  const prefixes = ["UserRejected", "NotFound", "InvalidArgument", "DidSdkError"];
+  const prefixes = [
+    "UserRejected",
+    "ConfirmationUnavailable",
+    "NotFound",
+    "InvalidArgument",
+    "InvalidPassword",
+    "InvalidKeyFormat",
+    "DecryptionFailed",
+    "KeystoreLocked",
+    "DisclosureHashMismatch",
+    "DisclosureDuplicate",
+    "DisclosureAmbiguous",
+    "DisclosureMissing",
+    "SdAlgUnsupported",
+    "DidSdkError",
+  ];
   for (const prefix of prefixes) {
     if (message.startsWith(`${prefix}:`)) {
       error.code = prefix;

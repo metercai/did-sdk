@@ -1,9 +1,11 @@
 //! `index.json` 的读写与校验（v2，含 namespace/algorithm）。
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::keyvault_core::crypto::{decode_did_key_pubkey, ss58_to_account_id};
 use crate::keyvault_core::fsutil::atomic_write;
 use crate::keyvault_core::{KeyAlgorithm, KeyNamespace, KeyVaultError};
 
@@ -85,10 +87,19 @@ pub fn is_valid_key_file_name(name: &str) -> bool {
 
 /// 从磁盘加载索引。文件不存在时返回空索引。
 pub fn load(path: &Path) -> Result<KeyIndex, KeyVaultError> {
-    if !path.exists() {
-        return Ok(KeyIndex::default());
-    }
-    let raw = std::fs::read(path)?;
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if key_files_exist(path)? {
+                return Err(KeyVaultError::InvalidKeyFormat(
+                    "index.json is missing but key files exist; refusing to treat the keystore as empty"
+                        .into(),
+                ));
+            }
+            return Ok(KeyIndex::default());
+        }
+        Err(error) => return Err(error.into()),
+    };
     let index: KeyIndex = serde_json::from_slice(&raw)
         .map_err(|error| KeyVaultError::InvalidKeyFormat(format!("invalid index.json: {error}")))?;
     if index.version != INDEX_VERSION {
@@ -97,7 +108,14 @@ pub fn load(path: &Path) -> Result<KeyIndex, KeyVaultError> {
             index.version
         )));
     }
+    let mut key_ids = HashSet::new();
     for entry in &index.keys {
+        if !key_ids.insert(entry.key_id.as_str()) {
+            return Err(KeyVaultError::InvalidKeyFormat(format!(
+                "duplicate key_id in index: {}",
+                entry.key_id
+            )));
+        }
         if !is_valid_key_file_name(&entry.file) {
             return Err(KeyVaultError::InvalidKeyFormat(format!(
                 "invalid key file name in index: {}",
@@ -118,8 +136,86 @@ pub fn load(path: &Path) -> Result<KeyIndex, KeyVaultError> {
                 "empty local id in key index".into(),
             ));
         }
+        if entry.algorithm != entry.namespace.allowed_algorithm() {
+            return Err(KeyVaultError::AlgorithmMismatch {
+                key: entry.key_id.clone(),
+                actual: entry.algorithm,
+                expected: entry.namespace.allowed_algorithm(),
+            });
+        }
+        validate_local_id(entry.namespace, actual)?;
     }
     Ok(index)
+}
+
+/// 校验 KeyId 的本地 id 是否符合该 namespace 的格式。
+///
+/// Ed25519 命名空间必须使用 `did_key_<multibase>`，ChainAccount 必须是合法 SS58。
+pub(crate) fn validate_local_id(
+    namespace: KeyNamespace,
+    local_id: &str,
+) -> Result<(), KeyVaultError> {
+    match namespace {
+        KeyNamespace::ChainAccount => {
+            ss58_to_account_id(local_id).map_err(|error| {
+                KeyVaultError::InvalidKeyFormat(format!(
+                    "invalid SS58 local id for {namespace:?}: {error}"
+                ))
+            })?;
+        }
+        KeyNamespace::ParticipantDid
+        | KeyNamespace::ClientDid
+        | KeyNamespace::ServiceDid
+        | KeyNamespace::IssuerDid
+        | KeyNamespace::Attestation => {
+            let encoded = local_id.strip_prefix("did_key_").ok_or_else(|| {
+                KeyVaultError::InvalidKeyFormat(format!(
+                    "invalid Ed25519 local id for {namespace:?}: expected did_key_ prefix"
+                ))
+            })?;
+            decode_did_key_pubkey(&format!("did:key:{encoded}")).map_err(|error| {
+                KeyVaultError::InvalidKeyFormat(format!(
+                    "invalid did:key local id for {namespace:?}: {error}"
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn key_files_exist(index_path: &Path) -> Result<bool, KeyVaultError> {
+    let Some(root) = index_path.parent() else {
+        return Ok(false);
+    };
+    let mut directories = vec![root.to_path_buf()];
+    for namespace in [
+        KeyNamespace::ChainAccount,
+        KeyNamespace::ParticipantDid,
+        KeyNamespace::ClientDid,
+        KeyNamespace::ServiceDid,
+        KeyNamespace::IssuerDid,
+        KeyNamespace::Attestation,
+    ] {
+        directories.push(root.join(namespace.dir_name()));
+    }
+    for directory in directories {
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "enc")
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// 原子保存索引。

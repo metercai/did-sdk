@@ -15,11 +15,11 @@ use ed25519_dalek::Signer as _;
 use hkdf::Hkdf;
 use secrecy::{ExposeSecret, SecretString};
 use sha2::Sha256;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::keyvault_core::crypto::blake2::blake2b256;
 use crate::keyvault_core::crypto::{account_id_to_ss58, encode_did_key, ss58_to_account_id};
-use crate::keyvault_core::fsutil::{atomic_write, now_unix};
+use crate::keyvault_core::fsutil::{acquire_lock, atomic_write, now_unix};
 use crate::keyvault_core::{
     DerivedSecret, KeyAlgorithm, KeyId, KeyNamespace, KeyVault, KeyVaultError, Keypair, PublicKey,
     Signature,
@@ -78,6 +78,10 @@ impl FileKeystore {
         self.path.join(namespace.dir_name()).join(file)
     }
 
+    fn lock_path(&self) -> PathBuf {
+        self.path.join(".index.lock")
+    }
+
     fn file_name(key_id: &KeyId) -> String {
         let local = key_id.local_id().unwrap_or(&key_id.0);
         let mut base: String = local
@@ -97,7 +101,7 @@ impl FileKeystore {
         format!("{base}-{}.enc", &suffix[..16])
     }
 
-    fn derive_key(&self, salt: &[u8; SALT_LEN]) -> Result<[u8; 32], KeyVaultError> {
+    fn derive_key(&self, salt: &[u8; SALT_LEN]) -> Result<Zeroizing<[u8; 32]>, KeyVaultError> {
         let params = Params::new(
             ARGON2_M_COST,
             ARGON2_T_COST,
@@ -106,9 +110,9 @@ impl FileKeystore {
         )
         .map_err(|error| KeyVaultError::SigningFailed(format!("invalid Argon2 params: {error}")))?;
         let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-        let mut key = [0u8; 32];
+        let mut key = Zeroizing::new([0u8; 32]);
         argon2
-            .hash_password_into(self.password.expose_secret().as_bytes(), salt, &mut key)
+            .hash_password_into(self.password.expose_secret().as_bytes(), salt, &mut key[..])
             .map_err(|error| KeyVaultError::SigningFailed(format!("Argon2 failed: {error}")))?;
         Ok(key)
     }
@@ -128,14 +132,13 @@ impl FileKeystore {
             KeyVaultError::SigningFailed(format!("entropy unavailable: {error}"))
         })?;
 
-        let mut key = self.derive_key(&salt)?;
+        let key = self.derive_key(&salt)?;
         let aad = format::header_aad(namespace, algorithm, &salt);
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
-        let mut ciphertext = plaintext.to_vec();
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key[..]));
+        let mut ciphertext = Zeroizing::new(plaintext.to_vec());
         let tag = cipher
-            .encrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), &aad, &mut ciphertext)
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), &aad, &mut ciphertext[..])
             .map_err(|error| KeyVaultError::SigningFailed(format!("encryption failed: {error}")))?;
-        key.zeroize();
         let mut tag_bytes = [0u8; format::TAG_LEN];
         tag_bytes.copy_from_slice(&tag);
         let bytes = format::encode(
@@ -143,33 +146,35 @@ impl FileKeystore {
             algorithm,
             &salt,
             &nonce_bytes,
-            &ciphertext,
+            &ciphertext[..],
             &tag_bytes,
         );
-        ciphertext.zeroize();
         Ok(bytes)
     }
 
     fn decrypt_plaintext(&self, decoded: &format::Decoded) -> Result<Vec<u8>, KeyVaultError> {
-        let mut key = self.derive_key(&decoded.salt)?;
+        let key = self.derive_key(&decoded.salt)?;
         let aad = format::header_aad(decoded.namespace, decoded.algorithm, &decoded.salt);
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key[..]));
         let mut plaintext = decoded.ciphertext.clone();
-        cipher
+        if cipher
             .decrypt_in_place_detached(
                 Nonce::from_slice(&decoded.nonce),
                 &aad,
                 &mut plaintext,
                 Tag::from_slice(&decoded.tag),
             )
-            .map_err(|_| KeyVaultError::InvalidPassword)?;
-        key.zeroize();
+            .is_err()
+        {
+            plaintext.zeroize();
+            return Err(KeyVaultError::InvalidPassword);
+        }
         Ok(plaintext)
     }
 
     fn generate_keypair(algorithm: KeyAlgorithm) -> Result<(Keypair, String), KeyVaultError> {
-        let mut seed = [0u8; 32];
-        getrandom::fill(&mut seed).map_err(|error| {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut seed[..]).map_err(|error| {
             KeyVaultError::SigningFailed(format!("entropy unavailable: {error}"))
         })?;
         let result = match algorithm {
@@ -183,7 +188,7 @@ impl FileKeystore {
                 (Keypair::Ed25519(signing_key), format!("did_key_{local_id}"))
             }
             KeyAlgorithm::Sr25519 => {
-                let mini = schnorrkel::MiniSecretKey::from_bytes(&seed).map_err(|error| {
+                let mini = schnorrkel::MiniSecretKey::from_bytes(&seed[..]).map_err(|error| {
                     KeyVaultError::SigningFailed(format!("invalid sr25519 seed: {error}"))
                 })?;
                 let secret = mini.expand(schnorrkel::ExpansionMode::Ed25519);
@@ -194,7 +199,6 @@ impl FileKeystore {
                 )
             }
         };
-        seed.zeroize();
         Ok(result)
     }
 
@@ -211,39 +215,48 @@ impl FileKeystore {
         };
         match (algorithm, keypair) {
             (KeyAlgorithm::Ed25519, Keypair::Ed25519(signing_key)) => {
-                if let Some(encoded) = local_id.strip_prefix("did_key_") {
-                    let expected = signing_key.verifying_key().to_bytes();
-                    let actual = crate::keyvault_core::crypto::decode_did_key_pubkey(&format!(
-                        "did:key:{encoded}"
+                let encoded = local_id.strip_prefix("did_key_").ok_or_else(|| {
+                    KeyVaultError::InvalidKeyFormat(format!(
+                        "invalid Ed25519 local id: expected did_key_ prefix: {}",
+                        key_id.0
                     ))
-                    .map_err(|error| {
-                        KeyVaultError::InvalidKeyFormat(format!(
-                            "invalid did:key local id: {error}"
-                        ))
-                    })?;
-                    if actual != expected {
-                        return Err(KeyVaultError::InvalidKeyFormat(
-                            "key file does not match KeyId".into(),
-                        ));
-                    }
+                })?;
+                let expected = signing_key.verifying_key().to_bytes();
+                let actual = crate::keyvault_core::crypto::decode_did_key_pubkey(&format!(
+                    "did:key:{encoded}"
+                ))
+                .map_err(|error| {
+                    KeyVaultError::InvalidKeyFormat(format!("invalid did:key local id: {error}"))
+                })?;
+                if actual != expected {
+                    return Err(KeyVaultError::InvalidKeyFormat(
+                        "key file does not match KeyId".into(),
+                    ));
                 }
                 Ok(())
             }
             (KeyAlgorithm::Sr25519, Keypair::Sr25519(secret_key)) => {
-                if let Ok(actual) = ss58_to_account_id(local_id) {
-                    if actual != secret_key.to_public().to_bytes() {
-                        return Err(KeyVaultError::InvalidKeyFormat(
-                            "key file does not match KeyId".into(),
-                        ));
-                    }
+                let actual = ss58_to_account_id(local_id).map_err(|error| {
+                    KeyVaultError::InvalidKeyFormat(format!("invalid SS58 local id: {error}"))
+                })?;
+                if actual != secret_key.to_public().to_bytes() {
+                    return Err(KeyVaultError::InvalidKeyFormat(
+                        "key file does not match KeyId".into(),
+                    ));
                 }
                 Ok(())
             }
-            _ => Err(KeyVaultError::AlgorithmMismatch {
-                key: key_id.0.clone(),
-                actual: algorithm,
-                expected: algorithm,
-            }),
+            _ => {
+                let actual = match keypair {
+                    Keypair::Ed25519(_) => KeyAlgorithm::Ed25519,
+                    Keypair::Sr25519(_) => KeyAlgorithm::Sr25519,
+                };
+                Err(KeyVaultError::AlgorithmMismatch {
+                    key: key_id.0.clone(),
+                    actual,
+                    expected: algorithm,
+                })
+            }
         }
     }
 
@@ -263,6 +276,14 @@ impl FileKeystore {
                 expected: actual_namespace,
             });
         }
+        if entry.algorithm != actual_namespace.allowed_algorithm() {
+            return Err(KeyVaultError::AlgorithmMismatch {
+                key: key_id.0.clone(),
+                actual: entry.algorithm,
+                expected: actual_namespace.allowed_algorithm(),
+            });
+        }
+        drop(index);
         let raw = std::fs::read(self.key_path(entry.namespace, &entry.file))?;
         let decoded = format::decode(&raw)?;
         if decoded.namespace != entry.namespace {
@@ -275,33 +296,45 @@ impl FileKeystore {
                 "file algorithm does not match index".into(),
             ));
         }
-        let mut plaintext = self.decrypt_plaintext(&decoded)?;
+        let plaintext = Zeroizing::new(self.decrypt_plaintext(&decoded)?);
         let keypair = match entry.algorithm {
             KeyAlgorithm::Ed25519 => {
                 if plaintext.len() != 32 {
-                    plaintext.zeroize();
                     return Err(KeyVaultError::InvalidKeyFormat(
                         "Ed25519 key must be 32 bytes".into(),
                     ));
                 }
                 let mut seed = [0u8; 32];
-                seed.copy_from_slice(&plaintext);
-                plaintext.zeroize();
+                seed.copy_from_slice(&plaintext[..]);
                 let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
                 seed.zeroize();
                 Keypair::Ed25519(signing_key)
             }
             KeyAlgorithm::Sr25519 => {
                 let secret_key =
-                    schnorrkel::SecretKey::from_bytes(&plaintext).map_err(|error| {
+                    schnorrkel::SecretKey::from_bytes(&plaintext[..]).map_err(|error| {
                         KeyVaultError::InvalidKeyFormat(format!("invalid sr25519 key: {error}"))
                     })?;
-                plaintext.zeroize();
                 Keypair::Sr25519(secret_key)
             }
         };
         Self::validate_public_key(key_id, entry.algorithm, &keypair)?;
         Ok((entry.namespace, entry.algorithm, keypair))
+    }
+
+    async fn ensure_unlocked(&self, key_id: &KeyId) -> Result<(), KeyVaultError> {
+        if self.unlocked.read().await.contains_key(key_id) {
+            return Ok(());
+        }
+        // 解密/Argon2/文件 IO 都在锁外完成，避免阻塞其他密钥操作。
+        let entry = self.unlock(key_id).await?;
+        let mut guard = self.unlocked.write().await;
+        // 解锁期间可能被并发 delete；确认索引中仍存在后再放入缓存。
+        if self.index.read().await.find(&key_id.0).is_none() {
+            return Err(KeyVaultError::KeyNotFound(key_id.0.clone()));
+        }
+        guard.entry(key_id.clone()).or_insert(entry);
+        Ok(())
     }
 }
 
@@ -321,34 +354,39 @@ impl KeyVault for FileKeystore {
         }
         let (keypair, local_id) = Self::generate_keypair(algorithm)?;
         let key_id = KeyId::new(namespace, &local_id);
-        {
-            let index = self.index.read().await;
-            if index.find(&key_id.0).is_some() {
-                return Err(KeyVaultError::KeyAlreadyExists(key_id.0));
-            }
-        }
-
         let file_name = Self::file_name(&key_id);
         let path = self.key_path(namespace, &file_name);
-        let seed = match &keypair {
+        let seed = Zeroizing::new(match &keypair {
             Keypair::Ed25519(signing_key) => signing_key.to_bytes().to_vec(),
             Keypair::Sr25519(secret_key) => secret_key.to_bytes().to_vec(),
-        };
-        let file_bytes = self.encrypt_plaintext(namespace, algorithm, &seed)?;
-        let mut seed = seed;
-        seed.zeroize();
-        atomic_write(&path, &file_bytes)?;
+        });
+        let file_bytes = self.encrypt_plaintext(namespace, algorithm, &seed[..])?;
+        drop(seed);
 
-        let mut index = self.index.write().await;
-        index.upsert(KeyEntry {
+        let mut index_guard = self.index.write().await;
+        let lock = acquire_lock(&self.lock_path())?;
+        // 重新从磁盘加载，避免覆盖其他进程的索引更新。
+        let mut disk_index = index::load(&self.index_path())?;
+        if disk_index.find(&key_id.0).is_some() {
+            *index_guard = disk_index;
+            return Err(KeyVaultError::KeyAlreadyExists(key_id.0));
+        }
+        atomic_write(&path, &file_bytes)?;
+        disk_index.upsert(KeyEntry {
             key_id: key_id.0.clone(),
             namespace,
             algorithm,
             file: file_name,
             created_at: now_unix(),
         });
-        index::save(&self.index_path(), &index)?;
-        drop(index);
+        if let Err(error) = index::save(&self.index_path(), &disk_index) {
+            // 索引未写入则回滚已写入的密钥文件，避免留下不可见孤儿文件。
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
+        }
+        *index_guard = disk_index;
+        drop(lock);
+        drop(index_guard);
 
         self.unlocked
             .write()
@@ -358,21 +396,12 @@ impl KeyVault for FileKeystore {
     }
 
     async fn load(&self, key_id: &KeyId) -> Result<(), KeyVaultError> {
-        let mut guard = self.unlocked.write().await;
-        if guard.contains_key(key_id) {
-            return Ok(());
-        }
-        let (namespace, algorithm, keypair) = self.unlock(key_id).await?;
-        guard.insert(key_id.clone(), (namespace, algorithm, keypair));
-        Ok(())
+        self.ensure_unlocked(key_id).await
     }
 
     async fn sign(&self, key_id: &KeyId, payload: &[u8]) -> Result<Signature, KeyVaultError> {
-        let mut guard = self.unlocked.write().await;
-        if !guard.contains_key(key_id) {
-            let entry = self.unlock(key_id).await?;
-            guard.insert(key_id.clone(), entry);
-        }
+        self.ensure_unlocked(key_id).await?;
+        let guard = self.unlocked.read().await;
         let (namespace, algorithm, keypair) = guard
             .get(key_id)
             .ok_or_else(|| KeyVaultError::KeyNotFound(key_id.0.clone()))?;
@@ -386,15 +415,19 @@ impl KeyVault for FileKeystore {
                 expected: actual_namespace,
             });
         }
+        if *algorithm != actual_namespace.allowed_algorithm() {
+            return Err(KeyVaultError::AlgorithmMismatch {
+                key: key_id.0.clone(),
+                actual: *algorithm,
+                expected: actual_namespace.allowed_algorithm(),
+            });
+        }
         sign_with(keypair, *algorithm, payload)
     }
 
     async fn public_key(&self, key_id: &KeyId) -> Result<PublicKey, KeyVaultError> {
-        let mut guard = self.unlocked.write().await;
-        if !guard.contains_key(key_id) {
-            let entry = self.unlock(key_id).await?;
-            guard.insert(key_id.clone(), entry);
-        }
+        self.ensure_unlocked(key_id).await?;
+        let guard = self.unlocked.read().await;
         let (_, _, keypair) = guard
             .get(key_id)
             .ok_or_else(|| KeyVaultError::KeyNotFound(key_id.0.clone()))?;
@@ -425,18 +458,35 @@ impl KeyVault for FileKeystore {
 
     async fn delete(&self, key_id: &KeyId) -> Result<(), KeyVaultError> {
         let index_path = self.index_path();
-        let mut index = self.index.write().await;
-        if let Some(entry) = index.find(&key_id.0).cloned() {
+        let mut index_guard = self.index.write().await;
+        let lock = acquire_lock(&self.lock_path())?;
+        let mut disk_index = index::load(&index_path)?;
+        if let Some(entry) = disk_index.find(&key_id.0).cloned() {
             let path = self.key_path(entry.namespace, &entry.file);
+            disk_index.remove(&key_id.0);
+            index::save(&index_path, &disk_index)?;
+            *index_guard = disk_index.clone();
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(KeyVaultError::IoError(error.to_string())),
+                Err(error) => {
+                    // 索引已删除但密钥文件删除失败：尽量恢复索引，保持磁盘一致。
+                    let mut rollback = disk_index;
+                    rollback.upsert(entry);
+                    if let Err(rollback_error) = index::save(&index_path, &rollback) {
+                        return Err(KeyVaultError::IoError(format!(
+                            "failed to remove key file: {error}; failed to restore index: {rollback_error}"
+                        )));
+                    }
+                    *index_guard = rollback;
+                    return Err(KeyVaultError::IoError(error.to_string()));
+                }
             }
-            index.remove(&key_id.0);
-            index::save(&index_path, &index)?;
+        } else {
+            *index_guard = disk_index;
         }
-        drop(index);
+        drop(lock);
+        drop(index_guard);
         self.unlocked.write().await.remove(key_id);
         Ok(())
     }
@@ -456,6 +506,13 @@ impl KeyVault for FileKeystore {
                 key: key_id.0.clone(),
                 actual: actual_namespace,
                 expected: expected_namespace,
+            });
+        }
+        if expected_namespace.allowed_algorithm() != expected_algorithm {
+            return Err(KeyVaultError::AlgorithmMismatch {
+                key: key_id.0.clone(),
+                actual: expected_namespace.allowed_algorithm(),
+                expected: expected_algorithm,
             });
         }
         let algorithm = {
@@ -500,11 +557,8 @@ impl KeyVault for FileKeystore {
                 "invalid derived length {length}"
             )));
         }
-        let mut guard = self.unlocked.write().await;
-        if !guard.contains_key(key_id) {
-            let entry = self.unlock(key_id).await?;
-            guard.insert(key_id.clone(), entry);
-        }
+        self.ensure_unlocked(key_id).await?;
+        let guard = self.unlocked.read().await;
         let (_, algorithm, keypair) = guard
             .get(key_id)
             .ok_or_else(|| KeyVaultError::KeyNotFound(key_id.0.clone()))?;
@@ -522,9 +576,8 @@ impl KeyVault for FileKeystore {
                 expected: KeyAlgorithm::Ed25519,
             });
         };
-        let mut seed = signing_key.to_bytes();
-        let hkdf = Hkdf::<Sha256>::new(None, &seed);
-        seed.zeroize();
+        let seed = Zeroizing::new(signing_key.to_bytes());
+        let hkdf = Hkdf::<Sha256>::new(None, &seed[..]);
         let mut out = vec![0u8; length];
         hkdf.expand(context, &mut out)
             .map_err(|error| KeyVaultError::DerivationFailed(error.to_string()))?;

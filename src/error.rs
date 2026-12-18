@@ -15,14 +15,29 @@ pub enum DidSdkError {
     /// 用户确认超时。
     #[error("User confirmation timeout")]
     Timeout,
+    /// 未安装请求处理器，无法取得用户确认。
+    #[error("No request handler is installed")]
+    ConfirmationUnavailable,
+    /// KeyVault 密码错误。
+    #[error("KeyVault password is invalid")]
+    InvalidPassword,
+    /// KeyVault 密钥文件/索引格式非法。
+    #[error("Invalid KeyVault key format: {0}")]
+    InvalidKeyFormat(String),
+    /// KeyVault 密钥文件解密失败。
+    #[error("KeyVault decryption failed")]
+    DecryptionFailed,
+    /// KeyVault 处于锁定状态。
+    #[error("KeyVault is locked")]
+    KeystoreLocked,
     /// key 不存在。
     #[error("Key not found: {0}")]
     KeyNotFound(String),
     /// VC 不存在。
     #[error("VC not found: {0}")]
     VcNotFound(String),
-    /// 当前运行模式不支持该 DID 方法。
-    #[error("DID method not supported in this mode: {0}")]
+    /// 不支持该 DID 方法。
+    #[error("DID method not supported: {0}")]
     UnsupportedDidMethod(String),
     /// DID 解析失败。
     #[error("DID resolution failed: {0}")]
@@ -36,6 +51,9 @@ pub enum DidSdkError {
     /// 同一属性重复披露。
     #[error("disclosure_duplicate: {0}")]
     DisclosureDuplicate(String),
+    /// 披露哈希匹配到多个凭证，归属不唯一。
+    #[error("disclosure_ambiguous: {0}")]
+    DisclosureAmbiguous(String),
     /// 请求/缺少必要的 Disclosure。
     #[error("disclosure_missing: {0}")]
     DisclosureMissing(String),

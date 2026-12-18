@@ -21,7 +21,7 @@ mod vc;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock as StdRwLock};
 
-use crate::core::{SdkCore, block_on_future, map_vault_err};
+use crate::core::{SdkCore, map_vault_err};
 use crate::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault};
 
 pub use config::{
@@ -31,10 +31,11 @@ pub use config::{
 pub use error::DidSdkError;
 pub use resolver::DidResolver;
 pub use self_identity::{
-    SelfIdentity, SelfIdentityBindingProvider, SelfIdentityBindingVerification,
-    SelfIdentityBindingView, SelfIdentityManager, SelfIdentityState,
+    FileSelfIdentityStateStore, MemorySelfIdentityStateStore, SelfIdentity,
+    SelfIdentityBindingProvider, SelfIdentityBindingVerification, SelfIdentityBindingView,
+    SelfIdentityManager, SelfIdentityState, SelfIdentityStateStore,
 };
-pub use server_request::RequestHandler;
+pub use server_request::{AutoConfirmHandler, RequestHandler};
 pub use types::*;
 pub use vc::{anchor_payload_hash, vc_hash, vc_hash_without_proof};
 
@@ -46,7 +47,53 @@ pub struct DidSdk {
     pub(crate) docs: StdRwLock<HashMap<String, DidDocument>>,
     pub(crate) local_dids: StdRwLock<HashMap<String, DidRecord>>,
     pub(crate) local_keys: StdRwLock<HashMap<String, LocalDid>>,
-    pub(crate) active_did: StdRwLock<Option<String>>,
+    pub(crate) active: StdRwLock<Option<ActiveIdentity>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveIdentity {
+    pub(crate) did: String,
+    pub(crate) key_id: KeyId,
+}
+
+fn record_reason(slot: &mut Option<VerificationReason>, reason: VerificationReason) {
+    if slot.is_none() {
+        *slot = Some(reason);
+    }
+}
+
+pub(crate) fn validate_field(field: &str, value: &str) -> Result<(), DidSdkError> {
+    if value.is_empty() || value.contains(['\r', '\n']) {
+        return Err(DidSdkError::InvalidArgument(format!(
+            "{field} must be non-empty and contain no newlines"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_did_field(field: &str, value: &str) -> Result<(), DidSdkError> {
+    validate_field(field, value)?;
+    if !value.starts_with("did:") || value.chars().any(char::is_whitespace) {
+        return Err(DidSdkError::InvalidArgument(format!(
+            "{field} must be a DID: {value}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_hash_field(field: &str, value: &str) -> Result<(), DidSdkError> {
+    validate_field(field, value)?;
+    let hex = value.strip_prefix("blake2b:").unwrap_or(value);
+    if hex.len() != 64
+        || !hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(DidSdkError::InvalidArgument(format!(
+            "{field} must be 64 lowercase hex characters, optionally prefixed by blake2b:"
+        )));
+    }
+    Ok(())
 }
 
 impl DidSdk {
@@ -63,11 +110,11 @@ impl DidSdk {
             docs: StdRwLock::new(HashMap::new()),
             local_dids: StdRwLock::new(HashMap::new()),
             local_keys: StdRwLock::new(HashMap::new()),
-            active_did: StdRwLock::new(None),
+            active: StdRwLock::new(None),
         })
     }
 
-    /// 解析 DID；本地 did:key / did:peer 直接构造记录，其他走 backend。
+    /// 解析 DID 记录；内置 did:key / did:peer 必须先通过本地格式校验。
     pub fn resolve_did(&self, did: &str) -> Result<Option<DidRecord>, DidSdkError> {
         if let Some(record) = self
             .local_dids
@@ -78,11 +125,19 @@ impl DidSdk {
         {
             return Ok(Some(record));
         }
-        if did.starts_with("did:key:") {
-            return Ok(Some(DidRecord::new(did.to_string(), DidMethod::Key)));
-        }
-        if did.starts_with("did:peer:") {
-            return Ok(Some(DidRecord::new(did.to_string(), DidMethod::Peer)));
+        if did.starts_with("did:key:") || did.starts_with("did:peer:") {
+            let docs = self
+                .docs
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if did::resolve_document(did, &docs).is_ok() {
+                let method = if did.starts_with("did:key:") {
+                    DidMethod::Key
+                } else {
+                    DidMethod::Peer
+                };
+                return Ok(Some(DidRecord::new(did.to_string(), method)));
+            }
         }
         Ok(None)
     }
@@ -159,17 +214,32 @@ impl DidSdk {
         challenge: &str,
         domain: &str,
     ) -> Result<VerifiablePresentation, DidSdkError> {
-        let holder = self.holder_did()?;
+        validate_field("challenge", challenge)?;
+        validate_field("domain", domain)?;
+        let active = self.active_identity()?;
+        let holder = active.did.clone();
+        for credential in &vcs {
+            let result = self.verify_vc(credential).await?;
+            if !result.verified {
+                return Err(DidSdkError::VcVerificationFailed(
+                    "refusing to present an invalid VC".into(),
+                ));
+            }
+        }
         let mut types: Vec<String> = vcs.iter().flat_map(|vc| vc.types.iter().cloned()).collect();
         types.sort();
         types.dedup();
         self.core.confirm_vp(&types, challenge).await?;
         let signing_input = vc::vp_signing_input(&holder, challenge, domain, &vcs)?;
         let proof = if let Some(vault) = &self.vault {
-            let key_id = self.active_key().await?;
             let namespace = KeyNamespace::ClientDid;
             let signature = vault
-                .sign_checked(&key_id, &signing_input, namespace, KeyAlgorithm::Ed25519)
+                .sign_checked(
+                    &active.key_id,
+                    &signing_input,
+                    namespace,
+                    KeyAlgorithm::Ed25519,
+                )
                 .await
                 .map_err(map_vault_err)?;
             Some(vc::proof_for(&holder, vc::now_ts(), &signature.0))
@@ -191,15 +261,10 @@ impl DidSdk {
         challenge: &str,
         domain: &str,
     ) -> Result<VerifiablePresentation, DidSdkError> {
-        let holder = self.holder_did()?;
-        let mut types: Vec<String> = requests
-            .iter()
-            .flat_map(|request| request.credential.types.iter().cloned())
-            .collect();
-        types.sort();
-        types.dedup();
-        self.core.confirm_vp(&types, challenge).await?;
-
+        validate_field("challenge", challenge)?;
+        validate_field("domain", domain)?;
+        let active = self.active_identity()?;
+        let holder = active.did.clone();
         let mut vcs = Vec::with_capacity(requests.len());
         let mut disclosures = Vec::new();
         for request in &requests {
@@ -212,11 +277,29 @@ impl DidSdk {
                 .vcs
                 .get_bundle(anchor_id)?
                 .ok_or_else(|| DidSdkError::VcNotFound(anchor_id.to_string()))?;
+            if request.credential != bundle.vc {
+                return Err(DidSdkError::InvalidArgument(
+                    "requested VC does not match the stored wallet bundle".into(),
+                ));
+            }
             let selected = sd::select_disclosures(&bundle.disclosures, &request.disclose)?;
-            sd::verify_disclosures(&request.credential, &selected)?;
-            vcs.push(request.credential.clone());
+            sd::verify_disclosures(&bundle.vc, &selected)?;
+            let result = self.verify_vc(&bundle.vc).await?;
+            if !result.verified {
+                return Err(DidSdkError::VcVerificationFailed(
+                    "refusing to present an invalid VC".into(),
+                ));
+            }
+            vcs.push(bundle.vc);
             disclosures.extend(selected);
         }
+        let mut types: Vec<String> = vcs
+            .iter()
+            .flat_map(|credential| credential.types.iter().cloned())
+            .collect();
+        types.sort();
+        types.dedup();
+        self.core.confirm_vp(&types, challenge).await?;
 
         let disclosures_hash = sd::disclosures_hash(&disclosures)?;
         let vc_hashes = vcs.iter().map(vc::vc_hash).collect::<Result<Vec<_>, _>>()?;
@@ -228,10 +311,14 @@ impl DidSdk {
             &vc_hashes,
         );
         let proof = if let Some(vault) = &self.vault {
-            let key_id = self.active_key().await?;
             let namespace = KeyNamespace::ClientDid;
             let signature = vault
-                .sign_checked(&key_id, &signing_input, namespace, KeyAlgorithm::Ed25519)
+                .sign_checked(
+                    &active.key_id,
+                    &signing_input,
+                    namespace,
+                    KeyAlgorithm::Ed25519,
+                )
                 .await
                 .map_err(map_vault_err)?;
             Some(vc::proof_for(&holder, vc::now_ts(), &signature.0))
@@ -253,105 +340,86 @@ impl DidSdk {
         self.core.set_handler(handler);
     }
 
-    fn issue_vc_local(
+    async fn issue_vc_local(
         &self,
         claims: serde_json::Value,
         disclosable: &[String],
     ) -> Result<(VerifiableCredential, Vec<Disclosure>), DidSdkError> {
+        let active = self.active_identity()?;
         let vault = self
             .vault
             .as_ref()
             .ok_or_else(|| DidSdkError::Unsupported("no local signer".into()))?;
-        let issuer = self.holder_did()?;
-        let key_id = block_on_future(self.active_key())?;
         let namespace = KeyNamespace::ClientDid;
         let (claims, disclosures) = if disclosable.is_empty() {
             (claims, Vec::new())
         } else {
             sd::split_selective_claims(claims, disclosable)?
         };
-        let mut vc = vc::build_vc(&issuer, claims, None);
+        let mut vc = vc::build_vc(&active.did, claims, None);
+        self.core
+            .confirm_vc_issue(&active.did, &vc.types, &vc.credential_subject)
+            .await?;
         let signing_input = vc::vc_signing_input(&vc)?;
-        let signature = block_on_future(vault.sign_checked(
-            &key_id,
-            &signing_input,
-            namespace,
-            KeyAlgorithm::Ed25519,
-        ))
-        .map_err(map_vault_err)?;
-        vc.proof = Some(vc::proof_for(&issuer, vc::now_ts(), &signature.0));
+        let signature = vault
+            .sign_checked(
+                &active.key_id,
+                &signing_input,
+                namespace,
+                KeyAlgorithm::Ed25519,
+            )
+            .await
+            .map_err(map_vault_err)?;
+        vc.proof = Some(vc::proof_for(&active.did, vc::now_ts(), &signature.0));
         Ok((vc, disclosures))
     }
 
-    fn holder_did(&self) -> Result<String, DidSdkError> {
-        if let Some(did) = self
-            .active_did
+    fn active_identity(&self) -> Result<ActiveIdentity, DidSdkError> {
+        self.active
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
-        {
-            return Ok(did);
-        }
-        Err(DidSdkError::InvalidArgument(
-            "no active DID / participant DID".into(),
-        ))
-    }
-
-    async fn active_key(&self) -> Result<KeyId, DidSdkError> {
-        if let Some(key_id) = self.core.active_key.read().await.clone() {
-            return Ok(key_id);
-        }
-        let vault = self
-            .vault
-            .as_ref()
-            .ok_or_else(|| DidSdkError::Unsupported("no KeyVault".into()))?;
-        let namespace = KeyNamespace::ClientDid;
-        let mut keys = vault
-            .list_keys(Some(namespace))
-            .await
-            .map_err(map_vault_err)?;
-        keys.sort_by(|a, b| a.0.cmp(&b.0));
-        let key_id = match keys.into_iter().next() {
-            Some(key_id) => key_id,
-            None => vault
-                .generate(namespace, KeyAlgorithm::Ed25519)
-                .await
-                .map_err(map_vault_err)?,
-        };
-        *self.core.active_key.write().await = Some(key_id.clone());
-        Ok(key_id)
+            .ok_or_else(|| DidSdkError::InvalidArgument("no active DID".into()))
     }
 
     fn set_active(&self, key_id: &KeyId, did: &str) {
         *self
-            .active_did
+            .active
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(did.to_string());
-        let mut guard = block_on_future(self.core.active_key.write());
-        *guard = Some(key_id.clone());
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ActiveIdentity {
+            did: did.to_string(),
+            key_id: key_id.clone(),
+        });
     }
 
-    async fn resolve_public_key(&self, did: &str) -> Result<[u8; 32], DidSdkError> {
+    async fn resolve_did_document(&self, did: &str) -> Result<DidDocument, DidSdkError> {
         let builtin = {
             let docs = self
                 .docs
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            did::public_key_from_did_with_docs(did, &docs)
+            did::resolve_document(did, &docs)
         };
-        match builtin {
-            Ok(key) => Ok(key),
+        let document = match builtin {
+            Ok(document) => document,
             Err(DidSdkError::UnsupportedDidMethod(_)) => {
                 let Some(resolver) = self.resolver.as_ref() else {
                     return Err(DidSdkError::UnsupportedDidMethod(did.to_string()));
                 };
                 match resolver.resolve_did(did).await? {
-                    Some(document) => did::document_public_key(&document),
-                    None => Err(DidSdkError::UnsupportedDidMethod(did.to_string())),
+                    Some(document) => document,
+                    None => return Err(DidSdkError::UnsupportedDidMethod(did.to_string())),
                 }
             }
-            Err(error) => Err(error),
+            Err(error) => return Err(error),
+        };
+        if document.id != did {
+            return Err(DidSdkError::DidResolutionFailed(format!(
+                "DID document id mismatch: expected {did}, got {}",
+                document.id
+            )));
         }
+        Ok(document)
     }
 
     /// 校验他人 VC。
@@ -359,51 +427,99 @@ impl DidSdk {
         &self,
         vc: &VerifiableCredential,
     ) -> Result<VcVerificationResult, DidSdkError> {
-        let (issuer_key, issuer_resolved) = match self.resolve_public_key(&vc.issuer).await {
-            Ok(key) => (Ok(key), true),
-            Err(error) => (Err(error), false),
-        };
-
+        sd::validate_vc_sd(vc)?;
         let mut reason = None;
-        let signature_ok = match (issuer_key, &vc.proof) {
-            (Ok(key), Some(proof)) => {
-                match crate::keyvault_core::crypto::base58::decode(&proof.jws) {
-                    Ok(signature) => match vc::vc_signing_input(vc) {
-                        Ok(input) => {
-                            crate::keyvault_core::crypto::ed25519::verify(&key, &input, &signature)
-                        }
-                        Err(error) => {
-                            reason = Some(error.to_string());
+        let document = self.resolve_did_document(&vc.issuer).await;
+        let issuer_resolved = document.is_ok();
+        let signature_ok = match document {
+            Ok(document) => match &vc.proof {
+                Some(proof) if proof.type_ == "Ed25519Signature2020" => {
+                    match did::selected_public_key(
+                        &document,
+                        &proof.verification_method,
+                        "assertion",
+                    ) {
+                        Ok(key) => match crate::keyvault_core::crypto::base58::decode(&proof.jws) {
+                            Ok(signature) => match vc::vc_signing_input(vc) {
+                                Ok(input) => {
+                                    let valid = crate::keyvault_core::crypto::ed25519::verify(
+                                        &key, &input, &signature,
+                                    );
+                                    if !valid {
+                                        record_reason(
+                                            &mut reason,
+                                            VerificationReason::ProofInvalid,
+                                        );
+                                    }
+                                    valid
+                                }
+                                Err(_) => {
+                                    record_reason(&mut reason, VerificationReason::ProofInvalid);
+                                    false
+                                }
+                            },
+                            Err(_) => {
+                                record_reason(
+                                    &mut reason,
+                                    VerificationReason::ProofEncodingInvalid,
+                                );
+                                false
+                            }
+                        },
+                        Err(_) => {
+                            record_reason(
+                                &mut reason,
+                                VerificationReason::VerificationMethodInvalid,
+                            );
                             false
                         }
-                    },
-                    Err(error) => {
-                        reason = Some(format!("invalid proof encoding: {error}"));
-                        false
                     }
                 }
-            }
-            (Err(error), _) => {
-                reason = Some(error.to_string());
-                false
-            }
-            (_, None) => {
-                reason = Some("VC has no proof".into());
+                Some(_) => {
+                    record_reason(&mut reason, VerificationReason::ProofTypeUnsupported);
+                    false
+                }
+                None => {
+                    record_reason(&mut reason, VerificationReason::ProofMissing);
+                    false
+                }
+            },
+            Err(_) => {
+                record_reason(&mut reason, VerificationReason::IssuerUnresolved);
                 false
             }
         };
 
-        let expired = vc
-            .expiration_date
-            .as_deref()
-            .is_some_and(|expiration| expiration <= vc::rfc3339_utc(vc::now_ts()).as_str());
-        if expired {
-            reason = Some("VC expired".into());
+        let now = vc::now_nanos();
+        let mut time_ok = true;
+        if let Some(expiration) = &vc.expiration_date {
+            match vc::parse_rfc3339_nanos(expiration) {
+                Ok(expires) if expires > now => {}
+                Ok(_) => {
+                    record_reason(&mut reason, VerificationReason::Expired);
+                    time_ok = false;
+                }
+                Err(_) => {
+                    record_reason(&mut reason, VerificationReason::ExpirationDateInvalid);
+                    time_ok = false;
+                }
+            }
+        }
+        match vc::parse_rfc3339_nanos(&vc.issuance_date) {
+            Ok(issued) if issued <= now => {}
+            Ok(_) => {
+                record_reason(&mut reason, VerificationReason::NotYetValid);
+                time_ok = false;
+            }
+            Err(_) => {
+                record_reason(&mut reason, VerificationReason::IssuanceDateInvalid);
+                time_ok = false;
+            }
         }
 
         let issuer_registered = issuer_resolved;
         Ok(VcVerificationResult {
-            verified: signature_ok && !expired,
+            verified: issuer_resolved && signature_ok && time_ok,
             issuer_resolved,
             issuer_registered,
             reason,
@@ -418,61 +534,88 @@ impl DidSdk {
         vp: &VerifiablePresentation,
         expected_challenge: &str,
     ) -> Result<VpVerificationResult, DidSdkError> {
+        validate_field("expected_challenge", expected_challenge)?;
+        validate_field("challenge", &vp.challenge)?;
+        validate_field("domain", &vp.domain)?;
         let mut reason = None;
         let challenge_ok = vp.challenge == expected_challenge;
         if !challenge_ok {
-            reason = Some("challenge mismatch".into());
+            record_reason(&mut reason, VerificationReason::ChallengeMismatch);
         }
 
-        let (holder_key, holder_resolved) = match self.resolve_public_key(&vp.holder).await {
-            Ok(key) => (Ok(key), true),
-            Err(error) => (Err(error), false),
-        };
-        let holder_ok = match (holder_key, &vp.proof) {
-            (Ok(key), Some(proof)) => {
-                match crate::keyvault_core::crypto::base58::decode(&proof.jws) {
-                    Ok(signature) => {
-                        let vc_hashes = vp
-                            .verifiable_credential
-                            .iter()
-                            .map(vc::vc_hash)
-                            .collect::<Result<Vec<_>, _>>()?;
-                        let signing_input = match &vp.disclosures {
-                            Some(disclosures) => {
-                                let body_hash = sd::disclosures_hash(disclosures)?;
-                                crate::keyvault_core::signing_input::vp_sd_v1(
-                                    &vp.holder,
-                                    &vp.challenge,
-                                    &vp.domain,
-                                    &body_hash,
-                                    &vc_hashes,
-                                )
+        let document = self.resolve_did_document(&vp.holder).await;
+        let holder_resolved = document.is_ok();
+        let holder_ok = match document {
+            Ok(document) => match &vp.proof {
+                Some(proof) if proof.type_ == "Ed25519Signature2020" => {
+                    match did::selected_public_key(
+                        &document,
+                        &proof.verification_method,
+                        "authentication",
+                    ) {
+                        Ok(key) => match crate::keyvault_core::crypto::base58::decode(&proof.jws) {
+                            Ok(signature) => {
+                                let vc_hashes = vp
+                                    .verifiable_credential
+                                    .iter()
+                                    .map(vc::vc_hash)
+                                    .collect::<Result<Vec<_>, _>>()?;
+                                let signing_input = match &vp.disclosures {
+                                    Some(disclosures) => {
+                                        let body_hash = sd::disclosures_hash(disclosures)?;
+                                        crate::keyvault_core::signing_input::vp_sd_v1(
+                                            &vp.holder,
+                                            &vp.challenge,
+                                            &vp.domain,
+                                            &body_hash,
+                                            &vc_hashes,
+                                        )
+                                    }
+                                    None => crate::keyvault_core::signing_input::vp_v1(
+                                        &vp.holder,
+                                        &vp.challenge,
+                                        &vp.domain,
+                                        &vc_hashes,
+                                    ),
+                                };
+                                let valid = crate::keyvault_core::crypto::ed25519::verify(
+                                    &key,
+                                    &signing_input,
+                                    &signature,
+                                );
+                                if !valid {
+                                    record_reason(&mut reason, VerificationReason::ProofInvalid);
+                                }
+                                valid
                             }
-                            None => crate::keyvault_core::signing_input::vp_v1(
-                                &vp.holder,
-                                &vp.challenge,
-                                &vp.domain,
-                                &vc_hashes,
-                            ),
-                        };
-                        crate::keyvault_core::crypto::ed25519::verify(
-                            &key,
-                            &signing_input,
-                            &signature,
-                        )
-                    }
-                    Err(error) => {
-                        reason = Some(format!("invalid VP proof encoding: {error}"));
-                        false
+                            Err(_) => {
+                                record_reason(
+                                    &mut reason,
+                                    VerificationReason::ProofEncodingInvalid,
+                                );
+                                false
+                            }
+                        },
+                        Err(_) => {
+                            record_reason(
+                                &mut reason,
+                                VerificationReason::VerificationMethodInvalid,
+                            );
+                            false
+                        }
                     }
                 }
-            }
-            (Err(error), _) => {
-                reason = Some(error.to_string());
-                false
-            }
-            (_, None) => {
-                reason = Some("VP has no proof".into());
+                Some(_) => {
+                    record_reason(&mut reason, VerificationReason::ProofTypeUnsupported);
+                    false
+                }
+                None => {
+                    record_reason(&mut reason, VerificationReason::ProofMissing);
+                    false
+                }
+            },
+            Err(_) => {
+                record_reason(&mut reason, VerificationReason::HolderUnresolved);
                 false
             }
         };
@@ -480,31 +623,51 @@ impl DidSdk {
         let mut credentials = Vec::with_capacity(vp.verifiable_credential.len());
         for credential in &vp.verifiable_credential {
             let result = self.verify_vc(credential).await?;
-            if !result.verified && reason.is_none() {
-                reason = result.reason.clone();
+            if !result.verified {
+                record_reason(&mut reason, VerificationReason::CredentialInvalid);
             }
             credentials.push(result);
         }
 
-        let disclosure_count = match &vp.disclosures {
+        let (credential_disclosures, disclosure_count) = match &vp.disclosures {
             Some(disclosures) => {
-                let mut names = std::collections::HashSet::new();
                 let mut hash_sets = Vec::with_capacity(vp.verifiable_credential.len());
                 for credential in &vp.verifiable_credential {
                     hash_sets.push(sd::sd_hashes(credential)?);
                 }
+                let mut per_credential = vec![Vec::new(); vp.verifiable_credential.len()];
+                let mut names_per_credential =
+                    vec![std::collections::HashSet::new(); hash_sets.len()];
                 for disclosure in disclosures {
-                    if !names.insert(disclosure.name.as_str()) {
-                        return Err(DidSdkError::DisclosureDuplicate(disclosure.name.clone()));
-                    }
                     let hash = disclosure.hash_string()?;
-                    if !hash_sets.iter().any(|set| set.contains(&hash)) {
-                        return Err(DidSdkError::DisclosureHashMismatch(disclosure.name.clone()));
+                    let matches = hash_sets
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, set)| set.contains(&hash))
+                        .map(|(index, _)| index)
+                        .collect::<Vec<_>>();
+                    match matches.as_slice() {
+                        [] => {
+                            return Err(DidSdkError::DisclosureHashMismatch(
+                                disclosure.name.clone(),
+                            ));
+                        }
+                        [index] => {
+                            if !names_per_credential[*index].insert(disclosure.name.clone()) {
+                                return Err(DidSdkError::DisclosureDuplicate(
+                                    disclosure.name.clone(),
+                                ));
+                            }
+                            per_credential[*index].push(disclosure.clone());
+                        }
+                        _ => {
+                            return Err(DidSdkError::DisclosureAmbiguous(disclosure.name.clone()));
+                        }
                     }
                 }
-                disclosures.len()
+                (per_credential, disclosures.len())
             }
-            None => 0,
+            None => (vec![Vec::new(); vp.verifiable_credential.len()], 0),
         };
 
         let credentials_ok = credentials.iter().all(|result| result.verified);
@@ -513,6 +676,7 @@ impl DidSdk {
             verified,
             holder_resolved,
             credentials,
+            credential_disclosures,
             disclosure_count,
             reason,
         })
@@ -566,25 +730,26 @@ impl DidSdk {
     }
 
     /// Generate did:key, returning the full local DID handle.
-    pub fn generate_did_key_with_label(
+    pub async fn generate_did_key_with_label(
         &self,
         label: Option<&str>,
     ) -> Result<LocalDid, DidSdkError> {
-        let key_id = self.new_client_key()?;
-        let did = did_from_key_id(&key_id)?;
+        let key_id = self.new_client_key().await?;
+        let did = self.did_for_key(&key_id).await?;
         let local = self.register_local_did(&did, &key_id, label.map(str::to_owned));
         self.set_active(&key_id, &did);
         Ok(local)
     }
 
     /// Generate did:key.
-    pub fn generate_did_key(&self) -> Result<String, DidSdkError> {
+    pub async fn generate_did_key(&self) -> Result<String, DidSdkError> {
         self.generate_did_key_with_label(None)
+            .await
             .map(|local| local.did)
     }
 
     /// Attach an existing KeyVault key to a local DID handle.
-    pub fn attach_did_key(
+    pub async fn attach_did_key(
         &self,
         did: &str,
         key_id: KeyId,
@@ -600,7 +765,7 @@ impl DidSdk {
             .vault
             .as_ref()
             .ok_or_else(|| DidSdkError::Unsupported("no KeyVault".into()))?;
-        let vault_key = block_on_future(vault.public_key(&key_id)).map_err(map_vault_err)?;
+        let vault_key = vault.public_key(&key_id).await.map_err(map_vault_err)?;
         let vault_key = match vault_key {
             crate::keyvault_core::PublicKey::Ed25519(bytes) => bytes,
             crate::keyvault_core::PublicKey::Sr25519(_) => {
@@ -644,15 +809,15 @@ impl DidSdk {
     }
 
     /// 生成 did:peer。
-    pub fn generate_did_peer(&self, numalgo: PeerNumalgo) -> Result<String, DidSdkError> {
-        let key_id = self.new_client_key()?;
-        let public_key = block_on_future(
-            self.vault
-                .as_ref()
-                .ok_or_else(|| DidSdkError::Unsupported("no KeyVault".into()))?
-                .public_key(&key_id),
-        )
-        .map_err(map_vault_err)?;
+    pub async fn generate_did_peer(&self, numalgo: PeerNumalgo) -> Result<String, DidSdkError> {
+        let key_id = self.new_client_key().await?;
+        let public_key = self
+            .vault
+            .as_ref()
+            .ok_or_else(|| DidSdkError::Unsupported("no KeyVault".into()))?
+            .public_key(&key_id)
+            .await
+            .map_err(map_vault_err)?;
         let public_key = match public_key {
             crate::keyvault_core::PublicKey::Ed25519(bytes) => bytes,
             crate::keyvault_core::PublicKey::Sr25519(_) => {
@@ -671,13 +836,30 @@ impl DidSdk {
         Ok(did)
     }
 
-    fn new_client_key(&self) -> Result<KeyId, DidSdkError> {
+    async fn new_client_key(&self) -> Result<KeyId, DidSdkError> {
         let vault = self
             .vault
             .as_ref()
             .ok_or_else(|| DidSdkError::Unsupported("no KeyVault".into()))?;
-        block_on_future(vault.generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519))
+        vault
+            .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
+            .await
             .map_err(map_vault_err)
+    }
+
+    async fn did_for_key(&self, key_id: &KeyId) -> Result<String, DidSdkError> {
+        let vault = self
+            .vault
+            .as_ref()
+            .ok_or_else(|| DidSdkError::Unsupported("no KeyVault".into()))?;
+        match vault.public_key(key_id).await.map_err(map_vault_err)? {
+            crate::keyvault_core::PublicKey::Ed25519(bytes) => {
+                Ok(crate::keyvault_core::crypto::encode_did_key(&bytes))
+            }
+            crate::keyvault_core::PublicKey::Sr25519(_) => Err(DidSdkError::UnsupportedDidMethod(
+                "sr25519 cannot back a local DID".into(),
+            )),
+        }
     }
 
     /// 用 active key 签名。
@@ -686,8 +868,8 @@ impl DidSdk {
         message: &[u8],
         ctx: SigningContext,
     ) -> Result<Signature, DidSdkError> {
-        let key_id = self.active_key().await?;
-        self.sign_with_key_id(&key_id, message, ctx).await
+        let active = self.active_identity()?;
+        self.sign_with_key_id(&active.key_id, message, ctx).await
     }
 
     /// 用指定本地 DID 的 key 签名；不改变 active DID。
@@ -759,9 +941,29 @@ impl DidSdk {
         did::resolve_peer(did, &docs)
     }
 
+    /// 重新注册本地保留的 did:peer:1 文档（例如进程重启后从宿主存储恢复）。
+    ///
+    /// 注册前会校验文档与 DID 的 generator hash 一致；不满足时返回
+    /// [`DidSdkError::DidResolutionFailed`] 或 [`DidSdkError::UnsupportedDidMethod`]。
+    pub fn register_did_document(&self, document: DidDocument) -> Result<(), DidSdkError> {
+        if !document.id.starts_with("did:peer:1") {
+            return Err(DidSdkError::InvalidArgument(
+                "only did:peer:1 documents can be registered in the local cache".into(),
+            ));
+        }
+        let mut docs = HashMap::new();
+        docs.insert(document.id.clone(), document.clone());
+        did::resolve_peer(&document.id, &docs)?;
+        self.docs
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(document.id.clone(), document);
+        Ok(())
+    }
+
     /// 创建 did:key 记录。
-    pub fn create_did(&self) -> Result<DidRecord, DidSdkError> {
-        let did = self.generate_did_key()?;
+    pub async fn create_did(&self) -> Result<DidRecord, DidSdkError> {
+        let did = self.generate_did_key().await?;
         let record = DidRecord::new(did.clone(), DidMethod::Key);
         self.local_dids
             .write()
@@ -771,20 +973,20 @@ impl DidSdk {
     }
 
     /// 签发 self-asserted VC（本地签名）。
-    pub fn issue_self_asserted_vc(
+    pub async fn issue_self_asserted_vc(
         &self,
         claims: serde_json::Value,
     ) -> Result<VerifiableCredential, DidSdkError> {
-        self.issue_vc_local(claims, &[]).map(|(vc, _)| vc)
+        self.issue_vc_local(claims, &[]).await.map(|(vc, _)| vc)
     }
 
     /// 签发带选择性披露属性的 VC，返回 VC 与对应 Disclosures。
-    pub fn issue_selective_vc(
+    pub async fn issue_selective_vc(
         &self,
         claims: serde_json::Value,
         disclosable: &[String],
     ) -> Result<(VerifiableCredential, Vec<Disclosure>), DidSdkError> {
-        self.issue_vc_local(claims, disclosable)
+        self.issue_vc_local(claims, disclosable).await
     }
 
     /// 签发发行授权签名（`IssuedVc-v1`）。
@@ -800,24 +1002,26 @@ impl DidSdk {
         vc_hash: &str,
         _timestamp: u64,
     ) -> Result<IssueAuthorizationSignature, DidSdkError> {
+        validate_did_field("subject_did", subject_did)?;
+        validate_field("vc_type", vc_type)?;
+        validate_hash_field("vc_hash", vc_hash)?;
+        let active = self.active_identity()?;
         self.core
             .confirm_authorization(&[vc_type.to_string()], "issue-vc", subject_did)
             .await?;
-        let issuer_did = self.holder_did()?;
-        let key_id = self.active_key().await?;
         let vault = self
             .vault
             .as_ref()
             .ok_or_else(|| DidSdkError::Unsupported("no KeyVault".into()))?;
         let signing_input = crate::keyvault_core::signing_input::issued_vc_v1(
-            &issuer_did,
+            &active.did,
             subject_did,
             vc_type,
             vc_hash,
         );
         let signature = vault
             .sign_checked(
-                &key_id,
+                &active.key_id,
                 &signing_input,
                 KeyNamespace::ClientDid,
                 KeyAlgorithm::Ed25519,
@@ -859,24 +1063,18 @@ impl DidSdk {
         delegate_operator: &str,
         timestamp: u64,
     ) -> Result<DelegationAuthorization, DidSdkError> {
-        if vc_hash.is_empty() {
-            return Err(DidSdkError::InvalidArgument("empty vc_hash".into()));
-        }
-        if delegate_did.is_empty() {
-            return Err(DidSdkError::InvalidArgument("empty delegate_did".into()));
-        }
-        if !delegate_did.starts_with("did:") {
-            return Err(DidSdkError::InvalidArgument(format!(
-                "delegate_did must start with the did: scheme: {delegate_did}"
-            )));
-        }
-        if delegate_operator.is_empty() {
-            return Err(DidSdkError::InvalidArgument(
-                "empty delegate_operator".into(),
-            ));
-        }
+        validate_hash_field("vc_hash", vc_hash)?;
+        validate_did_field("delegate_did", delegate_did)?;
+        validate_field("delegate_operator", delegate_operator)?;
         if timestamp == 0 {
             return Err(DidSdkError::InvalidArgument("timestamp must be > 0".into()));
+        }
+
+        let active = self.active_identity()?;
+        if !active.did.starts_with("did:key:") {
+            return Err(DidSdkError::Unsupported(
+                "delegation authorization requires did:key".into(),
+            ));
         }
 
         self.core
@@ -887,13 +1085,6 @@ impl DidSdk {
             )
             .await?;
 
-        let signer_did = self.holder_did()?;
-        if !signer_did.starts_with("did:key:") {
-            return Err(DidSdkError::Unsupported(
-                "delegation authorization requires did:key".into(),
-            ));
-        }
-        let key_id = self.active_key().await?;
         let vault = self
             .vault
             .as_ref()
@@ -906,7 +1097,7 @@ impl DidSdk {
         );
         let signature = vault
             .sign_checked(
-                &key_id,
+                &active.key_id,
                 &signing_input,
                 KeyNamespace::ClientDid,
                 KeyAlgorithm::Ed25519,
@@ -919,16 +1110,8 @@ impl DidSdk {
             delegate_did: delegate_did.to_string(),
             delegate_operator: delegate_operator.to_string(),
             timestamp,
-            signer_did,
+            signer_did: active.did,
             signature: signature.0,
         })
     }
-}
-
-pub(crate) fn did_from_key_id(key_id: &KeyId) -> Result<String, DidSdkError> {
-    let local = key_id.local_id().ok_or_else(|| {
-        DidSdkError::InvalidArgument(format!("missing namespace prefix: {}", key_id.0))
-    })?;
-    let encoded = local.strip_prefix("did_key_").unwrap_or(local);
-    Ok(format!("did:key:{encoded}"))
 }

@@ -66,8 +66,8 @@ pub fn vp_v1(holder: &str, challenge: &str, domain: &str, vc_hashes: &[String]) 
 /// ...
 /// ```
 ///
-/// `vc_hash` 是完整 VC JSON 的 SHA-256（hex）；`disclosures_hash` 是
-/// Disclosures 数组 canonical JSON 的 SHA-256（hex）。
+/// `vc_hash` 是完整 VC JSON 的 BLAKE2b-256（小写 hex）；`disclosures_hash` 是
+/// Disclosures 数组 canonical JSON 的 SHA-256（小写 hex）。
 pub fn vp_sd_v1(
     holder: &str,
     challenge: &str,

@@ -23,5 +23,7 @@ jobs:
           node-version: 22
       - name: Install maturin
         run: python -m pip install maturin pytest
+      - name: Binding clippy
+        run: cargo clippy --locked -p did-sdk-python -p did-sdk-node --all-targets -- -D warnings
       - name: Run cross-language golden vectors
         run: bash scripts/cross-lang-vectors.sh

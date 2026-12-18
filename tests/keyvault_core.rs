@@ -259,6 +259,11 @@ async fn password_sources() {
 
     let file = dir.path().join("password.txt");
     std::fs::write(&file, "from-file\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let source = PasswordSource::File(file);
     assert_eq!(
         secrecy::ExposeSecret::expose_secret(
@@ -388,11 +393,12 @@ async fn index_algorithm_mismatch_is_rejected() {
     index["keys"][0]["algorithm"] = serde_json::json!("sr25519");
     std::fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
 
-    let reopened = FileKeystore::new(path, password).unwrap();
+    let reopened = FileKeystore::new(path, password);
     assert!(matches!(
-        reopened.load(&key_id).await,
-        Err(KeyVaultError::InvalidKeyFormat(_))
+        reopened,
+        Err(KeyVaultError::AlgorithmMismatch { .. })
     ));
+    let _ = key_id;
 }
 
 #[tokio::test]
@@ -546,4 +552,197 @@ async fn file_keystore_derived_secret_survives_reopen() {
         .await
         .unwrap();
     assert_eq!(before, after.as_bytes());
+}
+
+#[tokio::test]
+async fn swapped_key_files_fail_public_key_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys");
+    let password = SecretString::from("password".to_string());
+    let vault = FileKeystore::new(path.clone(), password.clone()).unwrap();
+    let first = vault
+        .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    let second = vault
+        .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    assert_ne!(first, second);
+
+    let index_path = path.join("index.json");
+    let mut index: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+    let first_file = index["keys"][0]["file"].as_str().unwrap().to_string();
+    let second_file = index["keys"][1]["file"].as_str().unwrap().to_string();
+    index["keys"][0]["file"] = serde_json::json!(second_file);
+    index["keys"][1]["file"] = serde_json::json!(first_file);
+    std::fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
+
+    let reopened = FileKeystore::new(path, password).unwrap();
+    assert!(matches!(
+        reopened.load(&first).await,
+        Err(KeyVaultError::InvalidKeyFormat(_))
+    ));
+    assert!(matches!(
+        reopened.load(&second).await,
+        Err(KeyVaultError::InvalidKeyFormat(_))
+    ));
+}
+
+#[tokio::test]
+async fn index_rejects_malformed_local_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("client-keys");
+    let password = SecretString::from("password".to_string());
+    let vault = FileKeystore::new(path.clone(), password.clone()).unwrap();
+    vault
+        .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    let index_path = path.join("index.json");
+    let mut index: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+    index["keys"][0]["key_id"] = serde_json::json!("client-did/not_a_did_key");
+    std::fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
+    assert!(matches!(
+        FileKeystore::new(path, password),
+        Err(KeyVaultError::InvalidKeyFormat(_))
+    ));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chain-keys");
+    let password = SecretString::from("password".to_string());
+    let vault = FileKeystore::new(path.clone(), password.clone()).unwrap();
+    vault
+        .generate(KeyNamespace::ChainAccount, KeyAlgorithm::Sr25519)
+        .await
+        .unwrap();
+    let index_path = path.join("index.json");
+    let mut index: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+    index["keys"][0]["key_id"] = serde_json::json!("chain-account/not-an-ss58");
+    std::fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
+    assert!(matches!(
+        FileKeystore::new(path, password),
+        Err(KeyVaultError::InvalidKeyFormat(_))
+    ));
+}
+
+#[tokio::test]
+async fn missing_index_with_key_files_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys");
+    let password = SecretString::from("password".to_string());
+    let vault = FileKeystore::new(path.clone(), password.clone()).unwrap();
+    vault
+        .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    std::fs::remove_file(path.join("index.json")).unwrap();
+    assert!(matches!(
+        FileKeystore::new(path, password),
+        Err(KeyVaultError::InvalidKeyFormat(_))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_file_keystore_generations_all_persist() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys");
+    let password = SecretString::from("password".to_string());
+    // Both instances load the same empty index before either mutates it.
+    let vault_a = FileKeystore::new(path.clone(), password.clone()).unwrap();
+    let vault_b = FileKeystore::new(path.clone(), password.clone()).unwrap();
+    let (key_a, key_b) = std::thread::scope(|scope| {
+        let handle_a = scope.spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            runtime.block_on(vault_a.generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519))
+        });
+        let handle_b = scope.spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            runtime.block_on(vault_b.generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519))
+        });
+        (
+            handle_a.join().unwrap().unwrap(),
+            handle_b.join().unwrap().unwrap(),
+        )
+    });
+    assert_ne!(key_a, key_b);
+    let reopened = FileKeystore::new(path, password).unwrap();
+    let keys = reopened.list_keys(None).await.unwrap();
+    assert_eq!(keys.len(), 2);
+    assert!(keys.contains(&key_a));
+    assert!(keys.contains(&key_b));
+}
+
+#[tokio::test]
+async fn stale_index_lock_is_recovered() {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys");
+    let password = SecretString::from("password".to_string());
+    let vault = FileKeystore::new(path.clone(), password.clone()).unwrap();
+    let lock_path = path.join(".index.lock");
+    let mut lock = std::fs::File::create(&lock_path).unwrap();
+    lock.write_all(b"stale-lock").unwrap();
+    lock.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+        .unwrap();
+    drop(lock);
+
+    let key = vault
+        .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    assert!(!lock_path.exists());
+    let reopened = FileKeystore::new(path, password).unwrap();
+    assert_eq!(reopened.list_keys(None).await.unwrap(), vec![key]);
+}
+
+#[cfg(unix)]
+#[test]
+fn password_file_with_group_or_other_permissions_is_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("password.txt");
+    std::fs::write(&file, "from-file\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let source = PasswordSource::File(file);
+    assert!(matches!(
+        did_sdk::keyvault_core::resolve_password(&source),
+        Err(KeyVaultError::IoError(_))
+    ));
+}
+
+#[test]
+fn oversized_password_file_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("password.txt");
+    std::fs::write(&file, vec![b'a'; 64 * 1024 + 1]).unwrap();
+    let source = PasswordSource::File(file);
+    assert!(matches!(
+        did_sdk::keyvault_core::resolve_password(&source),
+        Err(KeyVaultError::IoError(_))
+    ));
+}
+
+#[test]
+fn ss58_rejects_reserved_prefix_byte() {
+    let mut data = vec![0x80u8];
+    data.extend_from_slice(&[7u8; 32]);
+    data.extend_from_slice(&[0u8; 2]);
+    let address = bs58::encode(data).into_string();
+    assert!(ss58_to_account_id(&address).is_err());
+}
+
+#[test]
+#[should_panic(expected = "SS58 prefix")]
+fn ss58_encode_rejects_out_of_range_prefix() {
+    let _ = account_id_to_ss58(&[9u8; 32], 0x4000);
 }

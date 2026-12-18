@@ -12,6 +12,7 @@ use std::sync::Arc;
 use did_sdk::keyvault_core::{
     KeyAlgorithm, KeyNamespace, KeyVault, MemoryKeystore, PublicKey, crypto::encode_did_key,
 };
+use did_sdk::server_request::AutoConfirmHandler;
 use did_sdk::{DidSdkConfig, SigningContext, build_did_sdk, build_did_sdk_with_vault};
 use secrecy::SecretString;
 
@@ -35,11 +36,16 @@ fn context(purpose: &str) -> SigningContext {
 async fn explicit_signer_does_not_change_active_did() {
     let dir = tempfile::tempdir().unwrap();
     let sdk = build_did_sdk(&config(dir.path())).unwrap();
+    sdk.set_request_handler(Arc::new(AutoConfirmHandler));
 
     let first = sdk
         .generate_did_key_with_label(Some("mail-signing"))
+        .await
         .unwrap();
-    let second = sdk.generate_did_key_with_label(Some("api-access")).unwrap();
+    let second = sdk
+        .generate_did_key_with_label(Some("api-access"))
+        .await
+        .unwrap();
 
     let listed = sdk.list_local_dids();
     assert_eq!(listed.len(), 2);
@@ -94,6 +100,7 @@ async fn attach_an_existing_host_key_and_sign_with_it() {
     let dir = tempfile::tempdir().unwrap();
     let vault = Arc::new(MemoryKeystore::new());
     let sdk = build_did_sdk_with_vault(&config(dir.path()), vault.clone()).unwrap();
+    sdk.set_request_handler(Arc::new(AutoConfirmHandler));
 
     let key_id = vault
         .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
@@ -107,6 +114,7 @@ async fn attach_an_existing_host_key_and_sign_with_it() {
 
     let local = sdk
         .attach_did_key(&did, key_id, Some("host".into()))
+        .await
         .unwrap();
     assert_eq!(local.did, did);
     assert_eq!(local.label.as_deref(), Some("host"));
@@ -134,9 +142,9 @@ async fn attach_rejects_a_did_that_does_not_match_the_key() {
         .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
         .await
         .unwrap();
-    let generated = sdk.generate_did_key().unwrap();
+    let generated = sdk.generate_did_key().await.unwrap();
 
-    assert!(sdk.attach_did_key(&generated, key_id, None).is_err());
+    assert!(sdk.attach_did_key(&generated, key_id, None).await.is_err());
 }
 
 #[tokio::test]

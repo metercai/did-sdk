@@ -15,6 +15,7 @@ def test_selective_disclosure_roundtrip():
                 key_vault_password="p",
                 vc_storage_path=tmp + "/client",
             )
+            client.set_request_handler(lambda event: True)
             await client.generate_did_key()
             issued = await client.issue_selective_vc(
                 {
@@ -29,7 +30,7 @@ def test_selective_disclosure_roundtrip():
             vc = issued["vc"]
             disclosures = issued["disclosures"]
             assert len(disclosures) == 3
-            assert vc["credentialSubject"]["_sd_alg"] == "sha-256"
+            assert vc["credentialSubject"]["_sd_alg"] == "sha-256-v2"
             assert "name" not in vc["credentialSubject"]
 
             await client.store_vc_with_disclosures(vc, disclosures)
@@ -48,5 +49,9 @@ def test_selective_disclosure_roundtrip():
             )
             assert len(vp["disclosures"]) == 1
             assert vp["disclosures"][0][1] == "name"
+            result = await client.verify_vp(vp, "challenge")
+            assert result["verified"] is True
+            assert result["disclosure_count"] == 1
+            assert result["credential_disclosures"][0][0][1] == "name"
 
     asyncio.run(run())

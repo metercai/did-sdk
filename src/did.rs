@@ -7,6 +7,28 @@ use multibase::Base;
 
 use crate::{DidDocument, DidSdkError, PeerNumalgo, VerificationMethod};
 
+fn split_peer_numalgo(did: &str) -> Result<(u8, &str), DidSdkError> {
+    let rest = did
+        .strip_prefix("did:peer:")
+        .ok_or_else(|| DidSdkError::DidResolutionFailed(format!("not a did:peer: {did}")))?;
+    let mut chars = rest.chars();
+    let first = chars
+        .next()
+        .ok_or_else(|| DidSdkError::DidResolutionFailed("empty did:peer identifier".into()))?;
+    if !first.is_ascii_digit() {
+        return Err(DidSdkError::UnsupportedDidMethod(format!(
+            "did:peer numalgo {first}"
+        )));
+    }
+    let encoded = &rest[first.len_utf8()..];
+    if encoded.is_empty() {
+        return Err(DidSdkError::DidResolutionFailed(
+            "did:peer identifier has no encoded value".into(),
+        ));
+    }
+    Ok((first as u8 - b'0', encoded))
+}
+
 /// 构造 did:key 文档。
 pub fn did_key_document(pubkey: &[u8; 32]) -> DidDocument {
     let did = encode_did_key(pubkey);
@@ -29,9 +51,10 @@ pub fn did_key_document(pubkey: &[u8; 32]) -> DidDocument {
 
 /// 构造 did:peer 及其文档。
 ///
-/// POC 简化：
+/// **POC 简化格式（不是 DID Peer 标准的完整实现，不宣称标准兼容）**：
 /// - numalgo 0：`did:peer:0z<multibase(0xED01||key)>`
-/// - numalgo 1：`did:peer:1z<base58btc(blake2b256(document JSON))>`，文档由本地保存
+/// - numalgo 1：`did:peer:1z<base58btc(blake2b256(generator JSON))>`，generator 为
+///   `{"publicKeyMultibase":"..."}`，文档由本地保存
 /// - numalgo 2：`did:peer:2z<multibase(0xED01||key)>`（POC 简化编码）
 pub fn encode_peer_did(pubkey: &[u8; 32], numalgo: PeerNumalgo) -> (String, DidDocument) {
     let multibase = encode_did_key(pubkey)
@@ -52,8 +75,7 @@ pub fn encode_peer_did(pubkey: &[u8; 32], numalgo: PeerNumalgo) -> (String, DidD
             (did.clone(), document_for_peer(&did, &multibase))
         }
         PeerNumalgo::One => {
-            let seed_doc = document_for_peer("did:peer:1", &multibase);
-            let json = serde_json::to_vec(&seed_doc).unwrap_or_default();
+            let json = peer1_generator(&multibase);
             let hash = blake2b256(&json);
             let did = format!("did:peer:1{}", multibase::encode(Base::Base58Btc, hash));
             let mut doc = document_for_peer(&did, &multibase);
@@ -65,6 +87,33 @@ pub fn encode_peer_did(pubkey: &[u8; 32], numalgo: PeerNumalgo) -> (String, DidD
             (did, doc)
         }
     }
+}
+
+fn peer1_generator(multibase: &str) -> Vec<u8> {
+    serde_json::json!({ "publicKeyMultibase": multibase })
+        .to_string()
+        .into_bytes()
+}
+
+fn validate_peer1_document(did: &str, document: &DidDocument) -> Result<(), DidSdkError> {
+    let (numalgo, encoded) = split_peer_numalgo(did)?;
+    if numalgo != 1 {
+        return Ok(());
+    }
+    let multibase = document
+        .verification_method
+        .first()
+        .and_then(|method| method.public_key_multibase.as_deref())
+        .ok_or_else(|| {
+            DidSdkError::DidResolutionFailed("did:peer:1 document has no public key".into())
+        })?;
+    let expected = multibase::encode(Base::Base58Btc, blake2b256(&peer1_generator(multibase)));
+    if expected != encoded {
+        return Err(DidSdkError::DidResolutionFailed(
+            "did:peer:1 document hash mismatch".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn document_for_peer(did: &str, multibase: &str) -> DidDocument {
@@ -90,21 +139,16 @@ pub fn resolve_peer(
     docs: &HashMap<String, DidDocument>,
 ) -> Result<DidDocument, DidSdkError> {
     if let Some(document) = docs.get(did) {
+        if did.starts_with("did:peer:1") {
+            validate_peer1_document(did, document)?;
+        }
         return Ok(document.clone());
     }
-    let rest = did
-        .strip_prefix("did:peer:")
-        .ok_or_else(|| DidSdkError::DidResolutionFailed(format!("not a did:peer: {did}")))?;
-    if rest.len() < 2 {
-        return Err(DidSdkError::DidResolutionFailed(
-            "empty did:peer identifier".into(),
-        ));
-    }
-    let (numalgo, encoded) = rest.split_at(1);
+    let (numalgo, encoded) = split_peer_numalgo(did)?;
     let _public_key = decode_multibase_key(encoded)?;
     match numalgo {
-        "0" | "2" => Ok(document_for_peer(did, encoded)),
-        "1" => Err(DidSdkError::DidResolutionFailed(
+        0 | 2 => Ok(document_for_peer(did, encoded)),
+        1 => Err(DidSdkError::DidResolutionFailed(
             "did:peer:1 requires the accompanying DID document".into(),
         )),
         other => Err(DidSdkError::UnsupportedDidMethod(format!(
@@ -139,27 +183,115 @@ pub fn decode_multibase_key(encoded: &str) -> Result<[u8; 32], DidSdkError> {
 /// 从 DID 文档中取第一个 Ed25519 公钥。
 pub fn document_public_key(document: &DidDocument) -> Result<[u8; 32], DidSdkError> {
     for method in &document.verification_method {
-        if let Some(encoded) = &method.public_key_multibase {
-            return decode_multibase_key(encoded);
-        }
-        if let Some(jwk) = &method.public_key_jwk {
-            if let (Some("OKP"), Some("Ed25519"), Some(x)) = (
-                jwk.get("kty").and_then(|value| value.as_str()),
-                jwk.get("crv").and_then(|value| value.as_str()),
-                jwk.get("x").and_then(|value| value.as_str()),
-            ) {
-                let bytes = base64url_decode(x)?;
-                if bytes.len() == 32 {
-                    let mut key = [0u8; 32];
-                    key.copy_from_slice(&bytes);
-                    return Ok(key);
-                }
-            }
+        if let Ok(key) = verification_method_public_key(method) {
+            return Ok(key);
         }
     }
     Err(DidSdkError::DidResolutionFailed(
         "DID document has no Ed25519 public key".into(),
     ))
+}
+
+fn verification_method_public_key(method: &VerificationMethod) -> Result<[u8; 32], DidSdkError> {
+    if let Some(encoded) = &method.public_key_multibase {
+        return decode_multibase_key(encoded);
+    }
+    if let Some(jwk) = &method.public_key_jwk {
+        if let (Some("OKP"), Some("Ed25519"), Some(x)) = (
+            jwk.get("kty").and_then(|value| value.as_str()),
+            jwk.get("crv").and_then(|value| value.as_str()),
+            jwk.get("x").and_then(|value| value.as_str()),
+        ) {
+            let bytes = base64url_decode(x)?;
+            if bytes.len() == 32 {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&bytes);
+                return Ok(key);
+            }
+        }
+    }
+    Err(DidSdkError::DidResolutionFailed(
+        "verification method has no Ed25519 public key".into(),
+    ))
+}
+
+/// Resolve a DID document from built-in method material and local did:peer:1 documents.
+pub fn resolve_document(
+    did: &str,
+    docs: &HashMap<String, DidDocument>,
+) -> Result<DidDocument, DidSdkError> {
+    if did.starts_with("did:key:") {
+        return did_key_document_from_did(did);
+    }
+    if did.starts_with("did:peer:") {
+        return resolve_peer(did, docs);
+    }
+    Err(DidSdkError::UnsupportedDidMethod(did.to_string()))
+}
+
+/// Select the verification method named by a proof and validate its controller and
+/// purpose relationship with the DID document.
+pub fn select_verification_method<'a>(
+    document: &'a DidDocument,
+    verification_method_id: &str,
+    purpose: &str,
+) -> Result<&'a VerificationMethod, DidSdkError> {
+    let method = document
+        .verification_method
+        .iter()
+        .find(|method| method.id == verification_method_id)
+        .ok_or_else(|| {
+            DidSdkError::DidResolutionFailed(format!(
+                "verification method not found: {verification_method_id}"
+            ))
+        })?;
+    if method.controller != document.id {
+        return Err(DidSdkError::DidResolutionFailed(format!(
+            "verification method controller mismatch: {}",
+            method.controller
+        )));
+    }
+    if !matches!(
+        method.type_.as_str(),
+        "Ed25519VerificationKey2020" | "Ed25519VerificationKey2018"
+    ) {
+        return Err(DidSdkError::DidResolutionFailed(format!(
+            "unsupported verification method type: {}",
+            method.type_
+        )));
+    }
+    let authorized = match purpose {
+        "assertion" => document
+            .assertion_method
+            .iter()
+            .any(|reference| reference == verification_method_id),
+        "authentication" => document
+            .authentication
+            .iter()
+            .any(|reference| reference == verification_method_id),
+        other => {
+            return Err(DidSdkError::InvalidArgument(format!(
+                "unknown verification purpose: {other}"
+            )));
+        }
+    };
+    if !authorized {
+        return Err(DidSdkError::DidResolutionFailed(format!(
+            "verification method is not authorized for {purpose}: {verification_method_id}"
+        )));
+    }
+    Ok(method)
+}
+
+/// Return the Ed25519 public key of the named verification method after
+/// validating its controller and purpose relationship with the document.
+pub fn selected_public_key(
+    document: &DidDocument,
+    verification_method_id: &str,
+    purpose: &str,
+) -> Result<[u8; 32], DidSdkError> {
+    let method = select_verification_method(document, verification_method_id, purpose)?;
+    verification_method_public_key(method)
 }
 
 /// 解析 did:key 文档。
@@ -181,9 +313,9 @@ pub fn public_key_from_did(did: &str) -> Result<[u8; 32], DidSdkError> {
         return decode_did_key_pubkey(did)
             .map_err(|error| DidSdkError::DidResolutionFailed(error.to_string()));
     }
-    if let Some(rest) = did.strip_prefix("did:peer:") {
-        let (numalgo, encoded) = rest.split_at(1);
-        if matches!(numalgo, "0" | "2") {
+    if did.starts_with("did:peer:") {
+        let (numalgo, encoded) = split_peer_numalgo(did)?;
+        if matches!(numalgo, 0 | 2) {
             return decode_multibase_key(encoded);
         }
     }
@@ -196,12 +328,8 @@ pub fn public_key_from_did_with_docs(
     docs: &HashMap<String, DidDocument>,
 ) -> Result<[u8; 32], DidSdkError> {
     if did.starts_with("did:peer:1") {
-        let document = docs.get(did).ok_or_else(|| {
-            DidSdkError::DidResolutionFailed(
-                "did:peer:1 requires the accompanying DID document".into(),
-            )
-        })?;
-        return document_public_key(document);
+        let document = resolve_peer(did, docs)?;
+        return document_public_key(&document);
     }
     public_key_from_did(did)
 }

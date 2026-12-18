@@ -2,11 +2,13 @@
 
 #![allow(missing_docs)]
 
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use pyo3::create_exception;
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict};
 use serde::Serialize;
@@ -17,25 +19,41 @@ use secrecy::SecretString;
 use did_sdk::{
     DidSdkConfig, DidSdkError as CoreError, Disclosure, PeerNumalgo, SelectiveVpRequest,
     VerifiableCredential, VerifiablePresentation, build_did_sdk,
+    server_request::{AuthorizationResponse, RequestHandler, SignatureResponse, VpResponse},
 };
 
 type Sdk = did_sdk::DidSdk;
 
 create_exception!(_did_sdk, DidSdkError, PyRuntimeError);
-create_exception!(_did_sdk, UserRejectedError, PyRuntimeError);
-create_exception!(_did_sdk, NotFoundError, PyRuntimeError);
+create_exception!(_did_sdk, UserRejectedError, DidSdkError);
+create_exception!(_did_sdk, NotFoundError, DidSdkError);
+create_exception!(_did_sdk, ConfirmationUnavailableError, DidSdkError);
+create_exception!(_did_sdk, InvalidPasswordError, DidSdkError);
+create_exception!(_did_sdk, InvalidKeyFormatError, DidSdkError);
+create_exception!(_did_sdk, DecryptionFailedError, DidSdkError);
+create_exception!(_did_sdk, KeystoreLockedError, DidSdkError);
 create_exception!(_did_sdk, InvalidArgumentError, PyValueError);
 
 fn to_pyerr(error: CoreError) -> PyErr {
     match error {
         CoreError::UserRejected => UserRejectedError::new_err("UserRejected"),
-        CoreError::VcNotFound(message) => NotFoundError::new_err(message),
+        CoreError::ConfirmationUnavailable => {
+            ConfirmationUnavailableError::new_err("ConfirmationUnavailable")
+        }
+        CoreError::KeyNotFound(message)
+        | CoreError::VcNotFound(message)
+        | CoreError::SelfIdentityNotFound(message) => NotFoundError::new_err(message),
         CoreError::InvalidArgument(message)
         | CoreError::UnsupportedDidMethod(message)
         | CoreError::DidResolutionFailed(message) => InvalidArgumentError::new_err(message),
+        CoreError::InvalidPassword => InvalidPasswordError::new_err("InvalidPassword"),
+        CoreError::InvalidKeyFormat(message) => InvalidKeyFormatError::new_err(message),
+        CoreError::DecryptionFailed => DecryptionFailedError::new_err("DecryptionFailed"),
+        CoreError::KeystoreLocked => KeystoreLockedError::new_err("KeystoreLocked"),
         CoreError::VcVerificationFailed(message) => DidSdkError::new_err(message),
         CoreError::DisclosureHashMismatch(message)
         | CoreError::DisclosureDuplicate(message)
+        | CoreError::DisclosureAmbiguous(message)
         | CoreError::DisclosureMissing(message)
         | CoreError::SdAlgUnsupported(message) => DidSdkError::new_err(message),
         other => DidSdkError::new_err(other.to_string()),
@@ -101,6 +119,137 @@ fn parse_numalgo(value: &str) -> PyResult<PeerNumalgo> {
     }
 }
 
+struct PyRequestHandler {
+    callback: Py<PyAny>,
+}
+
+impl PyRequestHandler {
+    fn decide(&self, event: serde_json::Value) -> Result<(bool, Option<String>), CoreError> {
+        Python::with_gil(|py| -> PyResult<(bool, Option<String>)> {
+            let event = pythonize::pythonize(py, &event)?;
+            let result = self.callback.bind(py).call1((event,))?;
+            if let Ok(approved) = result.extract::<bool>() {
+                return Ok((approved, None));
+            }
+            let dict = result.downcast::<PyDict>().map_err(|_| {
+                PyTypeError::new_err(
+                    "request handler must return bool or {'approved': bool, 'reason'?: str}",
+                )
+            })?;
+            let approved = dict
+                .get_item("approved")?
+                .ok_or_else(|| {
+                    PyTypeError::new_err("request handler result is missing 'approved'")
+                })?
+                .extract::<bool>()?;
+            let reason = match dict.get_item("reason")? {
+                Some(value) if !value.is_none() => Some(value.extract::<String>()?),
+                _ => None,
+            };
+            Ok((approved, reason))
+        })
+        .map_err(|error: PyErr| {
+            CoreError::SigningFailed(format!("request handler failed: {error}"))
+        })
+    }
+}
+
+impl RequestHandler for PyRequestHandler {
+    fn on_challenge<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        challenge: &'life1 str,
+        requestor: &'life2 str,
+    ) -> Pin<Box<dyn Future<Output = Result<SignatureResponse, CoreError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        let event = serde_json::json!({
+            "type": "challenge",
+            "challenge": challenge,
+            "requestor": requestor,
+        });
+        Box::pin(async move {
+            let (approved, reason) = self.decide(event)?;
+            Ok(SignatureResponse { approved, reason })
+        })
+    }
+
+    fn on_vp_request<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        credential_types: &'life1 [String],
+        challenge: &'life2 str,
+    ) -> Pin<Box<dyn Future<Output = Result<VpResponse, CoreError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        let event = serde_json::json!({
+            "type": "vp_request",
+            "credential_types": credential_types,
+            "challenge": challenge,
+        });
+        Box::pin(async move {
+            let (approved, reason) = self.decide(event)?;
+            Ok(VpResponse { approved, reason })
+        })
+    }
+
+    fn on_authorization_request<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        fields: &'life1 [String],
+        purpose: &'life2 str,
+        requestor: &'life3 str,
+    ) -> Pin<Box<dyn Future<Output = Result<AuthorizationResponse, CoreError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        let event = serde_json::json!({
+            "type": "authorization_request",
+            "fields": fields,
+            "purpose": purpose,
+            "requestor": requestor,
+        });
+        Box::pin(async move {
+            let (approved, reason) = self.decide(event)?;
+            Ok(AuthorizationResponse { approved, reason })
+        })
+    }
+
+    fn on_vc_issue<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        issuer: &'life1 str,
+        credential_types: &'life2 [String],
+        credential_subject: &'life3 serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = Result<AuthorizationResponse, CoreError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        let event = serde_json::json!({
+            "type": "vc_issue",
+            "issuer": issuer,
+            "credential_types": credential_types,
+            "credential_subject": credential_subject,
+        });
+        Box::pin(async move {
+            let (approved, reason) = self.decide(event)?;
+            Ok(AuthorizationResponse { approved, reason })
+        })
+    }
+}
+
 /// did-sdk Python 客户端。
 #[pyclass]
 pub struct DidSdk {
@@ -124,22 +273,25 @@ impl DidSdk {
     fn generate_did_key<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            inner.generate_did_key().map_err(to_pyerr)
+            inner.generate_did_key().await.map_err(to_pyerr)
         })
     }
 
     /// 生成带 label 的 did:key，返回 LocalDid。
     #[pyo3(signature = (label=None))]
-    fn generate_did_key_with_label(
+    fn generate_did_key_with_label<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         label: Option<String>,
-    ) -> PyResult<Py<PyAny>> {
-        let local = self
-            .inner
-            .generate_did_key_with_label(label.as_deref())
-            .map_err(to_pyerr)?;
-        to_py_object(py, &local)
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let local = inner
+                .generate_did_key_with_label(label.as_deref())
+                .await
+                .map_err(to_pyerr)?;
+            Python::with_gil(|py| to_py_object(py, &local))
+        })
     }
 
     /// 列出本地 DID/key 句柄。
@@ -149,23 +301,39 @@ impl DidSdk {
 
     /// 挂接已有 KeyVault key 到本地 DID。
     #[pyo3(signature = (did, key_id, label=None))]
-    fn attach_did_key(
+    fn attach_did_key<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         did: String,
         key_id: String,
         label: Option<String>,
-    ) -> PyResult<Py<PyAny>> {
-        let local = self
-            .inner
-            .attach_did_key(&did, did_sdk::keyvault_core::KeyId(key_id), label)
-            .map_err(to_pyerr)?;
-        to_py_object(py, &local)
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let local = inner
+                .attach_did_key(&did, did_sdk::keyvault_core::KeyId(key_id), label)
+                .await
+                .map_err(to_pyerr)?;
+            Python::with_gil(|py| to_py_object(py, &local))
+        })
     }
 
     /// 切换 active DID。
     fn set_active_did(&self, did: &str) -> PyResult<()> {
         self.inner.set_active_did(did).map_err(to_pyerr)
+    }
+
+    /// 安装同步请求处理器，回调签名为 ``callback(event: dict) -> bool | dict``。
+    ///
+    /// 未安装处理器时，需要确认的操作以 ConfirmationUnavailableError 失败。
+    #[pyo3(signature = (callback))]
+    fn set_request_handler(&self, py: Python<'_>, callback: Py<PyAny>) -> PyResult<()> {
+        if !callback.bind(py).is_callable() {
+            return Err(PyTypeError::new_err("request handler must be callable"));
+        }
+        self.inner
+            .set_request_handler(Arc::new(PyRequestHandler { callback }));
+        Ok(())
     }
 
     /// 生成 did:peer（numalgo "0" / "1" / "2"）。
@@ -177,7 +345,7 @@ impl DidSdk {
         let numalgo = parse_numalgo(numalgo)?;
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            inner.generate_did_peer(numalgo).map_err(to_pyerr)
+            inner.generate_did_peer(numalgo).await.map_err(to_pyerr)
         })
     }
 
@@ -274,7 +442,7 @@ impl DidSdk {
     fn create_did<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let record = inner.create_did().map_err(to_pyerr)?;
+            let record = inner.create_did().await.map_err(to_pyerr)?;
             Python::with_gil(|py| to_py_object(py, &record))
         })
     }
@@ -296,7 +464,10 @@ impl DidSdk {
         let claims: serde_json::Value = from_py_object(claims)?;
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let vc = inner.issue_self_asserted_vc(claims).map_err(to_pyerr)?;
+            let vc = inner
+                .issue_self_asserted_vc(claims)
+                .await
+                .map_err(to_pyerr)?;
             Python::with_gil(|py| to_py_object(py, &vc))
         })
     }
@@ -408,6 +579,30 @@ impl DidSdk {
                 .await
                 .map_err(to_pyerr)?;
             Python::with_gil(|py| Ok::<_, PyErr>(bytes(py, signature.0)))
+        })
+    }
+
+    /// 委托锚定授权（`DelegationAuthorization-v1`）。
+    fn sign_delegation_authorization<'py>(
+        &self,
+        py: Python<'py>,
+        vc_hash: String,
+        delegate_did: String,
+        delegate_operator: String,
+        timestamp: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let authorization = inner
+                .sign_delegation_authorization(
+                    &vc_hash,
+                    &delegate_did,
+                    &delegate_operator,
+                    timestamp,
+                )
+                .await
+                .map_err(to_pyerr)?;
+            Python::with_gil(|py| to_py_object(py, &authorization))
         })
     }
 
@@ -592,6 +787,7 @@ impl DidSdk {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let (vc, disclosures) = inner
                 .issue_selective_vc(claims, &disclosable)
+                .await
                 .map_err(to_pyerr)?;
             Python::with_gil(|py| {
                 to_py_object(
@@ -685,6 +881,23 @@ fn _did_sdk(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("DidSdkError", py.get_type::<DidSdkError>())?;
     module.add("UserRejectedError", py.get_type::<UserRejectedError>())?;
     module.add("NotFoundError", py.get_type::<NotFoundError>())?;
+    module.add(
+        "ConfirmationUnavailableError",
+        py.get_type::<ConfirmationUnavailableError>(),
+    )?;
+    module.add(
+        "InvalidPasswordError",
+        py.get_type::<InvalidPasswordError>(),
+    )?;
+    module.add(
+        "InvalidKeyFormatError",
+        py.get_type::<InvalidKeyFormatError>(),
+    )?;
+    module.add(
+        "DecryptionFailedError",
+        py.get_type::<DecryptionFailedError>(),
+    )?;
+    module.add("KeystoreLockedError", py.get_type::<KeystoreLockedError>())?;
     module.add(
         "InvalidArgumentError",
         py.get_type::<InvalidArgumentError>(),

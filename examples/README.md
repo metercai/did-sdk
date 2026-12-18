@@ -17,7 +17,8 @@ The example covers:
    `DidSdk`. The demo uses an in-memory keystore; a production host should inject its own
    `KeyVault`.
 2. **Self Identity**: `generate` creates an identity, `rotate` rotates its DID and `history`
-   reads the rotation record. The generated DID comes from an Ed25519 key in the same KeyVault.
+   reads the rotation record. Metadata is persisted with `FileSelfIdentityStateStore`; the
+   generated DID comes from an Ed25519 key in the same KeyVault.
 3. **DIDs**: attaches the Self Identity active DID to `DidSdk` with `attach_did_key`, then signs
    and verifies with `sign_with_did` / `verify_with_did`.
 4. **VC wallet**: issues a VC with disclosable attributes via `issue_selective_vc`, verifies its
@@ -26,11 +27,13 @@ The example covers:
 5. **Selective disclosure**: `build_vp_selective` discloses only `name`; `verify_vp` checks the
    holder signature, challenge, VCs and disclosure hashes, with `disclosure_count` reporting the
    number of disclosed attributes.
+6. **Confirmation policy**: the example explicitly installs `AutoConfirmHandler`; production
+   hosts should install their own `RequestHandler`.
 
-The example uses a temporary directory for the VC wallet and removes it on exit. It prints the
-Self Identity `self_id` / `active_did`, DID rotation history count, KeyVault key count, signature
-and signature verification results, VC verification result, stored `anchor_id`, disclosable
-attributes, and VP verification results.
+The example uses a temporary directory for the VC wallet and identity state file and removes it
+on exit. It prints the Self Identity `self_id` / `active_did`, DID rotation history count,
+KeyVault key count, signature and signature verification results, VC verification result, stored
+`anchor_id`, disclosable attributes, and VP verification results.
 
 Related documentation:
 

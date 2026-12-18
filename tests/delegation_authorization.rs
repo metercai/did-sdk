@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use did_sdk::server_request::{
-    AuthorizationResponse, RequestHandler, SignatureResponse, VpResponse,
+    AuthorizationResponse, AutoConfirmHandler, RequestHandler, SignatureResponse, VpResponse,
 };
 use did_sdk::{
     DelegationAuthorization, DidSdk, DidSdkConfig, DidSdkError, PeerNumalgo, build_did_sdk,
@@ -22,6 +22,8 @@ use serde_json::json;
 const CHAIN_DID: &str = "did:web:identity.example.com:chain-owner";
 const CHAIN_OPERATOR: &str = "5GrwvaEF5zXb26Fz9rcQpDWSZ";
 const TIMESTAMP: u64 = 1_700_000_000;
+const VC_HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const VC_HASH_2: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
 fn config(dir: &Path) -> DidSdkConfig {
     let mut config = DidSdkConfig::default();
@@ -73,16 +75,30 @@ impl RequestHandler for RejectingHandler {
             reason: Some("rejected".into()),
         })
     }
+
+    async fn on_vc_issue(
+        &self,
+        _issuer: &str,
+        _credential_types: &[String],
+        _credential_subject: &serde_json::Value,
+    ) -> Result<AuthorizationResponse, DidSdkError> {
+        Ok(AuthorizationResponse {
+            approved: false,
+            reason: Some("rejected".into()),
+        })
+    }
 }
 
 #[tokio::test]
 async fn signs_with_active_did_key_and_verifies() {
     let dir = tempfile::tempdir().unwrap();
     let sdk = sdk(dir.path());
-    let did = sdk.generate_did_key().unwrap();
+    sdk.set_request_handler(Arc::new(AutoConfirmHandler));
+    let did = sdk.generate_did_key().await.unwrap();
 
     let vc = sdk
         .issue_self_asserted_vc(json!({"name": "Alice", "type": "TestCredential"}))
+        .await
         .unwrap();
     let vc_hash = did_sdk::anchor_payload_hash(&vc).unwrap();
     assert!(vc_hash.starts_with("blake2b:"));
@@ -156,7 +172,7 @@ fn fixed_seed_signature_is_deterministic() {
     let signer_did = did_sdk::keyvault_core::crypto::encode_did_key(&public_key);
 
     let signing_input = did_sdk::keyvault_core::signing_input::delegation_authorization_v1(
-        "blake2b:fixed-vc-hash",
+        VC_HASH,
         CHAIN_DID,
         CHAIN_OPERATOR,
         1_700_000_001,
@@ -164,7 +180,7 @@ fn fixed_seed_signature_is_deterministic() {
     let signature = did_sdk::keyvault_core::crypto::ed25519::sign_with_seed(&seed, &signing_input);
     let authorization = DelegationAuthorization {
         version: 1,
-        vc_hash: "blake2b:fixed-vc-hash".into(),
+        vc_hash: VC_HASH.into(),
         delegate_did: CHAIN_DID.into(),
         delegate_operator: CHAIN_OPERATOR.into(),
         timestamp: 1_700_000_001,
@@ -182,15 +198,16 @@ fn fixed_seed_signature_is_deterministic() {
 async fn tampered_fields_fail_verification() {
     let dir = tempfile::tempdir().unwrap();
     let sdk = sdk(dir.path());
-    sdk.generate_did_key().unwrap();
+    sdk.set_request_handler(Arc::new(AutoConfirmHandler));
+    sdk.generate_did_key().await.unwrap();
     let authorization = sdk
-        .sign_delegation_authorization("blake2b:abc", CHAIN_DID, CHAIN_OPERATOR, TIMESTAMP)
+        .sign_delegation_authorization(VC_HASH, CHAIN_DID, CHAIN_OPERATOR, TIMESTAMP)
         .await
         .unwrap();
     authorization.verify().unwrap();
 
     let mut tampered = authorization.clone();
-    tampered.vc_hash = "blake2b:abcd".into();
+    tampered.vc_hash = VC_HASH_2.into();
     assert!(tampered.verify().is_err());
 
     let mut tampered = authorization.clone();
@@ -219,14 +236,15 @@ async fn tampered_fields_fail_verification() {
 async fn invalid_arguments_are_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let sdk = sdk(dir.path());
-    sdk.generate_did_key().unwrap();
+    sdk.generate_did_key().await.unwrap();
 
     for (vc_hash, delegate_did, delegate_operator, timestamp) in [
         ("", CHAIN_DID, CHAIN_OPERATOR, TIMESTAMP),
-        ("blake2b:abc", "", CHAIN_OPERATOR, TIMESTAMP),
-        ("blake2b:abc", "not-a-did", CHAIN_OPERATOR, TIMESTAMP),
-        ("blake2b:abc", CHAIN_DID, "", TIMESTAMP),
-        ("blake2b:abc", CHAIN_DID, CHAIN_OPERATOR, 0),
+        ("blake2b:abc", CHAIN_DID, CHAIN_OPERATOR, TIMESTAMP),
+        (VC_HASH, "", CHAIN_OPERATOR, TIMESTAMP),
+        (VC_HASH, "not-a-did", CHAIN_OPERATOR, TIMESTAMP),
+        (VC_HASH, CHAIN_DID, "", TIMESTAMP),
+        (VC_HASH, CHAIN_DID, CHAIN_OPERATOR, 0),
     ] {
         let error = sdk
             .sign_delegation_authorization(vc_hash, delegate_did, delegate_operator, timestamp)
@@ -243,11 +261,11 @@ async fn invalid_arguments_are_rejected() {
 async fn did_peer_signer_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let sdk = sdk(dir.path());
-    let peer = sdk.generate_did_peer(PeerNumalgo::Zero).unwrap();
+    let peer = sdk.generate_did_peer(PeerNumalgo::Zero).await.unwrap();
     assert!(peer.starts_with("did:peer:"));
 
     let error = sdk
-        .sign_delegation_authorization("blake2b:abc", CHAIN_DID, CHAIN_OPERATOR, TIMESTAMP)
+        .sign_delegation_authorization(VC_HASH, CHAIN_DID, CHAIN_OPERATOR, TIMESTAMP)
         .await
         .unwrap_err();
     match error {
@@ -262,9 +280,10 @@ async fn did_peer_signer_is_rejected() {
 async fn json_roundtrip_and_validation() {
     let dir = tempfile::tempdir().unwrap();
     let sdk = sdk(dir.path());
-    sdk.generate_did_key().unwrap();
+    sdk.set_request_handler(Arc::new(AutoConfirmHandler));
+    sdk.generate_did_key().await.unwrap();
     let authorization = sdk
-        .sign_delegation_authorization("blake2b:roundtrip", CHAIN_DID, CHAIN_OPERATOR, TIMESTAMP)
+        .sign_delegation_authorization(VC_HASH, CHAIN_DID, CHAIN_OPERATOR, TIMESTAMP)
         .await
         .unwrap();
 
@@ -308,9 +327,9 @@ async fn user_rejection_propagates() {
     let dir = tempfile::tempdir().unwrap();
     let sdk = sdk(dir.path());
     sdk.set_request_handler(Arc::new(RejectingHandler));
-    sdk.generate_did_key().unwrap();
+    sdk.generate_did_key().await.unwrap();
     let error = sdk
-        .sign_delegation_authorization("blake2b:abc", CHAIN_DID, CHAIN_OPERATOR, TIMESTAMP)
+        .sign_delegation_authorization(VC_HASH, CHAIN_DID, CHAIN_OPERATOR, TIMESTAMP)
         .await
         .unwrap_err();
     assert!(matches!(error, DidSdkError::UserRejected));

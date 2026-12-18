@@ -53,6 +53,28 @@ pub struct DidSdkConfig {
     pub resolved_password: Option<SecretString>,
 }
 
+impl DidSdkConfig {
+    /// 从 `[did_sdk]` TOML 文件加载配置。
+    pub fn from_toml_file(path: impl AsRef<std::path::Path>) -> Result<Self, DidSdkError> {
+        let path = path.as_ref();
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            DidSdkError::ConfigError(format!("read config {}: {error}", path.display()))
+        })?;
+        Self::from_toml_str(&text)
+    }
+
+    /// 从 `[did_sdk]` TOML 文本加载配置。
+    pub fn from_toml_str(text: &str) -> Result<Self, DidSdkError> {
+        #[derive(Deserialize)]
+        struct ConfigFile {
+            did_sdk: DidSdkConfig,
+        }
+        let file: ConfigFile = toml::from_str(text)
+            .map_err(|error| DidSdkError::ConfigError(format!("parse config: {error}")))?;
+        Ok(file.did_sdk)
+    }
+}
+
 impl Default for DidSdkConfig {
     fn default() -> Self {
         let home = default_home();
@@ -81,9 +103,16 @@ fn resolve_keyvault_password(config: &KeyVaultConfig) -> Result<SecretString, Di
         return kv_resolve(&PasswordSource::Prompt)
             .map_err(|error| DidSdkError::ConfigError(error.to_string()));
     }
-    if let Ok(password) = std::env::var(&config.password_env) {
-        if !password.is_empty() {
+    match std::env::var(&config.password_env) {
+        Ok(password) if !password.is_empty() => {
             return Ok(SecretString::from(password));
+        }
+        Ok(_) | Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(DidSdkError::ConfigError(format!(
+                "environment variable {} is not valid Unicode",
+                config.password_env
+            )));
         }
     }
     let source = if config.password_file.exists() {

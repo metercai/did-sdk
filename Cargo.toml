@@ -1,6 +1,6 @@
 [package]
 name = "did-sdk"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -15,7 +15,7 @@ members = [".", "bindings/python", "bindings/node"]
 default-members = ["."]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -95,12 +95,6 @@ proptest = { workspace = true }
 serial_test = { workspace = true }
 temp-env = "0.3"
 tokio = { workspace = true, features = ["full"] }
-
-[features]
-# 预留：未来 keyvault-device / keyvault-server 通过 feature 门控引入。
-# 默认不开启，避免把平台安全区依赖拖进默认构建。
-device-keystore = []
-server-keystore = []
 
 [[example]]
 name = "mini_cli"

@@ -105,6 +105,7 @@ def test_async_roundtrip():
                 key_vault_password="test-password",
                 vc_storage_path=tmp,
             )
+            sdk.set_request_handler(lambda event: True)
             assert sdk.resolved_config()["key_vault"]["scheme"] == "memory-keystore"
 
             did = await sdk.generate_did_key()
@@ -139,7 +140,7 @@ def test_async_roundtrip():
             assert vp["proof"]["jws"]
 
             auth = await sdk.sign_issue_authorization(
-                record["did"], "TestCredential", "vc-hash", 1700000000
+                record["did"], "TestCredential", "a" * 64, 1700000000
             )
             assert len(auth) == 64
 

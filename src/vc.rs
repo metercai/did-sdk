@@ -1,6 +1,7 @@
 //! VC / VP 构造、哈希与加密文件存储。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::keyvault_core::crypto::blake2::blake2b256;
 use crate::keyvault_core::signing_input::{issued_vc_v1, vp_v1};
@@ -22,6 +23,7 @@ const ARGON2_M_COST: u32 = 65536;
 const ARGON2_T_COST: u32 = 3;
 const ARGON2_P_COST: u32 = 1;
 const VC_PASSWORD_ENV: &str = "DID_SDK_VC_STORAGE_PASSWORD";
+static VC_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct StoredVc {
@@ -130,13 +132,6 @@ impl VcStore {
         let raw = std::fs::read(path).map_err(|error| {
             DidSdkError::BackendUnavailable(format!("read {}: {error}", path.display()))
         })?;
-        // 兼容极早期明文文件；读取后立即重新加密。
-        if raw.first() == Some(&b'{') {
-            let bundle = parse_bundle(&raw, path)?;
-            self.put_bundle(&bundle.vc, &bundle.disclosures)?;
-            tracing::warn!(path = %path.display(), "migrated plaintext VC to encrypted form");
-            return Ok(bundle);
-        }
         let plaintext = self.decrypt(&raw)?;
         let bundle = parse_bundle(&plaintext, path)?;
         if bundle.vc.anchor_id.as_deref() != Some(anchor_id) {
@@ -209,37 +204,23 @@ impl VcStore {
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
                 continue;
             }
-            let anchor_id = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or_default()
-                .to_string();
-            match std::fs::read(&path) {
-                Ok(raw) if raw.first() == Some(&b'{') => match parse_bundle(&raw, &path) {
-                    Ok(bundle) => {
-                        if let Err(error) = self.put_bundle(&bundle.vc, &bundle.disclosures) {
-                            tracing::warn!(path = %path.display(), %error, "re-encrypt VC failed");
-                        }
-                        out.push(bundle);
-                    }
-                    Err(error) => {
-                        tracing::warn!(path = %path.display(), %error, "skip invalid VC file");
-                    }
-                },
-                Ok(raw) => match self
-                    .decrypt(&raw)
-                    .and_then(|plain| parse_bundle(&plain, &path))
-                {
-                    Ok(bundle) => out.push(bundle),
-                    Err(error) => {
-                        tracing::warn!(path = %path.display(), %error, "skip invalid VC file");
-                    }
-                },
-                Err(error) => {
-                    tracing::warn!(path = %path.display(), %error, "skip unreadable VC file");
-                }
+            let raw = std::fs::read(&path).map_err(|error| {
+                DidSdkError::BackendUnavailable(format!("read {}: {error}", path.display()))
+            })?;
+            let plaintext = self.decrypt(&raw).map_err(|error| {
+                DidSdkError::InvalidArgument(format!("decrypt VC {}: {error}", path.display()))
+            })?;
+            let bundle = parse_bundle(&plaintext, &path)?;
+            let anchor_id = bundle.vc.anchor_id.as_deref().ok_or_else(|| {
+                DidSdkError::InvalidArgument(format!("VC {} has no anchor_id", path.display()))
+            })?;
+            if self.path_for(anchor_id) != path {
+                return Err(DidSdkError::InvalidArgument(format!(
+                    "VC anchor_id does not match file {}",
+                    path.display()
+                )));
             }
-            let _ = anchor_id;
+            out.push(bundle);
         }
         out.sort_by(|a, b| a.vc.id.cmp(&b.vc.id));
         Ok(out)
@@ -364,6 +345,138 @@ pub(crate) fn now_ts() -> u64 {
         .unwrap_or(0)
 }
 
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let month_prime = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * month_prime + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn parse_digits(value: &str) -> Option<i64> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+/// 严格解析 RFC3339 时间到 Unix 纳秒（支持 `Z`/`z`、偏移量与小数秒）。
+pub(crate) fn parse_rfc3339_nanos(value: &str) -> Result<i128, DidSdkError> {
+    if value.len() < 20 || !value.is_ascii() {
+        return Err(DidSdkError::InvalidArgument(format!(
+            "invalid RFC3339 timestamp: {value}"
+        )));
+    }
+    let bytes = value.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return Err(DidSdkError::InvalidArgument(format!(
+            "invalid RFC3339 timestamp: {value}"
+        )));
+    }
+    let year = parse_digits(&value[0..4])
+        .ok_or_else(|| DidSdkError::InvalidArgument(format!("invalid RFC3339 year: {value}")))?;
+    let month = parse_digits(&value[5..7])
+        .ok_or_else(|| DidSdkError::InvalidArgument(format!("invalid RFC3339 month: {value}")))?
+        as u32;
+    let day = parse_digits(&value[8..10])
+        .ok_or_else(|| DidSdkError::InvalidArgument(format!("invalid RFC3339 day: {value}")))?
+        as u32;
+    let hour = parse_digits(&value[11..13])
+        .ok_or_else(|| DidSdkError::InvalidArgument(format!("invalid RFC3339 hour: {value}")))?;
+    let minute = parse_digits(&value[14..16])
+        .ok_or_else(|| DidSdkError::InvalidArgument(format!("invalid RFC3339 minute: {value}")))?;
+    let second = parse_digits(&value[17..19])
+        .ok_or_else(|| DidSdkError::InvalidArgument(format!("invalid RFC3339 second: {value}")))?;
+    if !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=59).contains(&second)
+    {
+        return Err(DidSdkError::InvalidArgument(format!(
+            "RFC3339 timestamp out of range: {value}"
+        )));
+    }
+
+    let mut cursor = 19;
+    let mut fraction_nanos: i128 = 0;
+    if bytes.get(cursor) == Some(&b'.') {
+        cursor += 1;
+        let start = cursor;
+        while bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
+            cursor += 1;
+        }
+        if start == cursor {
+            return Err(DidSdkError::InvalidArgument(format!(
+                "empty RFC3339 fractional seconds: {value}"
+            )));
+        }
+        let fraction = &value[start..cursor];
+        let mut digits = fraction.bytes().take(9).collect::<Vec<u8>>();
+        while digits.len() < 9 {
+            digits.push(b'0');
+        }
+        let fraction_str = std::str::from_utf8(&digits)
+            .map_err(|error| DidSdkError::InvalidArgument(error.to_string()))?;
+        fraction_nanos = fraction_str
+            .parse::<i128>()
+            .map_err(|error| DidSdkError::InvalidArgument(error.to_string()))?;
+    }
+
+    let offset_seconds = match bytes.get(cursor) {
+        Some(b'Z') | Some(b'z') if cursor + 1 == bytes.len() => 0_i64,
+        Some(sign @ (b'+' | b'-')) if bytes.len() == cursor + 6 && bytes[cursor + 3] == b':' => {
+            let offset_hour = parse_digits(&value[cursor + 1..cursor + 3]).ok_or_else(|| {
+                DidSdkError::InvalidArgument(format!("invalid RFC3339 offset: {value}"))
+            })?;
+            let offset_minute = parse_digits(&value[cursor + 4..cursor + 6]).ok_or_else(|| {
+                DidSdkError::InvalidArgument(format!("invalid RFC3339 offset: {value}"))
+            })?;
+            if offset_hour > 23 || offset_minute > 59 {
+                return Err(DidSdkError::InvalidArgument(format!(
+                    "RFC3339 offset out of range: {value}"
+                )));
+            }
+            let magnitude = offset_hour * 3_600 + offset_minute * 60;
+            if *sign == b'+' { magnitude } else { -magnitude }
+        }
+        _ => {
+            return Err(DidSdkError::InvalidArgument(format!(
+                "missing or invalid RFC3339 offset: {value}"
+            )));
+        }
+    };
+
+    let days = days_from_civil(year, month, day);
+    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second - offset_seconds;
+    Ok(i128::from(seconds) * 1_000_000_000 + fraction_nanos)
+}
+
+pub(crate) fn now_nanos() -> i128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as i128)
+        .unwrap_or(0)
+}
+
 /// 构造 VC（不含 proof）。
 pub(crate) fn build_vc(
     issuer: &str,
@@ -390,8 +503,15 @@ pub(crate) fn build_vc(
     if types.len() == 1 {
         types.push("SelfAssertedCredential".into());
     }
+    let mut nonce = [0u8; 16];
+    if getrandom::fill(&mut nonce).is_err() {
+        let counter = VC_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        nonce[..8].copy_from_slice(&counter.to_le_bytes());
+        nonce[8..].copy_from_slice(&now.to_le_bytes());
+    }
     let id_seed = format!(
-        "{issuer}:{now}:{}",
+        "{issuer}:{now}:{}:{}",
+        hex::encode(nonce),
         serde_json::to_string(&claims).unwrap_or_default()
     );
     let id = format!(
@@ -412,7 +532,7 @@ pub(crate) fn build_vc(
     }
 }
 
-/// 组装 Server 模式的 VC（proof 外部注入）。
+/// 组装 VC（proof 外部注入）。
 /// VC 去掉 `proof`、保留 `anchor_id` 的 BLAKE2b-256（小写 hex，无前缀）。
 ///
 /// 用途：`IssuedVc-v1` 签名输入、VC 签发哈希。与 `chain-sdk`
@@ -512,12 +632,29 @@ pub(crate) fn build_vp_object(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use super::rfc3339_utc;
+    use super::{parse_rfc3339_nanos, rfc3339_utc};
 
     #[test]
     fn formats_epoch_and_leap_day() {
         assert_eq!(rfc3339_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(rfc3339_utc(1_700_000_000), "2023-11-14T22:13:20Z");
         assert_eq!(rfc3339_utc(1_709_164_800), "2024-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn parses_offsets_and_fractions_and_rejects_non_ascii() {
+        assert_eq!(
+            parse_rfc3339_nanos("2023-11-14T22:13:20Z").unwrap(),
+            1_700_000_000_000_000_000
+        );
+        assert_eq!(
+            parse_rfc3339_nanos("2023-11-15T08:13:20+10:00").unwrap(),
+            1_700_000_000_000_000_000
+        );
+        assert_eq!(
+            parse_rfc3339_nanos("2023-11-14T22:13:20.5Z").unwrap(),
+            1_700_000_000_500_000_000
+        );
+        assert!(parse_rfc3339_nanos("2023-11-14T22:13:20\u{00e9}").is_err());
     }
 }

@@ -36,6 +36,10 @@ pub fn ss58_to_account_id(ss58: &str) -> Result<[u8; 32], KeyVaultError> {
 }
 
 /// 从 32 字节 AccountId 生成 SS58 地址。
+///
+/// # Panics
+///
+/// SS58 prefix 必须不超过 14 位（`0..=16383`），否则会 panic。
 pub fn account_id_to_ss58(account_id: &[u8; 32], prefix: u16) -> String {
     let mut data = encode_prefix(prefix);
     data.extend_from_slice(account_id);
@@ -45,6 +49,7 @@ pub fn account_id_to_ss58(account_id: &[u8; 32], prefix: u16) -> String {
 }
 
 fn encode_prefix(prefix: u16) -> Vec<u8> {
+    assert!(prefix <= 0x3FFF, "SS58 prefix must be <= 16383");
     if prefix < 64 {
         vec![prefix as u8]
     } else {
@@ -58,6 +63,11 @@ fn decode_prefix(data: &[u8]) -> Result<(usize, u16), KeyVaultError> {
     let Some(first) = data.first().copied() else {
         return Err(KeyVaultError::InvalidKeyFormat("empty SS58".into()));
     };
+    if first >= 0x80 {
+        return Err(KeyVaultError::InvalidKeyFormat(format!(
+            "invalid SS58 prefix byte: 0x{first:02x}"
+        )));
+    }
     if first & 0b0100_0000 == 0 {
         Ok((1, u16::from(first)))
     } else {
@@ -66,7 +76,9 @@ fn decode_prefix(data: &[u8]) -> Result<(usize, u16), KeyVaultError> {
                 "truncated SS58 prefix".into(),
             ));
         };
-        let prefix = (u16::from(first & 0b0011_1111) << 2) | (u16::from(second) >> 6);
+        let prefix = (u16::from(first & 0b0011_1111) << 2)
+            | (u16::from(second) >> 6)
+            | (u16::from(second & 0b0011_1111) << 8);
         Ok((2, prefix))
     }
 }
@@ -86,6 +98,10 @@ mod tests {
     #[test]
     fn roundtrip_prefixes() {
         for prefix in [0u16, 2, 42, 64, 1000, 16383] {
+            let encoded = encode_prefix(prefix);
+            let (prefix_len, decoded) = decode_prefix(&encoded).unwrap();
+            assert_eq!(prefix_len, encoded.len());
+            assert_eq!(decoded, prefix);
             let account = [7u8; 32];
             let ss58 = account_id_to_ss58(&account, prefix);
             assert_eq!(

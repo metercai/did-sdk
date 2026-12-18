@@ -26,7 +26,7 @@ fn fixed_vc() -> VerifiableCredential {
         credential_subject: json!({
             "id": "did:key:z6MkFixedSubject",
             "_sd": ["sd-hash-1", "sd-hash-2"],
-            "_sd_alg": "sha-256",
+            "_sd_alg": "sha-256-v2",
             "name": "Alice"
         }),
         proof: Some(Proof {
@@ -39,15 +39,14 @@ fn fixed_vc() -> VerifiableCredential {
     }
 }
 
-/// 期望值按 `chain-sdk v0.1.1` 的 `sd::payload_hash` / `vc_signing_input` /
-/// `vp_signing_input` 算法冻结：同一个 `did_sdk::VerifiableCredential` 的紧凑
-/// JSON（`serde_json::to_vec`，字段顺序由结构体固定）经 BLAKE2b-256。
-/// `chain-sdk` 直接复用 `did_sdk::VerifiableCredential`，因此结果逐字节相同。
+/// 期望值按当前 `did_sdk::VerifiableCredential` 的紧凑 JSON 序列化冻结：
+/// 字段顺序由结构体固定，子对象键按 `serde_json` map 的确定性顺序输出，
+/// 整体经 BLAKE2b-256。
 const EXPECTED_WITHOUT_PROOF: &str =
-    "ad0a38fe89d31c2553f863671abf043c9da481934369134d5406aa4ec367bd9e";
-const EXPECTED_FULL: &str = "50a1e628e7163603bc06a2ea5187178513f05e3547c8113694e6a3d2e589a671";
+    "ef7e7bb04b79297ad7ee9aa4567e6610eed58890f5543afd11897e34528cddf0";
+const EXPECTED_FULL: &str = "d20a2efe8a662999831bfe0350a1137dc06ffa542cd7930a7621903ad3ff8de4";
 const EXPECTED_ANCHOR: &str =
-    "blake2b:e23b5971006782108e206879b1681831ac93835c4323c692ef4587e493ab63b4";
+    "blake2b:3d085693f170d5e4e1f3c909ec99a18a47421402e53385834de85674d3ab0b3f";
 
 #[test]
 fn golden_vectors() {

@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use secrecy::{ExposeSecret, SecretString};
+use zeroize::Zeroizing;
 
 use crate::keyvault_core::KeyVaultError;
 use crate::keyvault_core::fsutil::{create_private_file, read_trimmed};
@@ -37,8 +38,13 @@ pub enum PasswordSource {
 pub fn resolve_password(source: &PasswordSource) -> Result<SecretString, KeyVaultError> {
     match source {
         PasswordSource::Env(name) => {
-            let value = std::env::var(name).map_err(|_| {
-                KeyVaultError::IoError(format!("environment variable {name} is not set"))
+            let value = std::env::var(name).map_err(|error| match error {
+                std::env::VarError::NotPresent => {
+                    KeyVaultError::IoError(format!("environment variable {name} is not set"))
+                }
+                std::env::VarError::NotUnicode(_) => KeyVaultError::IoError(format!(
+                    "environment variable {name} is not valid Unicode"
+                )),
             })?;
             if value.is_empty() {
                 return Err(KeyVaultError::InvalidPassword);
@@ -60,15 +66,19 @@ pub fn resolve_password(source: &PasswordSource) -> Result<SecretString, KeyVaul
 
 fn prompt_password() -> Result<SecretString, KeyVaultError> {
     use std::io::Write as _;
+    // POC: std-only has no portable terminal no-echo mode; input may be echoed
+    // by the terminal. Production hosts should supply the password directly.
     eprint!("KeyVault password: ");
     std::io::stderr().flush()?;
-    let mut value = String::new();
+    let mut value = Zeroizing::new(String::new());
     std::io::stdin().read_line(&mut value)?;
-    let value = value.trim_end_matches(['\r', '\n']).to_string();
+    while value.ends_with(['\r', '\n']) {
+        value.pop();
+    }
     if value.is_empty() {
         return Err(KeyVaultError::InvalidPassword);
     }
-    Ok(SecretString::from(value))
+    Ok(SecretString::from(std::mem::take(&mut *value)))
 }
 
 fn auto_generate(target_file: &Path) -> Result<SecretString, KeyVaultError> {
@@ -77,11 +87,10 @@ fn auto_generate(target_file: &Path) -> Result<SecretString, KeyVaultError> {
         return Ok(SecretString::from(value));
     }
 
-    let mut random = [0u8; 32];
-    getrandom::fill(&mut random)
+    let mut random = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut random[..])
         .map_err(|e| KeyVaultError::SigningFailed(format!("entropy unavailable: {e}")))?;
-    let password = bs58::encode(random).into_string();
-    random.fill(0);
+    let mut password = Zeroizing::new(bs58::encode(&random[..]).into_string());
 
     if create_private_file(target_file, password.as_bytes())? {
         tracing::warn!(
@@ -89,7 +98,7 @@ fn auto_generate(target_file: &Path) -> Result<SecretString, KeyVaultError> {
             "did-sdk generated a new keyvault password file (POC convenience); \
              set DID_SDK_KEYVAULT_PASSWORD or password_file in production"
         );
-        Ok(SecretString::from(password))
+        Ok(SecretString::from(std::mem::take(&mut *password)))
     } else {
         // 另一个进程抢先创建：读取它写入的值。
         let value = read_trimmed(target_file)?;

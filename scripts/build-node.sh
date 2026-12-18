@@ -12,10 +12,10 @@ fi
 
 if [[ -n "$target" ]]; then
   if [[ "$target" == *musl* ]]; then
-    npx napi build --platform --release --target "$target" --zig
+    npx napi build --platform --release --cargo-flags=--locked --target "$target" --zig
   else
-    npx napi build --platform --release --target "$target"
+    npx napi build --platform --release --cargo-flags=--locked --target "$target"
   fi
 else
-  npx napi build --platform --release
+  npx napi build --platform --release --cargo-flags=--locked
 fi

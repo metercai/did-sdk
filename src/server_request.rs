@@ -40,7 +40,7 @@ fn ensure_approved(approved: bool, reason: Option<String>) -> Result<(), DidSdkE
     }
 }
 
-/// 用户确认回调。Server 模式无交互式用户，不实现该 trait。
+/// 用户确认回调。
 #[async_trait]
 pub trait RequestHandler: Send + Sync {
     /// 确认挑战签名。
@@ -64,9 +64,17 @@ pub trait RequestHandler: Send + Sync {
         purpose: &str,
         requestor: &str,
     ) -> Result<AuthorizationResponse, DidSdkError>;
+
+    /// 确认签发 VC 及其 issuer proof。
+    async fn on_vc_issue(
+        &self,
+        issuer: &str,
+        credential_types: &[String],
+        credential_subject: &serde_json::Value,
+    ) -> Result<AuthorizationResponse, DidSdkError>;
 }
 
-/// POC 默认实现：总是确认。
+/// 显式安装后才生效的自动确认策略；默认实例不会安装它。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AutoConfirmHandler;
 
@@ -99,6 +107,18 @@ impl RequestHandler for AutoConfirmHandler {
         _fields: &[String],
         _purpose: &str,
         _requestor: &str,
+    ) -> Result<AuthorizationResponse, DidSdkError> {
+        Ok(AuthorizationResponse {
+            approved: true,
+            reason: None,
+        })
+    }
+
+    async fn on_vc_issue(
+        &self,
+        _issuer: &str,
+        _credential_types: &[String],
+        _credential_subject: &serde_json::Value,
     ) -> Result<AuthorizationResponse, DidSdkError> {
         Ok(AuthorizationResponse {
             approved: true,

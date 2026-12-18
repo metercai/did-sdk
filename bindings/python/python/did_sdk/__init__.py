@@ -4,18 +4,28 @@
 """
 
 from ._did_sdk import (
+    ConfirmationUnavailableError,
+    DecryptionFailedError,
     DidSdk,
     DidSdkError,
     InvalidArgumentError,
+    InvalidKeyFormatError,
+    InvalidPasswordError,
+    KeystoreLockedError,
     NotFoundError,
     UserRejectedError,
     __version__,
 )
 
 __all__ = [
+    "ConfirmationUnavailableError",
+    "DecryptionFailedError",
     "DidSdk",
     "DidSdkError",
     "InvalidArgumentError",
+    "InvalidKeyFormatError",
+    "InvalidPasswordError",
+    "KeystoreLockedError",
     "NotFoundError",
     "UserRejectedError",
     "__version__",

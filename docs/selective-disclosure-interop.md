@@ -17,8 +17,11 @@ JSON array:
 ["<base64url(salt)>", "<claim_name>", <claim_value>]
 ```
 
-- `salt`: 16 bytes from a CSPRNG, base64url without padding;
-- `claim_value`: strings are encoded as their raw UTF-8 bytes; non-strings use JSON serialization.
+- `salt`: 16 bytes from a CSPRNG, stored as canonical base64url without padding. The canonical
+  spelling is enforced: padding, non-canonical encodings and decoded lengths other than 16 bytes
+  are rejected.
+- `claim_name`: non-empty UTF-8 string.
+- `claim_value`: any JSON value. The hash input distinguishes its type explicitly; see §2.
 
 `Disclosure` lives in `did-sdk`; salt and hash primitives live in did-sdk's internal
 `did_sdk::keyvault_core::sd` module.
@@ -27,14 +30,40 @@ JSON array:
 
 ## 2. `_sd` Hash
 
+For a disclosure with raw 16-byte salt, UTF-8 name and JSON value:
+
 ```text
-H = SHA-256( base64url(salt) || base64url(name) || base64url(value) )
+SHA-256(
+    "did-sdk/sd/v2\0" ||
+    u32be(salt_len) || salt(16 raw bytes) ||
+    u32be(name_len) || UTF-8(name) ||
+    type_tag || u32be(value_len) || value_bytes
+)
 ```
 
-- `base64url` has no padding;
-- `_sd` stores `base64url(H)`;
-- `credentialSubject._sd_alg = "sha-256"`;
-- each VC and each attribute has an independent 16-byte salt.
+- `u32be` is an unsigned 32-bit big-endian length in bytes. `name_len` is the UTF-8 byte length of
+  the name, and `value_len` is the byte length of the encoded value.
+- `type_tag` is one byte: `0` null, `1` false, `2` true, `3` number, `4` string, `5` array,
+  `6` object.
+- For `null`, `false` and `true`, `value_len` is `0` and there are no value bytes.
+- For numbers, `value_bytes` is the number's JSON serialization as produced by `serde_json`.
+- For strings, `value_bytes` is the raw UTF-8 bytes of the string (without JSON quotes).
+- For arrays and objects, `value_bytes` is compact canonical JSON with object keys sorted at every
+  level and no insignificant whitespace. Arrays preserve element order.
+- The domain separator is the literal ASCII bytes `did-sdk/sd/v2` followed by one NUL byte.
+- The disclosure's salt string is canonical base64url-decoded first; the hash input includes the
+  resulting 16 raw bytes, never the base64url text.
+- Salt length is a fixed-length field and must be exactly 16. The hash primitive rejects any other
+  salt length.
+
+`H` is the resulting 32-byte SHA-256 digest.
+
+- `_sd` stores the canonical unpadded base64url of `H`;
+- `credentialSubject._sd_alg = "sha-256-v2"`;
+- each VC and each attribute has an independent 16-byte CSPRNG salt;
+- verification rejects a disclosure whose salt is not canonical unpadded base64url or does not
+  decode to exactly 16 bytes;
+- `sha-256-v2` is the only supported `_sd_alg`.
 
 ---
 
@@ -51,8 +80,13 @@ VP-SD-v1
 ...
 ```
 
-- `vc_hash`: SHA-256 **hex** of the full VC JSON;
-- `disclosures_hash`: SHA-256 **hex** of the canonical disclosure array JSON;
+- `vc_hash`: BLAKE2b-256 **lowercase hex** (64 characters, no `blake2b:` prefix) of the full VC's
+  compact JSON (`serde_json::to_vec` representation, including its proof and `anchor_id` fields
+  when present);
+- `disclosures_hash`: SHA-256 **lowercase hex** (64 characters) of the canonical JSON of the
+  disclosure array. The canonical JSON is compact, sorts object keys recursively, preserves
+  disclosure order, and keeps each disclosure as the three-element array
+  `[salt, name, value]` with the canonical salt string;
 - order of `vc_hash` matches `verifiableCredential`;
 - no trailing newline.
 
@@ -82,18 +116,34 @@ it through `did_sdk::keyvault_core`.
 - if `disclosures` is absent, the VP is an ordinary VP signed with `vp_v1` for backward
   compatibility;
 - `proof.jws` is base58btc in the POC, consistent with `did-sdk`.
+- each disclosure salt is stored in canonical unpadded base64url; a verifier rejects invalid
+  encodings or a decoded length other than 16 bytes.
 
 ---
 
 ## 5. Verification Order
 
 1. `challenge` equals the expected value;
-2. holder proof verifies over `vp_sd_v1`;
-3. each VC issuer proof verifies (existing VC signature);
-4. each disclosure hash matches an `_sd` entry;
-5. duplicate names are rejected (`disclosure_duplicate`);
-6. unsupported `_sd_alg` is rejected (`sd_alg_unsupported`);
+2. the holder DID resolves and the holder proof verifies over `vp_sd_v1` (or `vp_v1` when
+   `disclosures` is absent), using the holder document's authentication method;
+3. each VC verifies, including its issuer proof, dates, and selective-disclosure structure: an
+   `_sd` array requires `_sd_alg = "sha-256-v2"`, and an unsupported or missing `_sd_alg` is
+   rejected (`sd_alg_unsupported`);
+4. every disclosure hash matches the `_sd` set of exactly one presented VC;
+5. a disclosure hash matching no VC is `disclosure_hash_mismatch`, and one matching more than one
+   VC is `disclosure_ambiguous`;
+6. a duplicate name within the matched VC is rejected (`disclosure_duplicate`), while the same
+   attribute name may be disclosed from different VCs when its hash resolves to each VC
+   independently;
 7. anchor / revocation checks are performed by `chain-sdk` separately; `did-sdk` performs none.
+
+`did-sdk` returns matched disclosures per VC in `credential_disclosures`, aligned with the
+`credentials` result array. A disclosure hash that matches no VC is `disclosure_hash_mismatch`; a
+hash that matches more than one VC is `disclosure_ambiguous`.
+
+The VP `domain` is included in the holder signing input, but `verify_vp` does not accept or check
+an expected domain. Callers must compare `vp.domain` with their expected domain as part of
+acceptance.
 
 ---
 
@@ -102,9 +152,10 @@ it through `did_sdk::keyvault_core`.
 | Code | Meaning |
 |---|---|
 | `disclosure_hash_mismatch` | recomputed hash is not in `_sd` |
-| `disclosure_duplicate` | same attribute disclosed twice |
+| `disclosure_duplicate` | same attribute disclosed twice within one VC |
+| `disclosure_ambiguous` | recomputed hash matches more than one presented VC |
 | `disclosure_missing` | requested/required disclosure is absent |
-| `sd_alg_unsupported` | `_sd_alg` is not `sha-256` |
+| `sd_alg_unsupported` | `_sd_alg` is missing or not `sha-256-v2` |
 
 ---
 
@@ -114,5 +165,5 @@ Selective disclosure prevents hidden-claim disclosure, forged claims, cross-VC l
 dictionary attacks. It does **not** prevent linkability across presentations of the same VC,
 colluding verifiers reconstructing attributes, or verifier retention of disclosed values.
 
-BBS+ is not part of v0.2.0. Any future upgrade must add a new, explicitly versioned mechanism
-rather than changing `vp_sd_v1`.
+BBS+ is not part of this contract. Any future upgrade must add a new, explicitly versioned
+mechanism and `_sd_alg` value rather than changing the v2 hash input or `vp_sd_v1`.

@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use ed25519_dalek::Signer as _;
 use hkdf::Hkdf;
 use sha2::Sha256;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::keyvault_core::crypto::{account_id_to_ss58, encode_did_key};
 use crate::keyvault_core::{
@@ -30,11 +30,10 @@ impl MemoryKeystore {
     }
 
     fn generate_ed25519() -> Result<(Keypair, String), KeyVaultError> {
-        let mut seed = [0u8; 32];
-        getrandom::fill(&mut seed)
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut seed[..])
             .map_err(|e| KeyVaultError::SigningFailed(format!("entropy unavailable: {e}")))?;
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
-        seed.zeroize();
         let public = signing_key.verifying_key().to_bytes();
         let local_id = encode_did_key(&public)
             .strip_prefix("did:key:")
@@ -44,12 +43,11 @@ impl MemoryKeystore {
     }
 
     fn generate_sr25519() -> Result<(Keypair, String), KeyVaultError> {
-        let mut seed = [0u8; 32];
-        getrandom::fill(&mut seed)
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut seed[..])
             .map_err(|e| KeyVaultError::SigningFailed(format!("entropy unavailable: {e}")))?;
-        let mini = schnorrkel::MiniSecretKey::from_bytes(&seed)
+        let mini = schnorrkel::MiniSecretKey::from_bytes(&seed[..])
             .map_err(|e| KeyVaultError::SigningFailed(format!("invalid sr25519 seed: {e}")))?;
-        seed.zeroize();
         let secret = mini.expand(schnorrkel::ExpansionMode::Ed25519);
         let public = secret.to_public().to_bytes();
         let local_id = account_id_to_ss58(&public, 42);
@@ -104,6 +102,13 @@ impl KeyVault for MemoryKeystore {
                 key: key_id.0.clone(),
                 actual: *namespace,
                 expected: actual_namespace,
+            });
+        }
+        if *algorithm != actual_namespace.allowed_algorithm() {
+            return Err(KeyVaultError::AlgorithmMismatch {
+                key: key_id.0.clone(),
+                actual: *algorithm,
+                expected: actual_namespace.allowed_algorithm(),
             });
         }
         sign_with(keypair, *algorithm, payload)
@@ -163,14 +168,28 @@ impl KeyVault for MemoryKeystore {
             });
         }
         let guard = self.keys.read().await;
-        let (_, algorithm, keypair) = guard
+        let (entry_namespace, algorithm, keypair) = guard
             .get(key_id)
             .ok_or_else(|| KeyVaultError::KeyNotFound(key_id.0.clone()))?;
+        if *entry_namespace != actual_namespace {
+            return Err(KeyVaultError::NamespaceViolation {
+                key: key_id.0.clone(),
+                actual: *entry_namespace,
+                expected: actual_namespace,
+            });
+        }
         if *algorithm != expected_algorithm {
             return Err(KeyVaultError::AlgorithmMismatch {
                 key: key_id.0.clone(),
                 actual: *algorithm,
                 expected: expected_algorithm,
+            });
+        }
+        if *algorithm != actual_namespace.allowed_algorithm() {
+            return Err(KeyVaultError::AlgorithmMismatch {
+                key: key_id.0.clone(),
+                actual: *algorithm,
+                expected: actual_namespace.allowed_algorithm(),
             });
         }
         sign_with(keypair, *algorithm, payload)
@@ -202,9 +221,23 @@ impl KeyVault for MemoryKeystore {
             )));
         }
         let guard = self.keys.read().await;
-        let (_, algorithm, keypair) = guard
+        let (entry_namespace, algorithm, keypair) = guard
             .get(key_id)
             .ok_or_else(|| KeyVaultError::KeyNotFound(key_id.0.clone()))?;
+        if *entry_namespace != actual_namespace {
+            return Err(KeyVaultError::NamespaceViolation {
+                key: key_id.0.clone(),
+                actual: *entry_namespace,
+                expected: actual_namespace,
+            });
+        }
+        if *algorithm != actual_namespace.allowed_algorithm() {
+            return Err(KeyVaultError::AlgorithmMismatch {
+                key: key_id.0.clone(),
+                actual: *algorithm,
+                expected: actual_namespace.allowed_algorithm(),
+            });
+        }
         if *algorithm != KeyAlgorithm::Ed25519 {
             return Err(KeyVaultError::AlgorithmMismatch {
                 key: key_id.0.clone(),

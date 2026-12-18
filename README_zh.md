@@ -16,29 +16,39 @@ Identity 进程身份自举。服务侧能力（如 `did:web`、参与方/发行
 - **VC wallet**：自断言/选择性 VC 签发、加密存储、查询、移除、VP 构建。
 - **Selective disclosure**：加盐哈希属性、按需披露、校验。
 - **Verification**：VC/VP 签名、过期时间、challenge、disclosure 校验。
+- **用户确认**：签名、VP、授权和 VC 签发请求都经过已安装的 `RequestHandler`；未安装时失败关闭。
 - **Self Identity**：进程身份自举，支持 generate / load / rotate / activate / revoke / history /
-  backup / restore。
+  backup / restore 与持久化状态。
 
 ## API 概览
 
 ```rust
 let sdk = build_did_sdk(&cfg)?; // 或 build_did_sdk_with_vault(&cfg, host_vault)
+sdk.set_request_handler(Arc::new(AutoConfirmHandler)); // 示例中显式安装策略
 
 // 多 DID / 显式 signer / 已有密钥挂接
-let did = sdk.generate_did_key_with_label(Some("mail-signing"))?;
-let other = sdk.attach_did_key("did:key:z...", key_id, Some("api-access"))?;
+let did = sdk.generate_did_key_with_label(Some("mail-signing")).await?;
+let other = sdk.attach_did_key("did:key:z...", key_id, Some("api-access")).await?;
 let sig = sdk.sign_with_did(&other.did, message, ctx).await?;
 
 // VC wallet、选择性披露与校验
-let (vc, disclosures) = sdk.issue_selective_vc(claims, &["name".into()])?;
+let (vc, disclosures) = sdk.issue_selective_vc(claims, &["name".into()]).await?;
 sdk.store_vc_with_disclosures(vc, disclosures).await?;
 let vp = sdk.build_vp_selective(requests, challenge, domain).await?;
 let report = sdk.verify_vp(&vp, challenge).await?;
 
 // 进程身份自举
-let manager = SelfIdentityManager::new(vault, namespace, None);
+let manager = SelfIdentityManager::open(
+    vault,
+    namespace,
+    None,
+    Arc::new(MemorySelfIdentityStateStore::new()),
+).await?;
 let identity = manager.generate(Some("mail-service")).await?;
 ```
+
+`AutoConfirmHandler` 是显式的开发/测试策略；生产宿主应安装实现 `RequestHandler` 的策略 handler，
+并实现 `on_vc_issue`。
 
 ## 示例
 

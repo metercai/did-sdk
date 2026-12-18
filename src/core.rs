@@ -1,10 +1,8 @@
-//! 三种后端、两种运行模式共享的 VC 钱包、确认回调与同步桥接。
+//! VC 钱包、确认回调与 KeyVault 错误映射。
 
-use std::future::Future;
 use std::sync::{Arc, RwLock as StdRwLock};
 
-use crate::keyvault_core::{KeyId, KeyVaultError};
-use async_lock::RwLock;
+use crate::keyvault_core::KeyVaultError;
 
 use crate::DidSdkError;
 use crate::server_request::{RequestHandler, approve_authorization, approve_signature, approve_vp};
@@ -13,7 +11,6 @@ use crate::vc::VcStore;
 pub(crate) struct SdkCore {
     pub(crate) vcs: VcStore,
     pub(crate) handler: StdRwLock<Option<Arc<dyn RequestHandler>>>,
-    pub(crate) active_key: RwLock<Option<KeyId>>,
 }
 
 impl SdkCore {
@@ -24,7 +21,6 @@ impl SdkCore {
         Ok(Self {
             vcs: VcStore::new(vc_storage_path, vc_password)?,
             handler: StdRwLock::new(None),
-            active_key: RwLock::new(None),
         })
     }
 
@@ -50,7 +46,7 @@ impl SdkCore {
     ) -> Result<(), DidSdkError> {
         match self.current_handler() {
             Some(handler) => approve_signature(handler.on_challenge(challenge, requestor).await?),
-            None => Ok(()),
+            None => Err(DidSdkError::ConfirmationUnavailable),
         }
     }
 
@@ -61,7 +57,7 @@ impl SdkCore {
     ) -> Result<(), DidSdkError> {
         match self.current_handler() {
             Some(handler) => approve_vp(handler.on_vp_request(credential_types, challenge).await?),
-            None => Ok(()),
+            None => Err(DidSdkError::ConfirmationUnavailable),
         }
     }
 
@@ -77,17 +73,25 @@ impl SdkCore {
                     .on_authorization_request(fields, purpose, requestor)
                     .await?,
             ),
-            None => Ok(()),
+            None => Err(DidSdkError::ConfirmationUnavailable),
         }
     }
-}
 
-/// 同步桥接：用于规格中声明为同步、但底层 KeyVault/Backend 为异步的 API。
-///
-/// `futures::executor::block_on` 不启动 Tokio runtime；FileKeystore 只用
-/// async-lock + 同步文件 IO，因此可用。
-pub(crate) fn block_on_future<F: Future>(future: F) -> F::Output {
-    futures::executor::block_on(future)
+    pub(crate) async fn confirm_vc_issue(
+        &self,
+        issuer: &str,
+        credential_types: &[String],
+        credential_subject: &serde_json::Value,
+    ) -> Result<(), DidSdkError> {
+        match self.current_handler() {
+            Some(handler) => approve_authorization(
+                handler
+                    .on_vc_issue(issuer, credential_types, credential_subject)
+                    .await?,
+            ),
+            None => Err(DidSdkError::ConfirmationUnavailable),
+        }
+    }
 }
 
 /// 把 `KeyVaultError` 映射为 `DidSdkError`。
@@ -99,15 +103,15 @@ pub(crate) fn map_vault_err(error: KeyVaultError) -> DidSdkError {
             DidSdkError::InvalidArgument(format!("key exists: {message}"))
         }
         KE::UserRejected => DidSdkError::UserRejected,
-        KE::InvalidPassword => DidSdkError::SigningFailed("invalid password".into()),
-        KE::Locked => DidSdkError::SigningFailed("keystore locked".into()),
+        KE::InvalidPassword => DidSdkError::InvalidPassword,
+        KE::Locked => DidSdkError::KeystoreLocked,
         KE::SigningFailed(message) => DidSdkError::SigningFailed(message),
         KE::DerivationFailed(message) => {
             DidSdkError::SigningFailed(format!("key derivation failed: {message}"))
         }
         KE::IoError(message) => DidSdkError::BackendUnavailable(message),
-        KE::InvalidKeyFormat(message) => DidSdkError::InvalidArgument(message),
-        KE::DecryptionFailed => DidSdkError::SigningFailed("decryption failed".into()),
+        KE::InvalidKeyFormat(message) => DidSdkError::InvalidKeyFormat(message),
+        KE::DecryptionFailed => DidSdkError::DecryptionFailed,
         KE::SerializationError(message) => DidSdkError::InvalidArgument(message),
         KE::Unsupported => DidSdkError::Unsupported("keystore operation".into()),
         KE::NamespaceViolation {

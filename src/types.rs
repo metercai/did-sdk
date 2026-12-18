@@ -1,4 +1,4 @@
-//! 公开数据模型（更新版规格：Client/Server + 三种 DID 方法）。
+//! 公开数据模型。
 
 use serde::de::Error as _;
 use serde::ser::SerializeTuple;
@@ -141,29 +141,13 @@ impl DelegationAuthorization {
                 self.version
             )));
         }
-        if self.vc_hash.is_empty() {
-            return Err(DidSdkError::InvalidArgument("empty vc_hash".into()));
-        }
-        if self.delegate_did.is_empty() {
-            return Err(DidSdkError::InvalidArgument("empty delegate_did".into()));
-        }
-        if !self.delegate_did.starts_with("did:") {
-            return Err(DidSdkError::InvalidArgument(format!(
-                "delegate_did must start with the did: scheme: {}",
-                self.delegate_did
-            )));
-        }
-        if self.delegate_operator.is_empty() {
-            return Err(DidSdkError::InvalidArgument(
-                "empty delegate_operator".into(),
-            ));
-        }
+        crate::validate_hash_field("vc_hash", &self.vc_hash)?;
+        crate::validate_did_field("delegate_did", &self.delegate_did)?;
+        crate::validate_field("delegate_operator", &self.delegate_operator)?;
         if self.timestamp == 0 {
             return Err(DidSdkError::InvalidArgument("timestamp must be > 0".into()));
         }
-        if self.signer_did.is_empty() {
-            return Err(DidSdkError::InvalidArgument("empty signer_did".into()));
-        }
+        crate::validate_did_field("signer_did", &self.signer_did)?;
         if !self.signer_did.starts_with("did:key:") {
             return Err(DidSdkError::InvalidArgument(format!(
                 "signer_did must be did:key: {}, not did:peer or did:web",
@@ -342,6 +326,38 @@ pub enum IntegrityStatus {
     Unknown,
 }
 
+/// 验证失败原因（稳定字符串值，序列化为 snake_case）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationReason {
+    /// issuer DID 无法解析。
+    IssuerUnresolved,
+    /// holder DID 无法解析。
+    HolderUnresolved,
+    /// proof 的 verificationMethod/controller/用途不合法。
+    VerificationMethodInvalid,
+    /// proof 缺失。
+    ProofMissing,
+    /// proof 类型不受支持。
+    ProofTypeUnsupported,
+    /// proof 签名编码非法。
+    ProofEncodingInvalid,
+    /// proof 签名校验失败。
+    ProofInvalid,
+    /// VC 已过期。
+    Expired,
+    /// expirationDate 非法。
+    ExpirationDateInvalid,
+    /// issuanceDate 非法。
+    IssuanceDateInvalid,
+    /// issuanceDate 在未来。
+    NotYetValid,
+    /// challenge 不匹配。
+    ChallengeMismatch,
+    /// 至少一个被出示的 VC 验证失败。
+    CredentialInvalid,
+}
+
 /// VC 验证结果。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VcVerificationResult {
@@ -352,7 +368,7 @@ pub struct VcVerificationResult {
     /// issuer 是否已注册/可解析。
     pub issuer_registered: bool,
     /// 失败原因。
-    pub reason: Option<String>,
+    pub reason: Option<VerificationReason>,
 }
 
 /// Selective-disclosure disclosure：`[salt(base64url), claim_name, claim_value]`。
@@ -383,8 +399,14 @@ impl Disclosure {
 
     /// 重算 `_sd` 中的哈希字符串。
     pub fn hash_string(&self) -> Result<String, DidSdkError> {
-        let salt = crate::keyvault_core::sd::base64url_decode(&self.salt)
+        let salt = crate::keyvault_core::sd::canonical_base64url_decode(&self.salt)
             .map_err(|error| DidSdkError::InvalidArgument(error.to_string()))?;
+        if salt.len() != crate::keyvault_core::sd::SALT_LENGTH {
+            return Err(DidSdkError::InvalidArgument(format!(
+                "disclosure salt must be {} bytes",
+                crate::keyvault_core::sd::SALT_LENGTH
+            )));
+        }
         crate::keyvault_core::sd::disclosure_hash_string(&salt, &self.name, &self.value)
             .map_err(|error| DidSdkError::SigningFailed(error.to_string()))
     }
@@ -405,6 +427,14 @@ impl<'de> Deserialize<'de> for Disclosure {
         let (salt, name, value) = <(String, String, serde_json::Value)>::deserialize(deserializer)?;
         if salt.is_empty() || name.is_empty() {
             return Err(D::Error::custom("disclosure salt/name must not be empty"));
+        }
+        let decoded = crate::keyvault_core::sd::canonical_base64url_decode(&salt)
+            .map_err(D::Error::custom)?;
+        if decoded.len() != crate::keyvault_core::sd::SALT_LENGTH {
+            return Err(D::Error::custom(format!(
+                "disclosure salt must be {} bytes",
+                crate::keyvault_core::sd::SALT_LENGTH
+            )));
         }
         Ok(Self { salt, name, value })
     }
@@ -429,10 +459,13 @@ pub struct VpVerificationResult {
     pub holder_resolved: bool,
     /// 各 VC 的验证结果。
     pub credentials: Vec<VcVerificationResult>,
+    /// 每个 VC 分别归属的 disclosures；与 `credentials` 等长。
+    #[serde(default)]
+    pub credential_disclosures: Vec<Vec<Disclosure>>,
     /// 已核验的 Disclosure 数量。
     pub disclosure_count: usize,
     /// 失败原因。
-    pub reason: Option<String>,
+    pub reason: Option<VerificationReason>,
 }
 
 /// VC/VP proof（外部 Signer 注入）。

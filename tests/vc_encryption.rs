@@ -7,8 +7,10 @@
 )]
 
 use std::path::Path;
+use std::sync::Arc;
 
 use did_sdk::keyvault_core::crypto::blake2::blake2b256;
+use did_sdk::server_request::AutoConfirmHandler;
 use did_sdk::{DidSdkConfig, build_did_sdk};
 use secrecy::SecretString;
 
@@ -32,9 +34,11 @@ async fn client_vc_is_stored_as_ciphertext_and_reloads() {
     let dir = tempfile::tempdir().unwrap();
     let config = client_config(dir.path());
     let sdk = build_did_sdk(&config).unwrap();
-    sdk.generate_did_key().unwrap();
+    sdk.set_request_handler(Arc::new(AutoConfirmHandler));
+    sdk.generate_did_key().await.unwrap();
     let vc = sdk
         .issue_self_asserted_vc(serde_json::json!({"name": "Alice", "email": "alice@example.com"}))
+        .await
         .unwrap();
     let anchor_id = vc.anchor_id.clone().unwrap();
     sdk.store_vc(vc.clone()).await.unwrap();
@@ -59,9 +63,11 @@ async fn client_vc_key_follows_keyvault_password() {
     let dir = tempfile::tempdir().unwrap();
     let config = client_config(dir.path());
     let sdk = build_did_sdk(&config).unwrap();
-    sdk.generate_did_key().unwrap();
+    sdk.set_request_handler(Arc::new(AutoConfirmHandler));
+    sdk.generate_did_key().await.unwrap();
     let vc = sdk
         .issue_self_asserted_vc(serde_json::json!({"name": "Alice"}))
+        .await
         .unwrap();
     let anchor_id = vc.anchor_id.clone().unwrap();
     sdk.store_vc(vc).await.unwrap();

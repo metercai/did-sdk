@@ -2,9 +2,12 @@
 
 #![allow(missing_docs)]
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
-use napi::bindgen_prelude::Buffer;
+use napi::bindgen_prelude::{BigInt, Buffer};
+use napi::threadsafe_function::{ErrorStrategy, ThreadsafeFunction};
 use napi_derive::napi;
 
 use secrecy::SecretString;
@@ -12,6 +15,7 @@ use secrecy::SecretString;
 use did_sdk::{
     DidSdkConfig, DidSdkError as CoreError, Disclosure, PeerNumalgo, SelectiveVpRequest,
     VerifiableCredential, build_did_sdk,
+    server_request::{AuthorizationResponse, RequestHandler, SignatureResponse, VpResponse},
 };
 
 type Sdk = did_sdk::DidSdk;
@@ -32,6 +36,171 @@ pub struct JsSigningContext {
     pub purpose: String,
     pub payload_summary: Option<String>,
     pub requestor: Option<String>,
+}
+
+/// 请求处理器收到的事件。
+#[napi(object)]
+#[derive(Clone, Default)]
+pub struct JsRequestHandlerEvent {
+    #[napi(js_name = "type")]
+    pub event_type: String,
+    pub challenge: Option<String>,
+    pub requestor: Option<String>,
+    pub credential_types: Option<Vec<String>>,
+    pub fields: Option<Vec<String>>,
+    pub purpose: Option<String>,
+    pub issuer: Option<String>,
+    pub credential_subject: Option<serde_json::Value>,
+}
+
+struct JsRequestHandler {
+    callback: ThreadsafeFunction<JsRequestHandlerEvent, ErrorStrategy::Fatal>,
+}
+
+impl JsRequestHandler {
+    async fn decide(
+        &self,
+        event: JsRequestHandlerEvent,
+    ) -> Result<(bool, Option<String>), CoreError> {
+        let value: serde_json::Value = self.callback.call_async(event).await.map_err(|error| {
+            CoreError::SigningFailed(format!("request handler failed: {error}"))
+        })?;
+        decision_from_json(value)
+    }
+}
+
+fn decision_from_json(value: serde_json::Value) -> Result<(bool, Option<String>), CoreError> {
+    match value {
+        serde_json::Value::Bool(approved) => Ok((approved, None)),
+        serde_json::Value::Object(map) => {
+            let approved = map
+                .get("approved")
+                .and_then(serde_json::Value::as_bool)
+                .ok_or_else(|| {
+                    CoreError::SigningFailed(
+                        "request handler must return { approved: boolean } or boolean".into(),
+                    )
+                })?;
+            let reason = map
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            Ok((approved, reason))
+        }
+        _ => Err(CoreError::SigningFailed(
+            "request handler must return { approved: boolean } or boolean".into(),
+        )),
+    }
+}
+
+fn bigint_to_u64(value: &BigInt, field: &str) -> napi::Result<u64> {
+    let (negative, value, lossless) = value.get_u64();
+    if negative || !lossless {
+        return Err(napi::Error::from_reason(format!(
+            "InvalidArgument: {field} must be a non-negative 64-bit integer"
+        )));
+    }
+    Ok(value)
+}
+
+impl RequestHandler for JsRequestHandler {
+    fn on_challenge<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        challenge: &'life1 str,
+        requestor: &'life2 str,
+    ) -> Pin<Box<dyn Future<Output = Result<SignatureResponse, CoreError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        let event = JsRequestHandlerEvent {
+            event_type: "challenge".into(),
+            challenge: Some(challenge.to_string()),
+            requestor: Some(requestor.to_string()),
+            ..Default::default()
+        };
+        Box::pin(async move {
+            let (approved, reason) = self.decide(event).await?;
+            Ok(SignatureResponse { approved, reason })
+        })
+    }
+
+    fn on_vp_request<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        credential_types: &'life1 [String],
+        challenge: &'life2 str,
+    ) -> Pin<Box<dyn Future<Output = Result<VpResponse, CoreError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        let event = JsRequestHandlerEvent {
+            event_type: "vp_request".into(),
+            credential_types: Some(credential_types.to_vec()),
+            challenge: Some(challenge.to_string()),
+            ..Default::default()
+        };
+        Box::pin(async move {
+            let (approved, reason) = self.decide(event).await?;
+            Ok(VpResponse { approved, reason })
+        })
+    }
+
+    fn on_authorization_request<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        fields: &'life1 [String],
+        purpose: &'life2 str,
+        requestor: &'life3 str,
+    ) -> Pin<Box<dyn Future<Output = Result<AuthorizationResponse, CoreError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        let event = JsRequestHandlerEvent {
+            event_type: "authorization_request".into(),
+            fields: Some(fields.to_vec()),
+            purpose: Some(purpose.to_string()),
+            requestor: Some(requestor.to_string()),
+            ..Default::default()
+        };
+        Box::pin(async move {
+            let (approved, reason) = self.decide(event).await?;
+            Ok(AuthorizationResponse { approved, reason })
+        })
+    }
+
+    fn on_vc_issue<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        issuer: &'life1 str,
+        credential_types: &'life2 [String],
+        credential_subject: &'life3 serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = Result<AuthorizationResponse, CoreError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        let event = JsRequestHandlerEvent {
+            event_type: "vc_issue".into(),
+            issuer: Some(issuer.to_string()),
+            credential_types: Some(credential_types.to_vec()),
+            credential_subject: Some(credential_subject.clone()),
+            ..Default::default()
+        };
+        Box::pin(async move {
+            let (approved, reason) = self.decide(event).await?;
+            Ok(AuthorizationResponse { approved, reason })
+        })
+    }
 }
 
 fn to_config(overrides: Option<JsConfigOverrides>) -> DidSdkConfig {
@@ -60,9 +229,17 @@ fn to_config(overrides: Option<JsConfigOverrides>) -> DidSdkConfig {
 fn to_napi_err(error: CoreError) -> napi::Error {
     let code = match &error {
         CoreError::UserRejected => "UserRejected",
-        CoreError::VcNotFound(_) => "NotFound",
+        CoreError::ConfirmationUnavailable => "ConfirmationUnavailable",
+        CoreError::InvalidPassword => "InvalidPassword",
+        CoreError::InvalidKeyFormat(_) => "InvalidKeyFormat",
+        CoreError::DecryptionFailed => "DecryptionFailed",
+        CoreError::KeystoreLocked => "KeystoreLocked",
+        CoreError::KeyNotFound(_)
+        | CoreError::VcNotFound(_)
+        | CoreError::SelfIdentityNotFound(_) => "NotFound",
         CoreError::DisclosureHashMismatch(_) => "DisclosureHashMismatch",
         CoreError::DisclosureDuplicate(_) => "DisclosureDuplicate",
+        CoreError::DisclosureAmbiguous(_) => "DisclosureAmbiguous",
         CoreError::DisclosureMissing(_) => "DisclosureMissing",
         CoreError::SdAlgUnsupported(_) => "SdAlgUnsupported",
         CoreError::InvalidArgument(_)
@@ -107,17 +284,18 @@ impl DidSdk {
 
     #[napi]
     pub async fn generate_did_key(&self) -> napi::Result<String> {
-        self.inner.generate_did_key().map_err(to_napi_err)
+        self.inner.generate_did_key().await.map_err(to_napi_err)
     }
 
     #[napi]
-    pub fn generate_did_key_with_label(
+    pub async fn generate_did_key_with_label(
         &self,
         label: Option<String>,
     ) -> napi::Result<serde_json::Value> {
         let local = self
             .inner
             .generate_did_key_with_label(label.as_deref())
+            .await
             .map_err(to_napi_err)?;
         to_json(&local)
     }
@@ -128,7 +306,7 @@ impl DidSdk {
     }
 
     #[napi]
-    pub fn attach_did_key(
+    pub async fn attach_did_key(
         &self,
         did: String,
         key_id: String,
@@ -137,8 +315,23 @@ impl DidSdk {
         let local = self
             .inner
             .attach_did_key(&did, did_sdk::keyvault_core::KeyId(key_id), label)
+            .await
             .map_err(to_napi_err)?;
         to_json(&local)
+    }
+
+    /// 安装同步请求处理器；未安装时所有需要确认的操作 fail closed。
+    #[napi]
+    pub fn set_request_handler(
+        &self,
+        #[napi(
+            ts_arg_type = "(event: JsRequestHandlerEvent) => boolean | { approved: boolean; reason?: string }"
+        )]
+        callback: ThreadsafeFunction<JsRequestHandlerEvent, ErrorStrategy::Fatal>,
+    ) -> napi::Result<()> {
+        self.inner
+            .set_request_handler(Arc::new(JsRequestHandler { callback }));
+        Ok(())
     }
 
     #[napi]
@@ -149,7 +342,10 @@ impl DidSdk {
     #[napi]
     pub async fn generate_did_peer(&self, numalgo: String) -> napi::Result<String> {
         let numalgo = parse_numalgo(&numalgo)?;
-        self.inner.generate_did_peer(numalgo).map_err(to_napi_err)
+        self.inner
+            .generate_did_peer(numalgo)
+            .await
+            .map_err(to_napi_err)
     }
 
     #[napi]
@@ -233,7 +429,7 @@ impl DidSdk {
 
     #[napi]
     pub async fn create_did(&self) -> napi::Result<serde_json::Value> {
-        let record = self.inner.create_did().map_err(to_napi_err)?;
+        let record = self.inner.create_did().await.map_err(to_napi_err)?;
         to_json(&record)
     }
 
@@ -251,6 +447,7 @@ impl DidSdk {
         let vc = self
             .inner
             .issue_self_asserted_vc(claims)
+            .await
             .map_err(to_napi_err)?;
         to_json(&vc)
     }
@@ -302,19 +499,61 @@ impl DidSdk {
     }
 
     #[napi]
+    pub async fn verify_vc(&self, vc: serde_json::Value) -> napi::Result<serde_json::Value> {
+        let vc: VerifiableCredential = serde_json::from_value(vc)
+            .map_err(|error| napi::Error::from_reason(format!("InvalidArgument: {error}")))?;
+        let result = self.inner.verify_vc(&vc).await.map_err(to_napi_err)?;
+        to_json(&result)
+    }
+
+    #[napi]
+    pub async fn verify_vp(
+        &self,
+        vp: serde_json::Value,
+        expected_challenge: String,
+    ) -> napi::Result<serde_json::Value> {
+        let vp: did_sdk::VerifiablePresentation = serde_json::from_value(vp)
+            .map_err(|error| napi::Error::from_reason(format!("InvalidArgument: {error}")))?;
+        let result = self
+            .inner
+            .verify_vp(&vp, &expected_challenge)
+            .await
+            .map_err(to_napi_err)?;
+        to_json(&result)
+    }
+
+    #[napi]
     pub async fn sign_issue_authorization(
         &self,
         subject_did: String,
         vc_type: String,
         vc_hash: String,
-        timestamp: u32,
+        timestamp: BigInt,
     ) -> napi::Result<Buffer> {
+        let timestamp = bigint_to_u64(&timestamp, "timestamp")?;
         let signature = self
             .inner
-            .sign_issue_authorization(&subject_did, &vc_type, &vc_hash, u64::from(timestamp))
+            .sign_issue_authorization(&subject_did, &vc_type, &vc_hash, timestamp)
             .await
             .map_err(to_napi_err)?;
         Ok(Buffer::from(signature.0))
+    }
+
+    #[napi]
+    pub async fn sign_delegation_authorization(
+        &self,
+        vc_hash: String,
+        delegate_did: String,
+        delegate_operator: String,
+        timestamp: BigInt,
+    ) -> napi::Result<serde_json::Value> {
+        let timestamp = bigint_to_u64(&timestamp, "timestamp")?;
+        let authorization = self
+            .inner
+            .sign_delegation_authorization(&vc_hash, &delegate_did, &delegate_operator, timestamp)
+            .await
+            .map_err(to_napi_err)?;
+        to_json(&authorization)
     }
 
     #[napi]
@@ -326,6 +565,7 @@ impl DidSdk {
         let (vc, disclosures) = self
             .inner
             .issue_selective_vc(claims, &disclosable)
+            .await
             .map_err(to_napi_err)?;
         Ok(serde_json::json!({"vc": vc, "disclosures": disclosures}))
     }
@@ -481,12 +721,15 @@ impl DidSdk {
     pub fn operator_rotation_v1_bytes(
         participant_id: u32,
         new_operator: String,
-        timestamp: u32,
-    ) -> Buffer {
-        Buffer::from(did_sdk::keyvault_core::signing_input::operator_rotation_v1(
-            participant_id,
-            &new_operator,
-            u64::from(timestamp),
+        timestamp: BigInt,
+    ) -> napi::Result<Buffer> {
+        let timestamp = bigint_to_u64(&timestamp, "timestamp")?;
+        Ok(Buffer::from(
+            did_sdk::keyvault_core::signing_input::operator_rotation_v1(
+                participant_id,
+                &new_operator,
+                timestamp,
+            ),
         ))
     }
 
@@ -494,15 +737,16 @@ impl DidSdk {
     pub fn controller_did_rotation_v1_bytes(
         participant_id: u32,
         new_controller_did: String,
-        timestamp: u32,
-    ) -> Buffer {
-        Buffer::from(
+        timestamp: BigInt,
+    ) -> napi::Result<Buffer> {
+        let timestamp = bigint_to_u64(&timestamp, "timestamp")?;
+        Ok(Buffer::from(
             did_sdk::keyvault_core::signing_input::controller_did_rotation_v1(
                 participant_id,
                 &new_controller_did,
-                u64::from(timestamp),
+                timestamp,
             ),
-        )
+        ))
     }
 
     #[napi(js_name = "delegationAuthorizationV1Bytes")]
@@ -510,16 +754,17 @@ impl DidSdk {
         vc_hash: String,
         delegate_did: String,
         delegate_operator: String,
-        timestamp: u32,
-    ) -> Buffer {
-        Buffer::from(
+        timestamp: BigInt,
+    ) -> napi::Result<Buffer> {
+        let timestamp = bigint_to_u64(&timestamp, "timestamp")?;
+        Ok(Buffer::from(
             did_sdk::keyvault_core::signing_input::delegation_authorization_v1(
                 &vc_hash,
                 &delegate_did,
                 &delegate_operator,
-                u64::from(timestamp),
+                timestamp,
             ),
-        )
+        ))
     }
 
     #[napi(js_name = "ed25519SignWithSeed")]

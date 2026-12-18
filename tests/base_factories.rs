@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use did_sdk::keyvault_core::{KeyVault, MemoryKeystore};
+use did_sdk::server_request::AutoConfirmHandler;
 use did_sdk::{
     DidDocument, DidResolver, DidSdkConfig, DidSdkError, SigningContext, build_did_sdk,
     build_did_sdk_with_vault, build_did_sdk_with_vault_and_resolver,
@@ -37,7 +38,8 @@ fn context() -> SigningContext {
 async fn build_did_sdk_uses_target_name_and_base_methods() {
     let dir = tempfile::tempdir().unwrap();
     let sdk = build_did_sdk(&config(&dir)).unwrap();
-    let did = sdk.generate_did_key().unwrap();
+    sdk.set_request_handler(Arc::new(AutoConfirmHandler));
+    let did = sdk.generate_did_key().await.unwrap();
     let message = b"target factory";
     let signature = sdk.sign_with_did(&did, message, context()).await.unwrap();
     assert!(
@@ -53,7 +55,8 @@ async fn build_did_sdk_with_host_vault_uses_that_vault() {
     let dir = tempfile::tempdir().unwrap();
     let vault: Arc<dyn KeyVault> = Arc::new(MemoryKeystore::new());
     let sdk = build_did_sdk_with_vault(&config(&dir), vault.clone()).unwrap();
-    let did = sdk.generate_did_key().unwrap();
+    sdk.set_request_handler(Arc::new(AutoConfirmHandler));
+    let did = sdk.generate_did_key().await.unwrap();
     let message = b"host vault";
     let signature = sdk.sign_with_did(&did, message, context()).await.unwrap();
     assert!(
@@ -90,10 +93,12 @@ async fn build_did_sdk_with_resolver_uses_injected_resolver() {
         document,
     });
     let sdk = build_did_sdk_with_vault_and_resolver(&config(&dir), vault, resolver).unwrap();
+    sdk.set_request_handler(Arc::new(AutoConfirmHandler));
 
-    sdk.generate_did_key().unwrap();
+    sdk.generate_did_key().await.unwrap();
     let mut vc = sdk
         .issue_self_asserted_vc(json!({"name": "Alice"}))
+        .await
         .unwrap();
     vc.issuer = "did:web:issuer.example.com".into();
 

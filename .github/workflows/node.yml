@@ -38,9 +38,9 @@ jobs:
         shell: bash
         run: |
           if [[ "${{ matrix.target.target }}" == *musl* ]]; then
-            cd bindings/node && npx napi build --platform --release --target ${{ matrix.target.target }} --zig
+            cd bindings/node && npx napi build --platform --release --cargo-flags=--locked --target ${{ matrix.target.target }} --zig
           else
-            cd bindings/node && npx napi build --platform --release --target ${{ matrix.target.target }}
+            cd bindings/node && npx napi build --platform --release --cargo-flags=--locked --target ${{ matrix.target.target }}
           fi
       - uses: actions/upload-artifact@v4
         with:
