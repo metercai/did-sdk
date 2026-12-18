@@ -160,11 +160,17 @@ fn build_target_with_vault(
     vault: Arc<dyn crate::keyvault_core::KeyVault>,
     vc_password: Option<SecretString>,
     resolver: Option<Arc<dyn crate::DidResolver>>,
+    credential_store: Option<Arc<dyn crate::CredentialStore>>,
 ) -> Result<Arc<crate::DidSdk>, DidSdkError> {
+    let credential_store = credential_store.unwrap_or_else(|| {
+        Arc::new(crate::FileCredentialStore::new(
+            config.vc_storage_path.clone(),
+            vc_password,
+        ))
+    });
     Ok(Arc::new(crate::DidSdk::new(
         Some(vault),
-        config.vc_storage_path.clone(),
-        vc_password,
+        credential_store,
         resolver,
     )?))
 }
@@ -173,7 +179,7 @@ fn build_target_with_vault(
 pub fn build_did_sdk(config: &DidSdkConfig) -> Result<Arc<crate::DidSdk>, DidSdkError> {
     let password = target_password(config)?;
     let vault = build_vault_with(&config.key_vault, &password)?;
-    build_target_with_vault(config, vault, Some(password), None)
+    build_target_with_vault(config, vault, Some(password), None, None)
 }
 
 /// Build the unified base SDK with a host-provided `KeyVault`.
@@ -181,7 +187,7 @@ pub fn build_did_sdk_with_vault(
     config: &DidSdkConfig,
     vault: Arc<dyn crate::keyvault_core::KeyVault>,
 ) -> Result<Arc<crate::DidSdk>, DidSdkError> {
-    build_target_with_vault(config, vault, config.resolved_password.clone(), None)
+    build_target_with_vault(config, vault, config.resolved_password.clone(), None, None)
 }
 
 /// Build the unified base SDK with a host vault and non-native DID resolver.
@@ -195,5 +201,27 @@ pub fn build_did_sdk_with_vault_and_resolver(
         vault,
         config.resolved_password.clone(),
         Some(resolver),
+        None,
     )
+}
+
+/// Build the unified base SDK with a host `KeyVault` and a host-injected
+/// credential store.
+pub fn build_did_sdk_with_vault_and_credential_store(
+    config: &DidSdkConfig,
+    vault: Arc<dyn crate::keyvault_core::KeyVault>,
+    credential_store: Arc<dyn crate::CredentialStore>,
+) -> Result<Arc<crate::DidSdk>, DidSdkError> {
+    build_target_with_vault(config, vault, None, None, Some(credential_store))
+}
+
+/// Build the unified base SDK with host `KeyVault`, credential store and
+/// non-native DID resolver.
+pub fn build_did_sdk_with_vault_credential_store_and_resolver(
+    config: &DidSdkConfig,
+    vault: Arc<dyn crate::keyvault_core::KeyVault>,
+    credential_store: Arc<dyn crate::CredentialStore>,
+    resolver: Arc<dyn crate::DidResolver>,
+) -> Result<Arc<crate::DidSdk>, DidSdkError> {
+    build_target_with_vault(config, vault, None, Some(resolver), Some(credential_store))
 }

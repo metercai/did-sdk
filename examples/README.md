@@ -41,7 +41,7 @@ The example covers:
 The example uses a temporary directory for the VC wallet and identity state file and removes it
 on exit. It prints the Self Identity `self_id` / `active_did`, DID rotation history count,
 KeyVault key count, signature and signature verification results, VC verification result, stored
-`anchor_id`, disclosable attributes, and VP verification results.
+`vc_hash`, disclosable attributes, and VP verification results.
 
 Related documentation:
 

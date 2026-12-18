@@ -33,10 +33,10 @@ def test_selective_disclosure_roundtrip():
             assert vc["credentialSubject"]["_sd_alg"] == "sha-256-v2"
             assert "name" not in vc["credentialSubject"]
 
-            await client.store_vc_with_disclosures(vc, disclosures)
-            bundle = await client.get_vc_with_disclosures(vc["anchor_id"])
+            vc_hash = await client.store_vc_with_disclosures(vc, disclosures)
+            bundle = await client.get_vc_with_disclosures(vc_hash)
             assert len(bundle["disclosures"]) == 3
-            assert await client.list_disclosable_attributes(vc["anchor_id"]) == [
+            assert await client.list_disclosable_attributes(vc_hash) == [
                 "birthday",
                 "gender",
                 "name",

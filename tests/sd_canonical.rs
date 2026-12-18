@@ -213,6 +213,7 @@ async fn disclosure_matching_multiple_credentials_is_ambiguous() {
             "_sd": [&hash],
             "_sd_alg": "sha-256-v2",
         }),
+        credential_status: None,
         proof: None,
         anchor_id: Some(id.to_string()),
     };

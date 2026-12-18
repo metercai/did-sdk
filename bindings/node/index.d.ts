@@ -37,6 +37,8 @@ export interface JsRequestHandlerEvent {
   issuer?: string
   credentialSubject?: any
   claims?: any
+  credentialStatus?: any
+  anchorId?: string
 }
 /** did-sdk Node/TypeScript 客户端。 */
 export declare class DidSdk {
@@ -58,19 +60,19 @@ export declare class DidSdk {
   createDid(): Promise<any>
   resolveDid(did: string): any | null
   issueSelfAssertedVc(claims: any): Promise<any>
-  storeVc(vc: any): Promise<void>
-  getVc(anchorId: string): Promise<any | null>
+  storeVc(vc: any): Promise<string>
+  getVc(vcHash: string): Promise<any | null>
   listVcs(): Promise<Array<any>>
-  removeVc(anchorId: string): Promise<void>
+  removeVc(vcHash: string): Promise<void>
   buildVp(vcs: Array<any>, challenge: string, domain: string): Promise<any>
   verifyVc(vc: any): Promise<any>
   verifyVp(vp: any, expectedChallenge: string): Promise<any>
   signIssueAuthorization(subjectDid: string, vcType: string, vcHash: string, timestamp: bigint): Promise<Buffer>
   signDelegationAuthorization(vcHash: string, delegateDid: string, delegateOperator: string, timestamp: bigint): Promise<any>
   issueSelectiveVc(claims: any, disclosable: Array<string>): Promise<any>
-  storeVcWithDisclosures(vc: any, disclosures: Array<any>): Promise<void>
-  getVcWithDisclosures(anchorId: string): Promise<any | null>
-  listDisclosableAttributes(anchorId: string): Promise<Array<string>>
+  storeVcWithDisclosures(vc: any, disclosures: Array<any>): Promise<string>
+  getVcWithDisclosures(vcHash: string): Promise<any | null>
+  listDisclosableAttributes(vcHash: string): Promise<Array<string>>
   buildVpSelective(requests: Array<any>, challenge: string, domain: string): Promise<any>
   resolvedConfig(): any
   static issuedVcV1Bytes(issuerDid: string, subjectDid: string, vcType: string, vcHash: string): Buffer

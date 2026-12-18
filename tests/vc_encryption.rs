@@ -10,12 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use did_sdk::keyvault_core::MemoryKeystore;
-use did_sdk::keyvault_core::crypto::blake2::blake2b256;
 use did_sdk::server_request::AutoConfirmHandler;
 use did_sdk::{DidSdk, DidSdkConfig, DidSdkError, build_did_sdk, build_did_sdk_with_vault};
 use secrecy::SecretString;
 
 const VC_PASSWORD_ENV: &str = "DID_SDK_VC_STORAGE_PASSWORD";
+const ABSENT_VC_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 fn client_config(dir: &Path) -> DidSdkConfig {
     let mut config = DidSdkConfig::default();
@@ -35,11 +35,21 @@ fn sdk_with_memory_vault(config: &DidSdkConfig) -> Arc<DidSdk> {
     build_did_sdk_with_vault(config, Arc::new(MemoryKeystore::new())).unwrap()
 }
 
-fn build_error(config: &DidSdkConfig) -> DidSdkError {
-    match build_did_sdk_with_vault(config, Arc::new(MemoryKeystore::new())) {
-        Ok(_) => panic!("expected VC wallet initialization to fail"),
+async fn initialize_vc_store(config: &DidSdkConfig) {
+    let sdk = sdk_with_memory_vault(config);
+    sdk.get_vc(ABSENT_VC_HASH).await.unwrap();
+}
+
+async fn vc_store_error_async(config: &DidSdkConfig) -> DidSdkError {
+    let sdk = sdk_with_memory_vault(config);
+    match sdk.get_vc(ABSENT_VC_HASH).await {
+        Ok(_) => panic!("expected lazy VC wallet initialization to fail"),
         Err(error) => error,
     }
+}
+
+fn vc_store_error(config: &DidSdkConfig) -> DidSdkError {
+    run_async(vc_store_error_async(config))
 }
 
 fn write_private(path: &Path, bytes: &[u8]) {
@@ -125,11 +135,8 @@ fn run_async<F: std::future::Future>(future: F) -> F::Output {
         .block_on(future)
 }
 
-fn vc_file(dir: &Path, anchor_id: &str) -> std::path::PathBuf {
-    dir.join("client-vc").join(format!(
-        "{}.json",
-        hex::encode(blake2b256(anchor_id.as_bytes()))
-    ))
+fn vc_file(dir: &Path, vc_hash: &str) -> std::path::PathBuf {
+    dir.join("client-vc").join(format!("{vc_hash}.json"))
 }
 
 #[tokio::test]
@@ -143,10 +150,11 @@ async fn client_vc_is_stored_as_ciphertext_and_reloads() {
         .issue_self_asserted_vc(serde_json::json!({"name": "Alice", "email": "alice@example.com"}))
         .await
         .unwrap();
-    let anchor_id = vc.anchor_id.clone().unwrap();
-    sdk.store_vc(vc.clone()).await.unwrap();
+    let vc_hash = did_sdk::vc_hash(&vc).unwrap();
+    let stored_key = sdk.store_vc(vc.clone()).await.unwrap();
+    assert_eq!(stored_key, vc_hash);
 
-    let bytes = std::fs::read(vc_file(dir.path(), &anchor_id)).unwrap();
+    let bytes = std::fs::read(vc_file(dir.path(), &vc_hash)).unwrap();
     assert!(bytes.starts_with(b"DVCS"), "VC file must be encrypted");
     let text = String::from_utf8_lossy(&bytes);
     assert!(!text.contains("Alice"));
@@ -156,7 +164,7 @@ async fn client_vc_is_stored_as_ciphertext_and_reloads() {
 
     // 重新打开（自动密码文件 + meta salt）仍可解密。
     let reopened = build_did_sdk(&config).unwrap();
-    let loaded = reopened.get_vc(&anchor_id).await.unwrap().unwrap();
+    let loaded = reopened.get_vc(&vc_hash).await.unwrap().unwrap();
     assert_eq!(loaded.id, vc.id);
     assert_eq!(loaded.credential_subject["claims"]["name"], "Alice");
 }
@@ -172,13 +180,13 @@ async fn client_vc_key_follows_keyvault_password() {
         .issue_self_asserted_vc(serde_json::json!({"name": "Alice"}))
         .await
         .unwrap();
-    let anchor_id = vc.anchor_id.clone().unwrap();
+    let vc_hash = did_sdk::vc_hash(&vc).unwrap();
     sdk.store_vc(vc).await.unwrap();
 
     let mut wrong = config.clone();
     wrong.resolved_password = Some(SecretString::from("wrong-password".to_string()));
     let reopened = build_did_sdk(&wrong).unwrap();
-    assert!(reopened.get_vc(&anchor_id).await.is_err());
+    assert!(reopened.get_vc(&vc_hash).await.is_err());
 }
 
 #[test]
@@ -186,7 +194,7 @@ fn empty_explicit_vc_password_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = client_config(dir.path());
     config.resolved_password = Some(SecretString::from(String::new()));
-    let error = build_error(&config);
+    let error = vc_store_error(&config);
     assert!(
         matches!(error, DidSdkError::ConfigError(_)),
         "empty VC password must fail closed, got {error:?}"
@@ -206,6 +214,9 @@ fn first_run_creates_private_password_and_meta_files() {
             let vc_dir = config.vc_storage_path.clone();
             let password_path = vc_dir.join(".vc_password");
             let meta_path = vc_dir.join(".vc_meta");
+            assert!(!password_path.exists());
+            assert!(!meta_path.exists());
+            sdk.get_vc(ABSENT_VC_HASH).await.unwrap();
 
             let password = std::fs::read_to_string(&password_path).unwrap();
             assert!(!password.is_empty());
@@ -215,6 +226,7 @@ fn first_run_creates_private_password_and_meta_files() {
 
             drop(sdk);
             let reopened = sdk_with_memory_vault(&config);
+            reopened.get_vc(ABSENT_VC_HASH).await.unwrap();
             drop(reopened);
             assert_eq!(std::fs::read_to_string(&password_path).unwrap(), password);
             assert_eq!(std::fs::read(&meta_path).unwrap().len(), 21);
@@ -227,14 +239,14 @@ fn existing_password_and_meta_are_not_overwritten() {
     let dir = tempfile::tempdir().unwrap();
     let config = auto_client_config(dir.path());
     temp_env::with_var(VC_PASSWORD_ENV, None::<&str>, || {
-        let _sdk = sdk_with_memory_vault(&config);
+        run_async(initialize_vc_store(&config));
         let vc_dir = config.vc_storage_path.clone();
         let password_path = vc_dir.join(".vc_password");
         let meta_path = vc_dir.join(".vc_meta");
         let password_before = std::fs::read(&password_path).unwrap();
         let meta_before = std::fs::read(&meta_path).unwrap();
 
-        let _reopened = sdk_with_memory_vault(&config);
+        run_async(initialize_vc_store(&config));
         assert_eq!(
             std::fs::read(&password_path).unwrap(),
             password_before,
@@ -336,7 +348,7 @@ fn missing_meta_with_existing_vc_fails_closed() {
             let meta_path = vc_dir.join(".vc_meta");
             std::fs::remove_file(&meta_path).unwrap();
 
-            let error = build_error(&config);
+            let error = vc_store_error_async(&config).await;
             assert!(matches!(error, DidSdkError::ConfigError(_)));
             assert!(
                 error.to_string().contains(".vc_meta"),
@@ -365,7 +377,7 @@ fn missing_password_with_existing_vc_fails_closed() {
             let password_path = vc_dir.join(".vc_password");
             std::fs::remove_file(&password_path).unwrap();
 
-            let error = build_error(&config);
+            let error = vc_store_error_async(&config).await;
             assert!(matches!(error, DidSdkError::ConfigError(_)));
             assert!(
                 error.to_string().contains(".vc_password"),
@@ -387,13 +399,13 @@ fn group_or_world_readable_password_file_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let config = auto_client_config(dir.path());
     temp_env::with_var(VC_PASSWORD_ENV, None::<&str>, || {
-        let _sdk = sdk_with_memory_vault(&config);
+        run_async(initialize_vc_store(&config));
         let password_path = config.vc_storage_path.join(".vc_password");
         let mut permissions = std::fs::metadata(&password_path).unwrap().permissions();
         permissions.set_mode(0o644);
         std::fs::set_permissions(&password_path, permissions).unwrap();
 
-        let error = build_error(&config);
+        let error = vc_store_error(&config);
         assert!(matches!(error, DidSdkError::ConfigError(_)));
         assert!(
             error.to_string().contains("0600"),
@@ -407,11 +419,11 @@ fn oversized_password_file_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let config = auto_client_config(dir.path());
     temp_env::with_var(VC_PASSWORD_ENV, None::<&str>, || {
-        let _sdk = sdk_with_memory_vault(&config);
+        run_async(initialize_vc_store(&config));
         let password_path = config.vc_storage_path.join(".vc_password");
         write_private(&password_path, &vec![b'a'; 64 * 1024 + 1]);
 
-        let error = build_error(&config);
+        let error = vc_store_error(&config);
         assert!(matches!(error, DidSdkError::ConfigError(_)));
         assert!(
             error.to_string().contains("too large"),
@@ -430,7 +442,7 @@ fn non_unicode_password_env_is_rejected() {
     let config = auto_client_config(dir.path());
     let value = OsString::from_vec(vec![0xff, 0xfe]);
     temp_env::with_var(VC_PASSWORD_ENV, Some(value), || {
-        let error = build_error(&config);
+        let error = vc_store_error(&config);
         assert!(matches!(error, DidSdkError::ConfigError(_)));
         assert!(
             error.to_string().contains("not valid Unicode"),

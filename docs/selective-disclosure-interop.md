@@ -81,7 +81,8 @@ VP-SD-v1
 ```
 
 - `vc_hash`: BLAKE2b-256 **lowercase hex** (64 characters, no `blake2b:` prefix) of the full VC's
-  compact JSON (`serde_json::to_vec` representation, including its proof and `anchor_id` fields
+  compact JSON (`serde_json::to_vec` representation, including its proof, `credentialStatus`
+  (when present) and `anchor_id` fields
   when present);
 - `disclosures_hash`: SHA-256 **lowercase hex** (64 characters) of the canonical JSON of the
   disclosure array. The canonical JSON is compact, sorts object keys recursively, preserves

@@ -9,22 +9,19 @@ use crate::server_request::{
     AuthorizationRequest, RequestHandler, SignatureRequest, VcIssueRequest, VpRequest,
     approve_authorization, approve_signature, approve_vp,
 };
-use crate::vc::VcStore;
+use crate::vc::CredentialStore;
 
 pub(crate) struct SdkCore {
-    pub(crate) vcs: VcStore,
+    pub(crate) credentials: Arc<dyn CredentialStore>,
     pub(crate) handler: StdRwLock<Option<Arc<dyn RequestHandler>>>,
 }
 
 impl SdkCore {
-    pub(crate) fn new(
-        vc_storage_path: std::path::PathBuf,
-        vc_password: Option<secrecy::SecretString>,
-    ) -> Result<Self, DidSdkError> {
-        Ok(Self {
-            vcs: VcStore::new(vc_storage_path, vc_password)?,
+    pub(crate) fn new(credentials: Arc<dyn CredentialStore>) -> Self {
+        Self {
+            credentials,
             handler: StdRwLock::new(None),
-        })
+        }
     }
 
     pub(crate) fn set_handler(&self, handler: Arc<dyn RequestHandler>) {

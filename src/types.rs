@@ -491,10 +491,15 @@ pub struct VerifiableCredential {
     /// 主体声明。
     #[serde(rename = "credentialSubject")]
     pub credential_subject: serde_json::Value,
+    /// 可选的标准 W3C credentialStatus（例如 `anchorId`）。基础验证不解析
+    /// 其中的 anchor/状态；宿主通过 credential-status resolver 处理。
+    #[serde(rename = "credentialStatus", skip_serializing_if = "Option::is_none")]
+    pub credential_status: Option<serde_json::Value>,
     /// proof。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proof: Option<Proof>,
-    /// 本地存储锚点 id。
+    /// 可选的 chain-sdk/profile 链接字段；不是通用钱包键，也不是
+    /// `credentialStatus` 的替代。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub anchor_id: Option<String>,
 }

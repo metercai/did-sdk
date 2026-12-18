@@ -29,6 +29,7 @@ fn fixed_vc() -> VerifiableCredential {
             "_sd_alg": "sha-256-v2",
             "name": "Alice"
         }),
+        credential_status: None,
         proof: Some(Proof {
             type_: "Ed25519Signature2020".into(),
             created: 1_763_000_000,

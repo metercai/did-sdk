@@ -81,13 +81,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .issue_selective_vc(claims, &["name".into(), "email".into()])
         .await?;
     let vc_verification = sdk.verify_vc(&vc).await?;
-    let anchor_id = vc
-        .anchor_id
-        .clone()
-        .ok_or("issued VC is missing anchor_id")?;
-    sdk.store_vc_with_disclosures(vc.clone(), disclosures)
+    let vc_hash = sdk
+        .store_vc_with_disclosures(vc.clone(), disclosures)
         .await?;
-    let disclosable = sdk.list_disclosable_attributes(&anchor_id).await?;
+    let disclosable = sdk.list_disclosable_attributes(&vc_hash).await?;
 
     // Selective disclosure: reveal only `name`; `email` remains hidden.
     let vp = sdk
@@ -108,7 +105,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("keyvault_keys={}", vault_keys.len());
     println!("signature_verified={signature_verified}");
     println!("vc_verified={}", vc_verification.verified);
-    println!("stored_anchor_id={anchor_id}");
+    println!("stored_vc_hash={vc_hash}");
     println!("disclosable_attributes={}", disclosable.join(","));
     println!("vp_verified={}", vp_verification.verified);
     println!("disclosed_claim_count={}", vp_verification.disclosure_count);

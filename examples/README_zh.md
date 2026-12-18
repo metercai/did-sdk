@@ -34,7 +34,7 @@ cargo run --example mini_cli
 
 示例使用临时目录保存 VC 钱包和身份状态文件，进程退出后自动清理。运行结果会打印 Self
 Identity 的 `self_id` / `active_did`、DID 轮换历史数量、KeyVault key 数量、签名与签名校验结果、
-VC 校验结果、存储的 `anchor_id`、可披露属性，以及 VP 校验结果。
+VC 校验结果、存储的 `vc_hash`、可披露属性，以及 VP 校验结果。
 
 相关文档：
 

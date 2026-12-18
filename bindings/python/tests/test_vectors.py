@@ -129,9 +129,8 @@ def test_async_roundtrip():
             )
             assert vc["issuer"] == record["did"]
             assert vc["proof"] is not None
-            anchor_id = vc["anchor_id"]
-            await sdk.store_vc(vc)
-            loaded = await sdk.get_vc(anchor_id)
+            vc_hash = await sdk.store_vc(vc)
+            loaded = await sdk.get_vc(vc_hash)
             assert loaded["id"] == vc["id"]
             assert len(await sdk.list_vcs()) == 1
 
@@ -144,8 +143,8 @@ def test_async_roundtrip():
             )
             assert len(auth) == 64
 
-            await sdk.remove_vc(anchor_id)
-            assert await sdk.get_vc(anchor_id) is None
+            await sdk.remove_vc(vc_hash)
+            assert await sdk.get_vc(vc_hash) is None
 
     asyncio.run(run())
 

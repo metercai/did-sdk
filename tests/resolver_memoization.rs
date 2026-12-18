@@ -64,6 +64,7 @@ async fn repeated_unresolved_issuer_is_memoized_within_one_verification() {
         issuance_date: "2026-01-01T00:00:00Z".into(),
         expiration_date: None,
         credential_subject: json!({"id": holder}),
+        credential_status: None,
         proof: None,
         anchor_id: None,
     };

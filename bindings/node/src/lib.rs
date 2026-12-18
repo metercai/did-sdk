@@ -65,6 +65,8 @@ pub struct JsRequestHandlerEvent {
     pub issuer: Option<String>,
     pub credential_subject: Option<serde_json::Value>,
     pub claims: Option<serde_json::Value>,
+    pub credential_status: Option<serde_json::Value>,
+    pub anchor_id: Option<String>,
 }
 
 struct JsRequestHandler {
@@ -233,6 +235,8 @@ impl RequestHandler for JsRequestHandler {
             disclosures: Some(
                 serde_json::to_value(request.disclosures).unwrap_or(serde_json::Value::Null),
             ),
+            credential_status: request.credential_status.cloned(),
+            anchor_id: request.anchor_id.map(str::to_owned),
             ..Default::default()
         };
         Box::pin(async move {
@@ -504,15 +508,15 @@ impl DidSdk {
     }
 
     #[napi]
-    pub async fn store_vc(&self, vc: serde_json::Value) -> napi::Result<()> {
+    pub async fn store_vc(&self, vc: serde_json::Value) -> napi::Result<String> {
         let vc: VerifiableCredential = serde_json::from_value(vc)
             .map_err(|error| napi::Error::from_reason(format!("InvalidArgument: {error}")))?;
         self.inner.store_vc(vc).await.map_err(to_napi_err)
     }
 
     #[napi]
-    pub async fn get_vc(&self, anchor_id: String) -> napi::Result<Option<serde_json::Value>> {
-        let vc = self.inner.get_vc(&anchor_id).await.map_err(to_napi_err)?;
+    pub async fn get_vc(&self, vc_hash: String) -> napi::Result<Option<serde_json::Value>> {
+        let vc = self.inner.get_vc(&vc_hash).await.map_err(to_napi_err)?;
         vc.map(|vc| to_json(&vc)).transpose()
     }
 
@@ -523,8 +527,8 @@ impl DidSdk {
     }
 
     #[napi]
-    pub async fn remove_vc(&self, anchor_id: String) -> napi::Result<()> {
-        self.inner.remove_vc(&anchor_id).await.map_err(to_napi_err)
+    pub async fn remove_vc(&self, vc_hash: String) -> napi::Result<()> {
+        self.inner.remove_vc(&vc_hash).await.map_err(to_napi_err)
     }
 
     #[napi]
@@ -626,7 +630,7 @@ impl DidSdk {
         &self,
         vc: serde_json::Value,
         disclosures: Vec<serde_json::Value>,
-    ) -> napi::Result<()> {
+    ) -> napi::Result<String> {
         let vc: VerifiableCredential = serde_json::from_value(vc)
             .map_err(|error| napi::Error::from_reason(format!("InvalidArgument: {error}")))?;
         let disclosures: Vec<Disclosure> = disclosures
@@ -645,11 +649,11 @@ impl DidSdk {
     #[napi]
     pub async fn get_vc_with_disclosures(
         &self,
-        anchor_id: String,
+        vc_hash: String,
     ) -> napi::Result<Option<serde_json::Value>> {
         let bundle = self
             .inner
-            .get_vc_with_disclosures(&anchor_id)
+            .get_vc_with_disclosures(&vc_hash)
             .await
             .map_err(to_napi_err)?;
         Ok(bundle
@@ -657,12 +661,9 @@ impl DidSdk {
     }
 
     #[napi]
-    pub async fn list_disclosable_attributes(
-        &self,
-        anchor_id: String,
-    ) -> napi::Result<Vec<String>> {
+    pub async fn list_disclosable_attributes(&self, vc_hash: String) -> napi::Result<Vec<String>> {
         self.inner
-            .list_disclosable_attributes(&anchor_id)
+            .list_disclosable_attributes(&vc_hash)
             .await
             .map_err(to_napi_err)
     }

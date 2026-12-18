@@ -67,6 +67,10 @@ pub struct VcIssueRequest<'a> {
     pub claims: &'a serde_json::Value,
     /// 由选择性声明派生出的 Disclosures。
     pub disclosures: &'a [Disclosure],
+    /// 标准 W3C `credentialStatus`（若存在）。
+    pub credential_status: Option<&'a serde_json::Value>,
+    /// VC 上的 anchor_id profile linkage（若存在）。
+    pub anchor_id: Option<&'a str>,
 }
 
 /// 签名确认响应。

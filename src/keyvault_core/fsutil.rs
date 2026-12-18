@@ -135,6 +135,21 @@ pub(crate) fn acquire_lock(path: &Path, mode: LockMode) -> io::Result<FileLock> 
     }
 }
 
+/// 把阻塞闭包移出 async runtime 工作线程。
+///
+/// 在 Tokio runtime 内通过 `spawn_blocking` 执行；不在 Tokio runtime 内时
+/// 没有 async 工作线程可阻塞，直接在当前线程执行。
+pub(crate) async fn run_blocking<T, F>(f: F) -> Result<T, tokio::task::JoinError>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle.spawn_blocking(f).await,
+        Err(_) => Ok(f()),
+    }
+}
+
 #[cfg(unix)]
 fn open_lock_file(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;

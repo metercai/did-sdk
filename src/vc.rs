@@ -2,19 +2,25 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::keyvault_core::crypto::blake2::blake2b256;
 use crate::keyvault_core::signing_input::{issued_vc_v1, vp_v1};
 use crate::keyvault_core::{KeyVaultError, PasswordSource, resolve_password};
 use argon2::{Algorithm, Argon2, Params, Version};
+use async_trait::async_trait;
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
+use secrecy::SecretString;
 use serde::Serialize;
+use tokio::sync::OnceCell;
 use zeroize::Zeroize;
 
 use crate::storage::atomic_write;
-use crate::{DidSdkError, Disclosure, Proof, VerifiableCredential, VerifiablePresentation};
+use crate::{
+    DidSdkError, Disclosure, Proof, Signature, VerifiableCredential, VerifiablePresentation,
+};
 
 const VC_STORE_MAGIC: &[u8; 4] = b"DVCS";
 const VC_META_MAGIC: &[u8; 4] = b"DVCM";
@@ -31,34 +37,117 @@ const VC_PASSWORD_ENV: &str = "DID_SDK_VC_STORAGE_PASSWORD";
 const INIT_RETRIES: u32 = 50;
 const INIT_RETRY_DELAY: Duration = Duration::from_millis(2);
 
+/// Stored credential bundle loaded from a [`CredentialStore`].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct StoredVc {
-    pub(crate) vc: VerifiableCredential,
+pub struct StoredCredential {
+    /// Signed credential body.
+    pub vc: VerifiableCredential,
+    /// Selective-disclosure values bound to the credential.
     #[serde(default)]
-    pub(crate) disclosures: Vec<Disclosure>,
+    pub disclosures: Vec<Disclosure>,
 }
 
-/// 加密 VC 文件存储。
+/// Service-issued credential request.
+///
+/// The issuer authority and signing key are supplied by the host through
+/// [`CredentialIssuer`]; the optional anchor provider creates a credential
+/// anchor (`IssuedVc`) around the VC without `proof`/`anchor_id`.
+#[derive(Debug, Clone)]
+pub struct ServiceCredentialRequest {
+    /// Credential type (appended after `VerifiableCredential`).
+    pub credential_type: String,
+    /// `credentialSubject` object (typically includes `id`).
+    pub credential_subject: serde_json::Value,
+    /// Attribute names in `credential_subject` that should be moved into `_sd`.
+    pub disclosable: Vec<String>,
+    /// RFC3339 expiration date.
+    pub expiration_date: Option<String>,
+    /// Optional standard W3C `credentialStatus` object/array.
+    pub credential_status: Option<serde_json::Value>,
+}
+
+/// Result of a service-issued credential.
+#[derive(Debug, Clone)]
+pub struct ServiceIssuedCredential {
+    /// Signed VC body.
+    pub credential: VerifiableCredential,
+    /// Selective-disclosure values (empty for a plain VC).
+    pub disclosures: Vec<Disclosure>,
+    /// Credential anchor id when an anchor provider was used.
+    pub anchor_id: Option<String>,
+    /// Anchor payload hash (`blake2b:...`) when an anchor provider was used.
+    pub anchor_payload_hash: Option<String>,
+}
+
+/// Host issuer signer for service-issued credentials.
+///
+/// did-sdk owns VC body construction, SD hashing and proof mechanics; the host
+/// supplies issuer authority, key custody and signing. The signer must produce
+/// an Ed25519 signature over the did-sdk credential signing input.
+#[async_trait]
+pub trait CredentialIssuer: Send + Sync {
+    /// Issuer DID embedded in the VC.
+    fn issuer_did(&self) -> &str;
+
+    /// Verification method embedded in `proof.verificationMethod`.
+    fn verification_method(&self) -> String {
+        format!("{}#key-1", self.issuer_did())
+    }
+
+    /// Sign the credential signing input.
+    async fn sign_credential(&self, signing_input: &[u8]) -> Result<Signature, DidSdkError>;
+}
+
+/// Host credential-anchor provider used by service issuance.
+#[async_trait]
+pub trait CredentialAnchorProvider: Send + Sync {
+    /// Create an anchor for the supplied `blake2b:` payload hash and return its
+    /// anchor id. Host policy owns the anchor type and validity.
+    async fn create_anchor(&self, payload_hash: &str) -> Result<String, DidSdkError>;
+}
+
+/// Host-resolved credential status. The base never performs anchor/status
+/// lookups; a host supplies a [`CredentialStatusResolver`] when it wants to
+/// evaluate `credentialStatus` or an external anchor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialStatus {
+    /// The host considers the credential currently valid.
+    Valid,
+    /// The host considers the credential revoked.
+    Revoked,
+    /// The host cannot determine status (for example chain unavailable).
+    Unknown,
+}
+
+/// Host credential-status/anchor resolver.
+///
+/// The resolver is an authority extension, not part of did-sdk proof
+/// verification. It must surface transport/storage failures rather than
+/// reporting a valid credential.
+#[async_trait]
+pub trait CredentialStatusResolver: Send + Sync {
+    /// Resolve the status of `vc` (for example `credentialStatus.anchorId`).
+    async fn resolve(&self, vc: &VerifiableCredential) -> Result<CredentialStatus, DidSdkError>;
+}
+
+/// 已解锁的本地加密 VC 文件存储。
 ///
 /// 每个 VC 文件格式：`DVCS | version | nonce(12) | ciphertext | tag(16)`。
 /// 密钥由 `DID_SDK_VC_STORAGE_PASSWORD` 或 `.vc_password`（自动生成，0600）
 /// 经 Argon2id + `.vc_meta` salt 派生；密钥只驻留内存。
-pub(crate) struct VcStore {
+struct UnlockedVcStore {
     root: PathBuf,
     key: [u8; 32],
 }
 
-impl Drop for VcStore {
+impl Drop for UnlockedVcStore {
     fn drop(&mut self) {
         self.key.zeroize();
     }
 }
 
-impl VcStore {
-    pub(crate) fn new(
-        root: PathBuf,
-        password: Option<secrecy::SecretString>,
-    ) -> Result<Self, DidSdkError> {
+impl UnlockedVcStore {
+    fn open(root: PathBuf, password: Option<SecretString>) -> Result<Self, DidSdkError> {
         std::fs::create_dir_all(&root)
             .map_err(|error| DidSdkError::BackendUnavailable(format!("create VC dir: {error}")))?;
         let password = match password {
@@ -83,11 +172,8 @@ impl VcStore {
         Ok(Self { root, key })
     }
 
-    fn path_for(&self, anchor_id: &str) -> PathBuf {
-        self.root.join(format!(
-            "{}.json",
-            hex::encode(blake2b256(anchor_id.as_bytes()))
-        ))
+    fn path_for(&self, key: &str) -> PathBuf {
+        self.root.join(format!("{key}.json"))
     }
 
     fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>, DidSdkError> {
@@ -139,78 +225,38 @@ impl VcStore {
         Ok(ciphertext)
     }
 
-    fn load_bundle(&self, path: &Path, anchor_id: &str) -> Result<StoredVc, DidSdkError> {
+    fn load_bundle(&self, path: &Path, key: &str) -> Result<StoredCredential, DidSdkError> {
         let raw = std::fs::read(path).map_err(|error| {
             DidSdkError::BackendUnavailable(format!("read {}: {error}", path.display()))
         })?;
         let plaintext = self.decrypt(&raw)?;
         let bundle = parse_bundle(&plaintext, path)?;
-        if bundle.vc.anchor_id.as_deref() != Some(anchor_id) {
+        if vc_hash(&bundle.vc)? != key {
             return Err(DidSdkError::InvalidArgument(format!(
-                "VC anchor_id mismatch for {anchor_id}"
+                "VC content hash does not match file {}",
+                path.display()
             )));
         }
         Ok(bundle)
     }
 
-    pub(crate) fn put_bundle(
-        &self,
-        vc: &VerifiableCredential,
-        disclosures: &[Disclosure],
-    ) -> Result<(), DidSdkError> {
-        let anchor_id = vc
-            .anchor_id
-            .as_deref()
-            .ok_or_else(|| DidSdkError::InvalidArgument("VC is missing anchor_id".into()))?;
-        let bundle = StoredVc {
-            vc: vc.clone(),
-            disclosures: disclosures.to_vec(),
-        };
-        let json = serde_json::to_vec(&bundle)
+    fn put(&self, key: &str, credential: &StoredCredential) -> Result<(), DidSdkError> {
+        let json = serde_json::to_vec(credential)
             .map_err(|error| DidSdkError::InvalidArgument(format!("serialize VC: {error}")))?;
         let encrypted = self.encrypt(&json)?;
-        atomic_write(&self.path_for(anchor_id), &encrypted)
+        atomic_write(&self.path_for(key), &encrypted)
             .map_err(|error| DidSdkError::BackendUnavailable(format!("write VC: {error}")))
     }
 
-    pub(crate) fn put(&self, vc: &VerifiableCredential) -> Result<(), DidSdkError> {
-        if let Some(anchor_id) = vc.anchor_id.as_deref() {
-            if let Some(existing) = self.get_bundle(anchor_id)? {
-                if existing.vc == *vc {
-                    return self.put_bundle(vc, &existing.disclosures);
-                }
-                if !existing.disclosures.is_empty() {
-                    return Err(DidSdkError::InvalidArgument(
-                        "VC already stored with disclosures; re-store it with store_vc_with_disclosures or remove it first"
-                            .into(),
-                    ));
-                }
-            }
-        }
-        self.put_bundle(vc, &[])
-    }
-
-    pub(crate) fn get(&self, anchor_id: &str) -> Result<Option<VerifiableCredential>, DidSdkError> {
-        Ok(self.get_bundle(anchor_id)?.map(|bundle| bundle.vc))
-    }
-
-    pub(crate) fn get_bundle(&self, anchor_id: &str) -> Result<Option<StoredVc>, DidSdkError> {
-        let path = self.path_for(anchor_id);
+    fn get(&self, key: &str) -> Result<Option<StoredCredential>, DidSdkError> {
+        let path = self.path_for(key);
         if !path.exists() {
             return Ok(None);
         }
-        self.load_bundle(&path, anchor_id).map(Some)
+        self.load_bundle(&path, key).map(Some)
     }
 
-    pub(crate) fn list(&self) -> Result<Vec<VerifiableCredential>, DidSdkError> {
-        Ok(self
-            .list_bundles()?
-            .into_iter()
-            .map(|bundle| bundle.vc)
-            .collect())
-    }
-
-    pub(crate) fn list_bundles(&self) -> Result<Vec<StoredVc>, DidSdkError> {
+    fn list(&self) -> Result<Vec<StoredCredential>, DidSdkError> {
         let mut out = Vec::new();
         let entries = match std::fs::read_dir(&self.root) {
             Ok(entries) => entries,
@@ -228,6 +274,16 @@ impl VcStore {
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
                 continue;
             }
+            let key = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .ok_or_else(|| {
+                    DidSdkError::InvalidArgument(format!(
+                        "VC file has invalid name: {}",
+                        path.display()
+                    ))
+                })?;
+            validate_credential_key(key)?;
             let raw = std::fs::read(&path).map_err(|error| {
                 DidSdkError::BackendUnavailable(format!("read {}: {error}", path.display()))
             })?;
@@ -235,12 +291,9 @@ impl VcStore {
                 DidSdkError::InvalidArgument(format!("decrypt VC {}: {error}", path.display()))
             })?;
             let bundle = parse_bundle(&plaintext, &path)?;
-            let anchor_id = bundle.vc.anchor_id.as_deref().ok_or_else(|| {
-                DidSdkError::InvalidArgument(format!("VC {} has no anchor_id", path.display()))
-            })?;
-            if self.path_for(anchor_id) != path {
+            if vc_hash(&bundle.vc)? != key {
                 return Err(DidSdkError::InvalidArgument(format!(
-                    "VC anchor_id does not match file {}",
+                    "VC content hash does not match file {}",
                     path.display()
                 )));
             }
@@ -250,12 +303,12 @@ impl VcStore {
         Ok(out)
     }
 
-    pub(crate) fn remove(&self, anchor_id: &str) -> Result<(), DidSdkError> {
-        let path = self.path_for(anchor_id);
+    fn remove(&self, key: &str) -> Result<(), DidSdkError> {
+        let path = self.path_for(key);
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Err(DidSdkError::VcNotFound(anchor_id.to_string()))
+                Err(DidSdkError::VcNotFound(key.to_string()))
             }
             Err(error) => Err(DidSdkError::BackendUnavailable(format!(
                 "remove VC: {error}"
@@ -264,17 +317,145 @@ impl VcStore {
     }
 }
 
-fn parse_bundle(bytes: &[u8], path: &Path) -> Result<StoredVc, DidSdkError> {
-    if let Ok(bundle) = serde_json::from_slice::<StoredVc>(bytes) {
+fn parse_bundle(bytes: &[u8], path: &Path) -> Result<StoredCredential, DidSdkError> {
+    if let Ok(bundle) = serde_json::from_slice::<StoredCredential>(bytes) {
         return Ok(bundle);
     }
     let vc: VerifiableCredential = serde_json::from_slice(bytes).map_err(|error| {
         DidSdkError::InvalidArgument(format!("parse VC {}: {error}", path.display()))
     })?;
-    Ok(StoredVc {
+    Ok(StoredCredential {
         vc,
         disclosures: Vec::new(),
     })
+}
+
+/// Host-injectable credential storage port.
+///
+/// `key` is the canonical content hash (`vc_hash`) of the stored credential;
+/// it is independent from `anchor_id` and `credentialStatus.anchorId`.
+#[async_trait]
+pub trait CredentialStore: Send + Sync {
+    /// Store one credential bundle under its content key.
+    async fn put(&self, key: &str, credential: &StoredCredential) -> Result<(), DidSdkError>;
+    /// Retrieve a credential bundle by content key.
+    async fn get(&self, key: &str) -> Result<Option<StoredCredential>, DidSdkError>;
+    /// List all stored bundles.
+    async fn list(&self) -> Result<Vec<StoredCredential>, DidSdkError>;
+    /// Remove the bundle under `key`.
+    async fn remove(&self, key: &str) -> Result<(), DidSdkError>;
+}
+
+/// Built-in local encrypted file credential store.
+///
+/// This is the only `CredentialStore` implementation shipped by did-sdk. It is
+/// intended for clients/SDKs using a single-host local directory. Password/salt
+/// initialization and Argon2id are lazy: constructing this store or `DidSdk`
+/// performs no VC-related filesystem work.
+pub struct FileCredentialStore {
+    root: PathBuf,
+    password: Option<SecretString>,
+    unlocked: OnceCell<Arc<UnlockedVcStore>>,
+}
+
+impl FileCredentialStore {
+    /// Create a lazy local file store rooted at `root`.
+    pub fn new(root: PathBuf, password: Option<SecretString>) -> Self {
+        Self {
+            root,
+            password,
+            unlocked: OnceCell::new(),
+        }
+    }
+
+    /// Configured local directory.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    async fn unlocked(&self) -> Result<Arc<UnlockedVcStore>, DidSdkError> {
+        let root = self.root.clone();
+        let password = self.password.clone();
+        let store = self
+            .unlocked
+            .get_or_try_init(|| async move {
+                let unlocked =
+                    tokio::task::spawn_blocking(move || UnlockedVcStore::open(root, password))
+                        .await
+                        .map_err(|error| {
+                            DidSdkError::BackendUnavailable(format!(
+                                "VC store worker failed: {error}"
+                            ))
+                        })??;
+                Ok::<_, DidSdkError>(Arc::new(unlocked))
+            })
+            .await?;
+        Ok(store.clone())
+    }
+}
+
+fn validate_credential_key(key: &str) -> Result<(), DidSdkError> {
+    if key.len() != 64
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(DidSdkError::InvalidArgument(
+            "credential key must be 64 lowercase hex characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl CredentialStore for FileCredentialStore {
+    async fn put(&self, key: &str, credential: &StoredCredential) -> Result<(), DidSdkError> {
+        validate_credential_key(key)?;
+        if vc_hash(&credential.vc)? != key {
+            return Err(DidSdkError::InvalidArgument(
+                "credential content hash does not match storage key".into(),
+            ));
+        }
+        let store = self.unlocked().await?;
+        let key = key.to_owned();
+        let credential = credential.clone();
+        tokio::task::spawn_blocking(move || store.put(&key, &credential))
+            .await
+            .map_err(|error| {
+                DidSdkError::BackendUnavailable(format!("VC store worker failed: {error}"))
+            })?
+    }
+
+    async fn get(&self, key: &str) -> Result<Option<StoredCredential>, DidSdkError> {
+        validate_credential_key(key)?;
+        let store = self.unlocked().await?;
+        let key = key.to_owned();
+        tokio::task::spawn_blocking(move || store.get(&key))
+            .await
+            .map_err(|error| {
+                DidSdkError::BackendUnavailable(format!("VC store worker failed: {error}"))
+            })?
+    }
+
+    async fn list(&self) -> Result<Vec<StoredCredential>, DidSdkError> {
+        let store = self.unlocked().await?;
+        tokio::task::spawn_blocking(move || store.list())
+            .await
+            .map_err(|error| {
+                DidSdkError::BackendUnavailable(format!("VC store worker failed: {error}"))
+            })?
+    }
+
+    async fn remove(&self, key: &str) -> Result<(), DidSdkError> {
+        validate_credential_key(key)?;
+        let store = self.unlocked().await?;
+        let key = key.to_owned();
+        tokio::task::spawn_blocking(move || store.remove(&key))
+            .await
+            .map_err(|error| {
+                DidSdkError::BackendUnavailable(format!("VC store worker failed: {error}"))
+            })?
+    }
 }
 
 fn has_existing_vc_files(root: &Path) -> Result<bool, DidSdkError> {
@@ -651,7 +832,6 @@ pub(crate) fn build_vc(
     claims: serde_json::Value,
     proof: Option<Proof>,
 ) -> Result<VerifiableCredential, DidSdkError> {
-    let now = now_ts();
     let subject = claims
         .get("credentialSubject")
         .cloned()
@@ -671,29 +851,46 @@ pub(crate) fn build_vc(
     if types.len() == 1 {
         types.push("SelfAssertedCredential".into());
     }
+    build_vc_with_fields(issuer, types, subject, None, None, proof, true)
+}
+
+/// 构造由宿主 issuer 签发的 VC（不含 proof，可附带 credentialStatus /
+/// expirationDate）。`derive_anchor_id` 为真时保持自签 VC 的 profile linkage；
+/// 服务签发路径由 credential anchor provider 决定是否设置 anchor_id。
+pub(crate) fn build_vc_with_fields(
+    issuer: &str,
+    types: Vec<String>,
+    subject: serde_json::Value,
+    expiration_date: Option<String>,
+    credential_status: Option<serde_json::Value>,
+    proof: Option<Proof>,
+    derive_anchor_id: bool,
+) -> Result<VerifiableCredential, DidSdkError> {
+    let now = now_ts();
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce)
         .map_err(|error| DidSdkError::SigningFailed(format!("entropy unavailable: {error}")))?;
     let id_seed = format!(
         "{issuer}:{now}:{}:{}",
         hex::encode(nonce),
-        serde_json::to_string(&claims).unwrap_or_default()
+        serde_json::to_string(&subject).unwrap_or_default()
     );
     let id = format!(
         "urn:did-sdk:vc:{}",
         hex::encode(blake2b256(id_seed.as_bytes()))
     );
-    let anchor_id = hex::encode(blake2b256(id.as_bytes()));
+    let anchor_id = derive_anchor_id.then(|| hex::encode(blake2b256(id.as_bytes())));
     Ok(VerifiableCredential {
         context: vec!["https://www.w3.org/ns/credentials/v2".into()],
         id,
         types,
         issuer: issuer.to_string(),
         issuance_date: rfc3339_utc(now),
-        expiration_date: None,
+        expiration_date,
         credential_subject: subject,
+        credential_status,
         proof,
-        anchor_id: Some(anchor_id),
+        anchor_id,
     })
 }
 
@@ -743,6 +940,8 @@ struct VcWithoutProof<'a> {
     expiration_date: Option<&'a str>,
     #[serde(rename = "credentialSubject")]
     credential_subject: &'a serde_json::Value,
+    #[serde(rename = "credentialStatus", skip_serializing_if = "Option::is_none")]
+    credential_status: Option<&'a serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     anchor_id: Option<&'a str>,
 }
@@ -759,6 +958,7 @@ fn serialize_vc_without_proof(
         issuance_date: &vc.issuance_date,
         expiration_date: vc.expiration_date.as_deref(),
         credential_subject: &vc.credential_subject,
+        credential_status: vc.credential_status.as_ref(),
         anchor_id: if include_anchor_id {
             vc.anchor_id.as_deref()
         } else {
@@ -787,10 +987,20 @@ pub(crate) fn vc_signing_input(vc: &VerifiableCredential) -> Result<Vec<u8>, Did
 
 /// 构造 Proof。
 pub(crate) fn proof_for(did: &str, created: u64, signature: &[u8]) -> Proof {
+    proof_for_method(did, &format!("{did}#key-1"), created, signature)
+}
+
+/// 使用显式 verification method 构造 proof；服务签发路径可由宿主指定。
+pub(crate) fn proof_for_method(
+    _did: &str,
+    verification_method: &str,
+    created: u64,
+    signature: &[u8],
+) -> Proof {
     Proof {
         type_: "Ed25519Signature2020".into(),
         created,
-        verification_method: format!("{did}#key-1"),
+        verification_method: verification_method.to_string(),
         jws: bs58::encode(signature).into_string(),
     }
 }

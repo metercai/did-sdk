@@ -136,10 +136,10 @@ describe("SDK roundtrip", () => {
     expect(issued.vc.credentialSubject._sd_alg).toBe("sha-256-v2");
     expect(issued.vc.credentialSubject.name).toBeUndefined();
     expect(issued.disclosures.length).toBe(3);
-    await sdk.storeVcWithDisclosures(issued.vc, issued.disclosures);
-    const bundle = await sdk.getVcWithDisclosures(issued.vc.anchor_id);
+    const vcHash = await sdk.storeVcWithDisclosures(issued.vc, issued.disclosures);
+    const bundle = await sdk.getVcWithDisclosures(vcHash);
     expect(bundle.disclosures.length).toBe(3);
-    expect(await sdk.listDisclosableAttributes(issued.vc.anchor_id)).toEqual([
+    expect(await sdk.listDisclosableAttributes(vcHash)).toEqual([
       "birthday",
       "gender",
       "name",
@@ -191,8 +191,8 @@ describe("SDK roundtrip", () => {
     });
     expect(vc.issuer).toBe(record.did);
     expect(vc.proof).toBeTruthy();
-    await sdk.storeVc(vc);
-    expect((await sdk.getVc(vc.anchor_id))?.id).toBe(vc.id);
+    const vcHash = await sdk.storeVc(vc);
+    expect((await sdk.getVc(vcHash))?.id).toBe(vc.id);
     expect((await sdk.listVcs()).length).toBe(1);
 
     const vp = await sdk.buildVp([vc], "challenge-1", "example.com");
@@ -207,8 +207,8 @@ describe("SDK roundtrip", () => {
     );
     expect(authorization.length).toBe(64);
 
-    await sdk.removeVc(vc.anchor_id);
-    expect(await sdk.getVc(vc.anchor_id)).toBeNull();
+    await sdk.removeVc(vcHash);
+    expect(await sdk.getVc(vcHash)).toBeNull();
   });
 
   test("invalid VC maps to InvalidArgument", async () => {

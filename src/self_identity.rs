@@ -14,6 +14,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::core::map_vault_err;
 use crate::error::DidSdkError;
+use crate::keyvault_core::fsutil::run_blocking;
 use crate::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault, KeyVaultError, PublicKey};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
@@ -202,7 +203,7 @@ impl SelfIdentityStateStore for MemorySelfIdentityStateStore {
 /// 文件状态存储；写入使用 0600 原子写。
 pub struct FileSelfIdentityStateStore {
     path: PathBuf,
-    lock: StdMutex<()>,
+    lock: Arc<StdMutex<()>>,
 }
 
 impl FileSelfIdentityStateStore {
@@ -210,7 +211,7 @@ impl FileSelfIdentityStateStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
-            lock: StdMutex::new(()),
+            lock: Arc::new(StdMutex::new(())),
         }
     }
 
@@ -223,60 +224,90 @@ impl FileSelfIdentityStateStore {
 #[async_trait]
 impl SelfIdentityStateStore for FileSelfIdentityStateStore {
     async fn load(&self) -> Result<Option<Vec<u8>>, DidSdkError> {
-        match std::fs::read(&self.path) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(DidSdkError::BackendUnavailable(format!(
-                "read self identity state {}: {error}",
-                self.path.display()
-            ))),
-        }
+        let path = self.path.clone();
+        let display_path = self.path.clone();
+        run_blocking(move || read_identity_state_file(&path))
+            .await
+            .map_err(|error| {
+                DidSdkError::BackendUnavailable(format!(
+                    "read self identity state {}: blocking task failed: {error}",
+                    display_path.display()
+                ))
+            })?
     }
 
     async fn save(&self, expected_revision: u64, state: &[u8]) -> Result<(), DidSdkError> {
-        let _guard = self
-            .lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let lock_path = self.path.with_file_name(format!(
-            "{}.lock",
-            self.path.file_name().unwrap_or_default().to_string_lossy()
-        ));
-        let _os_lock = crate::keyvault_core::fsutil::acquire_lock(
-            &lock_path,
-            crate::keyvault_core::fsutil::LockMode::Exclusive,
-        )
-        .map_err(|error| {
-            DidSdkError::BackendUnavailable(format!(
-                "lock self identity state {}: {error}",
-                self.path.display()
-            ))
-        })?;
-        let current = match std::fs::read(&self.path) {
-            Ok(bytes) => state_revision(&bytes)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(error) => {
-                return Err(DidSdkError::BackendUnavailable(format!(
-                    "read self identity state {}: {error}",
-                    self.path.display()
-                )));
-            }
-        };
-        if current != expected_revision {
-            return Err(DidSdkError::SelfIdentityStateConflict);
-        }
-        if state_revision(state)? != expected_revision + 1 {
-            return Err(DidSdkError::InvalidArgument(
-                "self identity state revision must increment by one".into(),
-            ));
-        }
-        crate::storage::atomic_write(&self.path, state).map_err(|error| {
-            DidSdkError::BackendUnavailable(format!(
-                "write self identity state {}: {error}",
-                self.path.display()
-            ))
-        })
+        let path = self.path.clone();
+        let display_path = self.path.clone();
+        let lock = Arc::clone(&self.lock);
+        let state = state.to_vec();
+        run_blocking(move || save_identity_state_file(&path, &lock, expected_revision, &state))
+            .await
+            .map_err(|error| {
+                DidSdkError::BackendUnavailable(format!(
+                    "write self identity state {}: blocking task failed: {error}",
+                    display_path.display()
+                ))
+            })?
     }
+}
+
+fn read_identity_state_file(path: &std::path::Path) -> Result<Option<Vec<u8>>, DidSdkError> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(DidSdkError::BackendUnavailable(format!(
+            "read self identity state {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn save_identity_state_file(
+    path: &std::path::Path,
+    lock: &StdMutex<()>,
+    expected_revision: u64,
+    state: &[u8],
+) -> Result<(), DidSdkError> {
+    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let lock_path = path.with_file_name(format!(
+        "{}.lock",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    let _os_lock = crate::keyvault_core::fsutil::acquire_lock(
+        &lock_path,
+        crate::keyvault_core::fsutil::LockMode::Exclusive,
+    )
+    .map_err(|error| {
+        DidSdkError::BackendUnavailable(format!(
+            "lock self identity state {}: {error}",
+            path.display()
+        ))
+    })?;
+    let current = match std::fs::read(path) {
+        Ok(bytes) => state_revision(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => {
+            return Err(DidSdkError::BackendUnavailable(format!(
+                "read self identity state {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    if current != expected_revision {
+        return Err(DidSdkError::SelfIdentityStateConflict);
+    }
+    if state_revision(state)? != expected_revision + 1 {
+        return Err(DidSdkError::InvalidArgument(
+            "self identity state revision must increment by one".into(),
+        ));
+    }
+    crate::storage::atomic_write(path, state).map_err(|error| {
+        DidSdkError::BackendUnavailable(format!(
+            "write self identity state {}: {error}",
+            path.display()
+        ))
+    })
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -725,7 +756,12 @@ impl SelfIdentityManager {
         if self.refresh_is_fresh() {
             return Ok(());
         }
-        self.refresh_from_vault_always().await
+        let _guard = self.mutations.lock().await;
+        // 等待 mutations 锁期间可能已有其他任务完成刷新，避免重复全量 reconcile。
+        if self.refresh_is_fresh() {
+            return Ok(());
+        }
+        self.reconciled_state_locked().await.map(|_| ())
     }
 
     async fn refresh_from_vault_always(&self) -> Result<(), DidSdkError> {

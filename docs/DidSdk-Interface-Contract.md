@@ -11,6 +11,25 @@
 | Normative | This document is the single source of truth for the DidSdk contract. |
 | Companion contracts | [Selective Disclosure Interoperability Contract](selective-disclosure-interop.md) |
 
+> **2026-12-19 credential-layer consensus (0.5.0 target).** `did-sdk` owns the credential
+> mechanics and the local credential store; service-issued W3C VCs (for example AIMail's
+> `EmailBindingVC`) are a first-class credential profile. Credential persistence and
+> credential-status resolution are host-injectable extension points, analogous to `KeyVault`
+> and `DidResolver`. The base ships only a local encrypted file credential store; chain, anchor,
+> server-database and network stores remain host responsibilities. The 0.5.0 pre-release
+> implements content-hash credential keys, `CredentialStore`/`FileCredentialStore`,
+> `credentialStatus`, and the service-issued VC API described in §5.5; the final 0.5.0 tag waits
+> for the cross-repo closure described in the upgrade plan.
+
+> **2026-12-19 production-storage and SD-issuance consensus.** Production may use the built-in
+> `FileKeystore` and `FileSelfIdentityStateStore` inside their local-file trust boundaries
+> (0600 files, directory access control and backup control). The 0.5.0 pre-release includes
+> H09/O(N)/async hardening; MAC/authentication for the file state store is explicitly not part
+> of 0.5.0.
+> All selective-disclosure and service-issued VC body construction, SD hashing and issuer proof
+> mechanics are did-sdk responsibilities; chain-sdk delegates to did-sdk and supplies issuer
+> signer, anchor and credential-status orchestration.
+
 ---
 
 ## 1. Position
@@ -37,6 +56,10 @@ credential → presentation → verification**, with Self Identity applying the 
 service process's own startup identity. There is no second identity stack, no alternate key store
 and no hidden backend behind these steps.
 
+The same credential mechanics are used when a host delivers a service-issued W3C VC (for
+example, AIMail's `EmailBindingVC`). The host owns issuer authority, fact semantics and anchor
+status; `did-sdk` owns the credential body, proof, wallet and verification machinery.
+
 ### 1.2 Responsibilities and boundaries
 
 `did-sdk` owns:
@@ -53,15 +76,32 @@ and no hidden backend behind these steps.
   declarations computed over the canonical signing inputs.
 - **Process identity bootstrap**: the Self Identity lifecycle as the first application of the
   base contract.
+- **Credential storage port**: a `CredentialStore` extension point analogous to `KeyVault`,
+  with a local encrypted file implementation in the base and no chain/database implementation.
+- **Credential status references**: preserve W3C `credentialStatus` and host-supplied
+  credential profiles; the base does not resolve anchors or credential status by itself.
+- **Credential profiles and SD issuance**: W3C VC construction, selective disclosure, SD hashing
+  and issuer proof mechanics for self-asserted, selective and service-issued credentials.
+  Issuer authority and issuer-key custody are supplied by the host; all SD/service-issued VC
+  issuance, including chain-sdk's, uses this layer.
 
 `did-sdk` does not own:
 
 - **Key storage internals**: private keys live in the host `KeyVault`; the bundled `FileKeystore`
-  is a proof-of-concept implementation, not a production HSM.
+  is a local encrypted file store whose supported production boundary is a single host under
+  local-file trust; it is not an HSM, a multi-host store or a database. The 0.5.0 pre-release
+  includes H09 hardening for production use of the built-in file store; hosts requiring HA/KMS
+  inject a host `KeyVault`.
 - **Chain or network access**: no chain queries, anchor records, participants, governance,
   extrinsics or chain-account keys.
+- **Anchor/credential-status resolution**: no chain lookup, anchor-record resolution, revocation
+  lookup or issuer-authority policy. These are host/provider responsibilities supplied through
+  the credential extension points.
 - **Service authority**: no service registry, role model, delegation authority or service
   credential semantics. Such semantics belong to the provider or higher layer that supplies them.
+- **Credential-storage backends other than local files**: the base does not implement chain,
+  network or server-database credential stores. A host that needs one injects its own
+  `CredentialStore`.
 - **Built-in non-native DID methods**: remote methods are available only through the injected
   `DidResolver` extension point.
 - **Protocol payloads**: mail bytes and protocol-specific signature headers are not part of this
@@ -78,6 +118,8 @@ and no hidden backend behind these steps.
 | **Explicit signer** | A process may hold multiple local DIDs. Signing can select a DID explicitly; a mismatched DID/key pair is rejected. |
 | **User consent** | Signing, VC issuance, VP presentation and authorization requests pass through the installed `RequestHandler` with structured requests containing the actual signed or approved data. Rejection is always `DidSdkError::UserRejected`. If no handler is installed, the operation fails closed with `DidSdkError::ConfirmationUnavailable`; approval is never assumed. |
 | **Complete wallet** | A VC can be issued, held encrypted, listed, presented and verified by the base SDK; selective credentials carry their disclosures in the same encrypted envelope. |
+| **Credential-storage extension** | The VC wallet is backed by a `CredentialStore` port. The base provides only a local encrypted file store suitable for clients/SDKs; a host may inject another store without changing credential semantics. |
+| **Credential status separation** | The credential body, its storage identity and its anchor/status reference are distinct. The base preserves `credentialStatus` but never treats an anchor reference as proof that a VC exists or is valid; if a host checks status, it uses a host-supplied resolver. The base itself performs no anchor or status lookup. |
 | **Minimum disclosure** | Only the disclosures requested for a presentation are revealed. Salted hashes bind every revealed claim to the credential. |
 | **Verification semantics** | Verification returns a structured result with a stable `VerificationReason` and, for VPs, per-credential disclosure attribution. The base performs no network fetch, chain query or anchor lookup. |
 | **Stable formats** | Wire, proof and storage formats are normative. Signing inputs and selective-disclosure primitives have one implementation shared with the companion contracts. |
@@ -91,9 +133,11 @@ and no hidden backend behind these steps.
 
 `DidSdk` is a single non-generic struct. It owns:
 
-- a host-provided `KeyVault`, or the built-in `FileKeystore` proof of concept;
+- a host-provided `KeyVault`, or the built-in `FileKeystore` local file store;
 - a local DID/key handle index;
-- encrypted VC wallet storage;
+- VC wallet storage behind a credential-store extension port (the base includes a local encrypted
+  file store);
+- an optional host credential-status/anchor resolver;
 - a user-confirmation handler; confirmation-bearing operations require an installed handler and
   fail closed with `ConfirmationUnavailable` until one is installed;
 - an optional non-native `DidResolver`.
@@ -144,17 +188,23 @@ impl DidSdk {
     pub async fn issue_selective_vc(
         &self, claims: serde_json::Value, disclosable: &[String],
     ) -> Result<(VerifiableCredential, Vec<Disclosure>), DidSdkError>;
-    pub async fn store_vc(&self, vc: VerifiableCredential) -> Result<(), DidSdkError>;
-    pub async fn get_vc(&self, anchor_id: &str)
+    pub async fn issue_service_vc(
+        &self,
+        issuer: Arc<dyn CredentialIssuer>,
+        request: ServiceCredentialRequest,
+        anchor: Option<Arc<dyn CredentialAnchorProvider>>,
+    ) -> Result<ServiceIssuedCredential, DidSdkError>;
+    pub async fn store_vc(&self, vc: VerifiableCredential) -> Result<String, DidSdkError>;
+    pub async fn get_vc(&self, vc_hash: &str)
         -> Result<Option<VerifiableCredential>, DidSdkError>;
     pub async fn list_vcs(&self) -> Result<Vec<VerifiableCredential>, DidSdkError>;
-    pub async fn remove_vc(&self, anchor_id: &str) -> Result<(), DidSdkError>;
+    pub async fn remove_vc(&self, vc_hash: &str) -> Result<(), DidSdkError>;
     pub async fn store_vc_with_disclosures(
         &self, vc: VerifiableCredential, disclosures: Vec<Disclosure>,
-    ) -> Result<(), DidSdkError>;
-    pub async fn get_vc_with_disclosures(&self, anchor_id: &str)
+    ) -> Result<String, DidSdkError>;
+    pub async fn get_vc_with_disclosures(&self, vc_hash: &str)
         -> Result<Option<(VerifiableCredential, Vec<Disclosure>)>, DidSdkError>;
-    pub async fn list_disclosable_attributes(&self, anchor_id: &str)
+    pub async fn list_disclosable_attributes(&self, vc_hash: &str)
         -> Result<Vec<String>, DidSdkError>;
     pub async fn build_vp(
         &self, vcs: Vec<VerifiableCredential>, challenge: &str, domain: &str,
@@ -177,6 +227,12 @@ impl DidSdk {
         &self, vc_hash: &str, delegate_did: &str, delegate_operator: &str, timestamp: u64,
     ) -> Result<DelegationAuthorization, DidSdkError>;
 
+    // host credential status/anchor resolution
+    pub fn set_credential_status_resolver(&self, resolver: Arc<dyn CredentialStatusResolver>);
+    pub async fn check_credential_status(
+        &self, vc: &VerifiableCredential,
+    ) -> Result<Option<CredentialStatus>, DidSdkError>;
+
     // user interaction
     pub fn set_request_handler(&self, handler: Arc<dyn RequestHandler>);
 }
@@ -192,6 +248,13 @@ Contract notes:
   `KeyVault` and because signing the issuer proof requires user confirmation. Issuance uses the
   active DID as issuer. `sign_with_did_key` signs with the active DID; `sign_with_did` signs with
   the named local DID and leaves the active DID unchanged.
+- `issue_service_vc` uses a host `CredentialIssuer` (issuer DID + Ed25519 signer) and optionally
+  a host `CredentialAnchorProvider`. did-sdk builds the VC body, splits selective claims, calls
+  the provider with the anchor payload hash, writes `anchor_id` on success, confirms the final
+  `VcIssueRequest`, and signs the issuer proof. The provider is a host side effect; hosts that
+  reject after anchor creation must clean up or revoke the anchor.
+- VC storage APIs are keyed by the content hash (`vc_hash`, 64 lowercase hex). `store_vc` and
+  `store_vc_with_disclosures` return that key. The old `anchor_id`-keyed lookup is not kept.
 - `resolve_did_key` and `resolve_did_peer` are local operations. `verify_vc` and `verify_vp` may
   use the configured `DidResolver` for non-native issuer/holder DIDs.
 - Every call that needs the user's approval requires an installed `RequestHandler`; without one it
@@ -208,6 +271,15 @@ compatibility shims for the following surfaces:
 - Python and Node handler events carry structured fields in place of the former minimal event
   payload, and Node handler errors and default signing purposes follow §8.3;
 - authorization inputs enforce the DID, hash-form and SS58 validation described in §7.2 and §7.3.
+- VC storage is keyed by the content hash (`vc_hash`), not `anchor_id`; `store_vc` and
+  `store_vc_with_disclosures` return that key, and the former `anchor_id`-keyed accessors are
+  removed;
+- `VerifiableCredential` carries optional standard `credentialStatus`; `VcIssueRequest` adds
+  `credential_status` and `anchor_id`, and the Python/Node handler events include the
+  corresponding fields;
+- credential storage and service-issued VC issuance use the extension APIs in §5.5
+  (`CredentialStore`, `CredentialIssuer`, `CredentialAnchorProvider`,
+  `CredentialStatusResolver`).
 
 ### 2.3 Data types
 
@@ -225,14 +297,23 @@ compatibility shims for the following surfaces:
 | `PeerNumalgo` | `Zero`, `One`, `Two`. |
 | `DidDocument` | W3C subset: `id`, `also_known_as`, `verification_method`, `authentication`, `assertion_method`, `service`. |
 | `Proof` | `type_`, `created` (advisory and not validated), `verification_method`, `jws` (base58btc proof-of-concept encoding). |
-| `VerifiableCredential` | W3C credential fields, `credentialSubject: serde_json::Value`, optional `proof`, optional `anchor_id`. |
+| `VerifiableCredential` | W3C credential fields, custom `credentialSubject`, optional `proof`, optional standard `credentialStatus`. The optional top-level `anchor_id` is a chain-sdk profile linkage, not the portable credential's identity and not a substitute for `credentialStatus`. |
 | `VerifiablePresentation` | W3C presentation fields, `holder`, `verifiableCredential`, `challenge`, `domain`, optional `disclosures`, optional `proof`. |
 | `Disclosure` | `salt` (canonical unpadded base64url of exactly 16 bytes), `name`, `value: serde_json::Value`. |
 | `SelectiveVpRequest` | `credential: VerifiableCredential`, `disclose: Vec<String>`. |
+| `StoredCredential` | `vc: VerifiableCredential`, `disclosures: Vec<Disclosure>`; the persisted bundle. |
+| `CredentialStore` | Host-injectable async port: `put(key, &StoredCredential)`, `get(key)`, `list()`, `remove(key)`; keys are 64 lowercase hex content hashes. |
+| `FileCredentialStore` | Built-in lazy local encrypted file implementation of `CredentialStore`; the only implementation shipped by the base. |
+| `CredentialIssuer` | Host issuer for service-issued VCs: `issuer_did()`, `verification_method()` (default `<issuer>#key-1`), `sign_credential(signing_input)`. |
+| `CredentialAnchorProvider` | Host anchor side effect for service-issued VC credential anchors: `create_anchor(payload_hash)` returns the anchor id. |
+| `CredentialStatus` | Host status result: `Valid`, `Revoked`, `Unknown`. |
+| `CredentialStatusResolver` | Host async extension `resolve(&VerifiableCredential) -> Result<CredentialStatus, DidSdkError>`; never invoked by base proof verification. |
+| `ServiceCredentialRequest` | `credential_type`, `credential_subject`, `disclosable: Vec<String>`, `expiration_date`, `credential_status`. |
+| `ServiceIssuedCredential` | `credential`, `disclosures`, `anchor_id: Option<String>`, `anchor_payload_hash: Option<String>`. |
 | `SignatureRequest` | `signer_did`, `purpose`, `payload_summary`, `message_digest`, `message_len`, `requestor`; semantics in §2.5. |
 | `VpRequest` | `holder`, `challenge`, `domain`, `credential_types`, `credentials`, `disclosures`; semantics in §2.5. |
 | `AuthorizationRequest` | `fields`, `purpose`, `requestor`, `values`; semantics in §2.5. |
-| `VcIssueRequest` | `issuer`, `credential_types`, `credential_subject`, `claims`, `disclosures`; semantics in §2.5. |
+| `VcIssueRequest` | `issuer`, `credential_types`, `credential_subject`, `claims`, `disclosures`, `credential_status`, `anchor_id`; semantics in §2.5. |
 | `VerificationReason` | Stable snake_case enum: `issuer_unresolved`, `holder_unresolved`, `verification_method_invalid`, `proof_missing`, `proof_type_unsupported`, `proof_encoding_invalid`, `proof_invalid`, `expired`, `expiration_date_invalid`, `issuance_date_invalid`, `not_yet_valid`, `challenge_mismatch`, `credential_invalid`. |
 | `VcVerificationResult` | `verified`, `issuer_resolved`, `issuer_registered`, `reason: Option<VerificationReason>`. |
 | `VpVerificationResult` | `verified`, `holder_resolved`, `credentials`, `credential_disclosures: Vec<Vec<Disclosure>>`, `disclosure_count`, `reason: Option<VerificationReason>`. |
@@ -301,6 +382,8 @@ pub struct VcIssueRequest<'a> {
     pub credential_subject: &'a serde_json::Value,
     pub claims: &'a serde_json::Value,
     pub disclosures: &'a [Disclosure],
+    pub credential_status: Option<&'a serde_json::Value>,
+    pub anchor_id: Option<&'a str>,
 }
 
 #[async_trait]
@@ -338,7 +421,11 @@ Request fields:
   commitments and excluding selectively disclosed plaintext), the original caller `claims` before
   selective splitting, and the derived `disclosures`. For a plain VC, `disclosures` is empty. The
   handler can therefore see both the hidden attribute values in `disclosures` and the resulting
-  subject commitment. The issuer proof is signed only after `on_vc_issue` approves.
+  subject commitment. `credential_status` is the standard W3C status object/array when present;
+  `anchor_id` is the chain-sdk/profile linkage after a credential-anchor provider has run. The
+  issuer proof is signed only after `on_vc_issue` approves. Service issuance creates the
+  credential anchor before this callback (see §5.5.3); a rejecting host policy must clean up or
+  revoke that anchor.
 
 Responses contain `approved: bool` and `reason: Option<String>`. `approved == false` maps to
 `DidSdkError::UserRejected` by the SDK. A handler that returns an error propagates that error in
@@ -600,13 +687,11 @@ Concurrency and cache semantics:
 - `generate` inserts the new keypair into the cache after a successful index write; a failed index
   write removes the key file.
 
-These guarantees are implemented by the POC `FileKeystore`, with the following production caveats:
-
-- Argon2id, file I/O and lock wait loops run synchronously inside the async `KeyVault` methods.
-  They can block the calling runtime worker; a host serving production traffic should use an async
-  `KeyVault` implementation;
-- every key operation reloads the full index, and generate/delete rewrite it. Index load and write
-  cost therefore grows with the number of keys, and key use can require an Argon2id unlock per key.
+These guarantees are implemented by the built-in `FileKeystore`. Its supported production boundary
+is a single-host local file store; it is not an HSM or a multi-host/database store. The 0.5.0
+pre-release includes the H09 hardening: Argon2id, file I/O and OS-lock waits are offloaded from
+async workers, and reads use a metadata-invalidated index cache with singleflight reload. The
+`FileKeystore::new` constructor remains synchronous and validates the index at startup.
 
 Password files use the shared file policy: on Unix a file readable by group or others is rejected,
 files larger than 64 KiB are rejected, and empty files are invalid. `FileKeystore::new` rejects an
@@ -753,7 +838,9 @@ are not part of this crate; a consuming protocol defines and verifies its own en
 
 - Private keys remain in the host `KeyVault`; `did-sdk` never exposes seed or private-key bytes.
 - The built-in `FileKeystore` (encrypted files, Argon2id + ChaCha20-Poly1305, namespace
-  subdirectories) is a proof of concept. Production hosts inject their own `KeyVault`.
+  subdirectories) is the supported single-host local-file `KeyVault` under the local-file trust
+  boundary described in §3.5. Hosts requiring a KMS/HSM, HA or shared storage inject their own
+  `KeyVault`.
 - Local DID operations use the `ClientDid` namespace and Ed25519 keys. A key from another
   namespace or algorithm cannot be attached or used as a local DID.
 - `attach_did_key` validates that the supplied DID encodes the public key of the supplied
@@ -845,9 +932,9 @@ spec-compliant `did:peer` implementation.
 
 | Capability | Contract |
 |---|---|
-| Issuance | `issue_self_asserted_vc` issues a plain VC; `issue_selective_vc` removes the named claims from the subject and returns the VC plus their `Disclosure` records. Both are async, confirm the issuer, types and subject through `RequestHandler::on_vc_issue` with a `VcIssueRequest`, and fail with `ConfirmationUnavailable` when no handler is installed. |
-| Storage | `store_vc`, `store_vc_with_disclosures`, `get_vc`, `get_vc_with_disclosures`, `list_vcs`, `remove_vc` operate on the encrypted wallet keyed by `anchor_id`. `store_vc` preserves disclosures when the same VC is stored again. A different VC that would replace a bundle that has disclosures is rejected with `InvalidArgument`; remove the existing VC first or store the replacement with `store_vc_with_disclosures`. |
-| Attribute discovery | `list_disclosable_attributes(anchor_id)` returns the sorted unique disclosure names currently bound to the stored VC. |
+| Issuance | `issue_self_asserted_vc` issues a plain VC; `issue_selective_vc` removes the named claims from the subject and returns the VC plus their `Disclosure` records. Both are async, confirm the issuer, types and subject through `RequestHandler::on_vc_issue` with a `VcIssueRequest`, and fail with `ConfirmationUnavailable` when no handler is installed. Service/host-profile issuance uses `issue_service_vc` (§5.5.3). |
+| Storage | `store_vc`, `store_vc_with_disclosures`, `get_vc`, `get_vc_with_disclosures`, `list_vcs`, `remove_vc` operate on the credential store and are keyed by the content hash. Both store methods return the content-hash key. `store_vc` preserves the existing disclosures for the same VC; a different VC has a different content key and cannot silently replace the stored selective bundle. The old `anchor_id`-keyed accessor is removed without a compatibility path. |
+| Attribute discovery | `list_disclosable_attributes(vc_hash)` returns the sorted unique disclosure names currently bound to the stored VC. |
 | Presentation | `build_vp` creates an ordinary VP; `build_vp_selective` selects only the requested disclosures and creates an SD VP. Both require confirmation through `RequestHandler::on_vp_request` with a `VpRequest`. |
 | Verification | `verify_vc` and `verify_vp` are base capabilities (see §6). |
 
@@ -862,6 +949,9 @@ asks for confirmation. It therefore rejects unmatched, duplicate, ambiguous or p
 disclosures at build time rather than constructing a VP that verification will reject.
 
 ### 5.2 Encrypted storage
+
+This section describes the built-in local file credential store. Hosts can replace the storage
+port while retaining the VC/VP semantics; see §5.5.
 
 Each wallet file is:
 
@@ -894,10 +984,11 @@ DVCS | version(1) | nonce(12) | ciphertext | tag(16)
 - VC IDs include a 16-byte CSPRNG nonce. CSPRNG failure for VC IDs, salts, nonces, generated
   passwords, wallet files or key material returns an error (for example `SigningFailed` or
   `ConfigError`) instead of falling back to predictable identifiers.
-- The automatic `.vc_password` file and the default POC keystore are convenience mechanisms, not a
-  production secret-storage design. Wallet initialization performs Argon2id and file I/O
-  synchronously; a host should prepare the password explicitly and avoid treating this POC wallet
-  as a server-grade HSM or concurrent database.
+- The automatic `.vc_password` file and the default local store are convenience mechanisms for
+  clients/SDKs, not a server-grade HSM or concurrent database. A host that needs
+  cross-process/server storage injects a `CredentialStore`. `did-sdk` will make wallet
+  initialization lazy and move blocking Argon2id/file/lock work off async workers as part of the
+  0.5.0 upgrade; a host should still prepare the password explicitly for predictable startup.
 
 ### 5.3 Selective-disclosure VC shape
 
@@ -983,7 +1074,8 @@ VP-SD-v1
 `disclosures_hash` is the SHA-256 hex digest of the canonical JSON of the disclosure array:
 compact JSON with object keys sorted recursively, and disclosures kept as three-element arrays in
 presentation order. `vc_hash` is the BLAKE2b-256 hex digest of the full compact VC JSON (including
-its proof and `anchor_id`). The byte-level contract, including the order of the VC hashes, is
+its proof, `credentialStatus` (when present) and `anchor_id`). The byte-level contract, including
+the order of the VC hashes, is
 shared with the
 [Selective Disclosure Interoperability Contract](selective-disclosure-interop.md).
 
@@ -996,6 +1088,141 @@ shared with the
   retention of disclosed data by a verifier.
 - BBS+ is not part of this contract; it is a separate upgrade path for unlinkability and
   predicates.
+
+### 5.5 Credential storage extension and service-issued credential profiles
+
+#### 5.5.1 Ownership and default implementation
+
+`did-sdk` owns the credential semantics and the credential-store port; the host owns the concrete
+persistence backend. This mirrors `KeyVault`: the base defines and uses the interface, while a
+host may inject a deployment-specific implementation.
+
+- The base exposes a host-injectable `CredentialStore` port for storing and retrieving encrypted
+  `{vc, disclosures}` bundles. `FileCredentialStore` is the built-in local encrypted file
+  implementation and the only implementation shipped by the base.
+- The base does not ship chain, network or server-database credential stores. A host that needs
+  such storage injects its own store; store errors, corruption and unavailable storage must be
+  surfaced rather than silently converted to "no credential".
+- The built-in local file store is the AIMail SDK's local persistence path. It is lazily
+  initialized: constructing `DidSdk` performs no VC-directory creation, `.vc_meta`/
+  `.vc_password` creation or Argon2 work until a credential operation needs the store.
+- Binding scope for 0.5.0: host `CredentialStore` and status-resolver injection are Rust-only
+  extension points; bindings use the built-in local file store, consistent with the existing
+  Rust-only `KeyVault`/`DidResolver` injection boundary.
+
+#### 5.5.2 Credential body, storage identity and status references
+
+The following are distinct and must not be overloaded:
+
+- the **credential body**: the W3C VC JSON, including its `proof` and any `credentialStatus`;
+- the **storage identity/key**: the handle used by the local `CredentialStore` to retrieve the
+  encrypted bundle;
+- the **status/anchor reference**: a reference such as `credentialStatus.anchorId` inside the VC
+  (or a credential anchor such as an `IssuedVc` anchor) that a host may resolve for validity,
+  revocation or expiry.
+
+The base preserves and signs `credentialStatus` like any other VC body content, but performs no
+anchor lookup, chain query or status resolution. A host may install a
+`CredentialStatusResolver` with `set_credential_status_resolver` and call
+`check_credential_status` explicitly; any status claim returned by it is host authority, not part
+of the base signature/proof verification. The base verifier never invokes the resolver and never
+treats a status reference as proof that a VC exists.
+
+The credential key is the **content hash**: BLAKE2b-256 of the canonical full VC JSON,
+including its proof and `credentialStatus` (the existing `vc_hash` semantics). The local file
+store uses that key as its file identity (`<key>.json` under the configured `did/vc` directory).
+Credential identity is therefore independent from anchor/status references. The former
+`anchor_id`-keyed wallet accessor is removed without a compatibility path.
+
+In particular, a gateway-issued `EmailBindingVC` with `credentialStatus.anchorId` and no top-level
+`anchor_id` is storable and retrievable. AIMail's local layout uses content-addressed files under
+`did/vc/`; storage identity, file name and status/anchor reference remain three distinct values.
+
+#### 5.5.3 Service-issued W3C VC profile
+
+The base supports service-issued W3C VCs as credential profiles in addition to self-asserted
+credentials:
+
+- a host defines the issuer authority, credential type/profile, claims and host policy;
+- `did-sdk` provides the VC body, proof/canonicalization, wallet storage, VP/SD construction and
+  proof verification;
+- issuer-key access and the decision to issue are host responsibilities and pass through the
+  configured signer/consent boundary; `did-sdk` does not invent a service authority;
+- the status/anchor reference (for example `credentialStatus.anchorId`) is host-defined and is
+  not resolved by the base.
+
+The service issuance API is:
+
+```rust
+#[async_trait]
+pub trait CredentialIssuer: Send + Sync {
+    fn issuer_did(&self) -> &str;
+    fn verification_method(&self) -> String; // default: "<issuer>#key-1"
+    async fn sign_credential(&self, signing_input: &[u8])
+        -> Result<Signature, DidSdkError>;
+}
+
+#[async_trait]
+pub trait CredentialAnchorProvider: Send + Sync {
+    async fn create_anchor(&self, payload_hash: &str) -> Result<String, DidSdkError>;
+}
+
+pub async fn issue_service_vc(
+    &self,
+    issuer: Arc<dyn CredentialIssuer>,
+    request: ServiceCredentialRequest,
+    anchor: Option<Arc<dyn CredentialAnchorProvider>>,
+) -> Result<ServiceIssuedCredential, DidSdkError>;
+```
+
+`issue_service_vc` (1) validates issuer, type, subject object and expiration format; (2) splits
+the named disclosable claims using SD v2; (3) builds the unsigned VC body with optional
+`credentialStatus`; (4) if an anchor provider is supplied, computes the anchor payload hash
+(without `proof`/`anchor_id`), calls the provider, writes `anchor_id`; (5) calls
+`RequestHandler::on_vc_issue` with the final VC fields (including `credentialStatus` and
+`anchor_id`); and (6) signs the issuer proof using the host signer. The host must clean up or
+revoke an anchor if a later step (for example the confirmation callback or signer) fails.
+
+A host that wants to enforce `credentialStatus` supplies a `CredentialStatusResolver` and
+evaluates it after base proof verification; the base verifier never invokes the resolver and
+never treats a status reference as proof that a VC exists.
+
+The first concrete conformance case is AIMail `EmailBindingVC`: the gateway is the issuer, the
+SDK stores the credential locally through the did-sdk credential store, and
+`credentialStatus.anchorId` points to the `EmailBinding` fact anchor in chain-owner. The mail
+field `vc=chain:<anchor_id>` remains an **anchor reference**, not the VC body. chain-owner stores
+the fact anchor; it does not store the `EmailBindingVC` body. `IssuedVc` is a credential anchor
+(a hash/status record), not a VC body.
+
+All selective-disclosure VC issuance, including chain-sdk's `issue_sd_credential`, is provided
+by this did-sdk credential-profile mechanism. chain-sdk must not build or sign VC bodies
+independently; it supplies the issuer key/signer host, anchor creation/query and
+credential-status orchestration, while did-sdk owns VC body construction, SD v2 hashing,
+canonical signing input and proof mechanics. The actual orchestration is the `issue_service_vc`
+sequence above; chain-sdk must call it rather than reproducing VC construction.
+
+Non-W3C credentials such as `SelfIdentityBinding-v1` remain provider-extension credentials
+(`SelfIdentityBindingProvider`) rather than being forced into the W3C VC wallet. A generic
+credential extension may expose a common read/verification surface, but its domain verification
+semantics remain host-defined.
+
+#### 5.5.4 Required conformance tests
+
+The 0.5.0 pre-release test suite covers at minimum:
+
+- storing, retrieving, listing and removing a W3C VC with custom `credentialSubject` and
+  `credentialStatus` (including the EmailBindingVC shape) through the injected `CredentialStore`
+  and the built-in local file store;
+- constructing `DidSdk` without creating VC files or running Argon2 until a credential operation
+  is invoked;
+- preserving `credentialStatus` across issuance, storage, VP construction and proof verification,
+  while the base verifier does not consult a chain or anchor;
+- host-supplied status-resolver behavior (a test resolver may return valid/revoked/unknown) with
+  explicit failure semantics;
+- an EmailBindingVC round-trip where the VC body is stored locally and the mail-path anchor
+  reference is read separately through the host/chain-sdk layer.
+- service-issued SD issuance through a host `CredentialIssuer` and `CredentialAnchorProvider`,
+  including anchor id/payload hash propagation and VP verification.
 
 ---
 
@@ -1102,8 +1329,10 @@ Exported at the crate root:
 | `anchor_payload_hash` | yes | yes | `blake2b:<lowercase hex>` |
 
 All three hash compact `serde_json::to_vec` output with BLAKE2b-256. Field order is fixed by the
-`VerifiableCredential` struct. `anchor_payload_hash` is the anchor payload hash; the issuer and
-holder signatures use the per-VC hashes as specified below. These VC and anchor hashes remain
+`VerifiableCredential` struct. All three serialize a present `credentialStatus` field; the issuer
+proof covers it, and `vc_hash` (including proof and `credentialStatus`) is the credential-store
+key described in §5.5. `anchor_payload_hash` is the anchor payload hash; the issuer and holder
+signatures use the per-VC hashes as specified below. These VC and anchor hashes remain
 BLAKE2b-256; they are distinct from the selective-disclosure attribute hash, which uses SHA-256
 with the domain-separated input in §3.7.
 
@@ -1241,7 +1470,7 @@ password_prompt = false
 ```
 
 Host-supplied `KeyVault` implementations are injected through the constructors. The configuration
-file only configures the built-in proof-of-concept keystore. A complete repository example is
+file only configures the built-in local file keystore. A complete repository example is
 [did-sdk.toml.example](../did-sdk.toml.example).
 
 ### 8.2 Factories
@@ -1253,6 +1482,17 @@ pub fn build_did_sdk_with_vault(
 ) -> Result<Arc<DidSdk>, DidSdkError>;
 pub fn build_did_sdk_with_vault_and_resolver(
     cfg: &DidSdkConfig, vault: Arc<dyn KeyVault>, resolver: Arc<dyn DidResolver>,
+) -> Result<Arc<DidSdk>, DidSdkError>;
+pub fn build_did_sdk_with_vault_and_credential_store(
+    cfg: &DidSdkConfig,
+    vault: Arc<dyn KeyVault>,
+    credential_store: Arc<dyn CredentialStore>,
+) -> Result<Arc<DidSdk>, DidSdkError>;
+pub fn build_did_sdk_with_vault_credential_store_and_resolver(
+    cfg: &DidSdkConfig,
+    vault: Arc<dyn KeyVault>,
+    credential_store: Arc<dyn CredentialStore>,
+    resolver: Arc<dyn DidResolver>,
 ) -> Result<Arc<DidSdk>, DidSdkError>;
 ```
 
@@ -1268,7 +1508,10 @@ pub trait DidResolver: Send + Sync {
 `build_did_sdk` uses the built-in keystore and built-in `did:key`/`did:peer` resolution.
 `build_did_sdk_with_vault` adds a host `KeyVault`; `build_did_sdk_with_vault_and_resolver` adds a
 host resolver for methods the base does not implement. The base never installs an implicit
-remote resolver.
+remote resolver. The two `credential_store` variants replace the built-in local file store;
+`build_did_sdk` and the other factories use `FileCredentialStore` with `vc_storage_path`.
+Credential-status resolvers are installed on the runtime instance with
+`set_credential_status_resolver`.
 
 ### 8.3 Distribution
 
@@ -1287,6 +1530,11 @@ exposed by either binding:
 - host `KeyVault` and `DidResolver` injection. Bindings use the built-in
   `FileKeystore`/`MemoryKeystore` selection and built-in DID resolution; only the configuration
   overrides exposed by each binding apply.
+- `issue_service_vc`, `CredentialIssuer`, `CredentialAnchorProvider`, `CredentialStatusResolver`,
+  `set_credential_status_resolver` and `check_credential_status`. Bindings expose self-asserted,
+  selective and verification APIs, but service issuance and host status resolution are Rust-only.
+- host `CredentialStore` injection. Bindings use the built-in local file credential store; only
+  the Rust API exposes store injection.
 
 For Node/TypeScript, `wrapper.js` is the package entry point and the public API. `package.json`
 exports only the package root (and `package.json`), so package-subpath loading of `index.js` is
@@ -1331,7 +1579,7 @@ credential, disclosure and `values` objects retain their serialized field names.
 | `challenge` | `type`, `signer_did`, `purpose`, `payload_summary`, `message_digest`, `message_len`, `requestor` | `type`, `signerDid`, `purpose`, `payloadSummary`, `messageDigest`, `messageLen`, `requestor` |
 | `vp_request` | `type`, `holder`, `challenge`, `domain`, `credential_types`, `credentials`, `disclosures` | `type`, `holder`, `challenge`, `domain`, `credentialTypes`, `credentials`, `disclosures` |
 | `authorization_request` | `type`, `fields`, `purpose`, `requestor`, `values` | `type`, `fields`, `purpose`, `requestor`, `values` |
-| `vc_issue` | `type`, `issuer`, `credential_types`, `credential_subject`, `claims`, `disclosures` | `type`, `issuer`, `credentialTypes`, `credentialSubject`, `claims`, `disclosures` |
+| `vc_issue` | `type`, `issuer`, `credential_types`, `credential_subject`, `claims`, `disclosures`, `credential_status`, `anchor_id` | `type`, `issuer`, `credentialTypes`, `credentialSubject`, `claims`, `disclosures`, `credentialStatus`, `anchorId` |
 
 Node `messageLen` is a JavaScript number (the native event field is an `f64`); Python `message_len`
 is an integer. The field meanings are those of the corresponding Rust request in §2.5.
@@ -1356,8 +1604,10 @@ is an integer. The field meanings are those of the corresponding Rust request in
   failures receive the same normalization as instance calls.
 
 The TOML loaders reject unknown fields as described in §8.1; Python already rejects unknown
-constructor overrides, and Node rejects them in its public wrapper. FileKeystore and the VC wallet
-remain POC components under the caveats in §3.5 and §5.2.
+constructor overrides, and Node rejects them in its public wrapper. The built-in FileKeystore and
+local FileCredentialStore are supported single-host local-file components under the boundaries in
+§3.5 and §5.2; the remaining POC encodings are those called out separately (for example
+`did:peer`).
 
 ---
 
@@ -1498,6 +1748,12 @@ authenticated, and restore relies on structural, key-binding and revocation chec
 provenance. The manager commits every mutation through the store before it becomes the in-memory
 current state. Current lineage entries may be `Active` or `Revoked`; `Inactive` records live in
 history.
+
+For the 0.5.0 production boundary, the built-in `FileSelfIdentityStateStore` is accepted as a
+local-file store under 0600 file permissions, directory access control and backup control. No
+MAC/authentication is planned for this release; hosts needing integrity against a local-writer
+adversary inject an authenticated `SelfIdentityStateStore`. The state-store interface remains
+injectable so this boundary can be tightened in a later release.
 
 ### 10.3 `SelfIdentityManager`
 
@@ -1673,9 +1929,9 @@ compare-and-swap race, is `SelfIdentityStateConflict`. These variants extend the
 - Reconciliation is O(number of recorded current and historical identities) and may call
   `KeyVault::public_key` for each entry; generate/rotate/activate/revoke/import, `refresh()` and
   `restore` reload the store first. The 5-second read TTL reduces the frequency but does not
-  remove that work. `FileSelfIdentityStateStore` performs synchronous file I/O and OS-lock waits inside async
-  manager calls. These are POC constraints; hosts should call `refresh()` deliberately around
-  external key changes and use an appropriate asynchronous production store/KeyVault.
+  remove that work. `FileSelfIdentityStateStore` offloads file I/O and OS-lock waits from async
+  manager calls; it remains an unauthenticated local-file store accepted under the 0.5.0 trust
+  boundary. Hosts needing HA or stronger integrity inject a host state store/KeyVault.
 - Read methods reuse the refreshed view for up to 5 seconds; after that they reload the store and
   reconcile all recorded identities against the `KeyVault` under the manager mutation lock.
   `refresh()` forces this. Generate/rotate/activate/revoke/import reload and reconcile; `restore`

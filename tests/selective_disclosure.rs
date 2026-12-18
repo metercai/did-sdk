@@ -46,12 +46,12 @@ async fn issue_selective_store_and_verify_vp() {
     assert!(vc.credential_subject.get("name").is_none());
     assert_eq!(disclosures.len(), 3);
 
-    client
+    let vc_hash = client
         .store_vc_with_disclosures(vc.clone(), disclosures.clone())
         .await
         .unwrap();
     let (stored, stored_disclosures) = client
-        .get_vc_with_disclosures(vc.anchor_id.as_deref().unwrap())
+        .get_vc_with_disclosures(&vc_hash)
         .await
         .unwrap()
         .unwrap();

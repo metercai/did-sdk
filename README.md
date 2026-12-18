@@ -71,7 +71,7 @@ let sig = sdk.sign_with_did(&other.did, message, ctx).await?;
 
 // VC wallet, selective disclosure and verification
 let (vc, disclosures) = sdk.issue_selective_vc(claims, &["name".into()]).await?;
-sdk.store_vc_with_disclosures(vc, disclosures).await?;
+let vc_hash = sdk.store_vc_with_disclosures(vc, disclosures).await?;
 let vp = sdk.build_vp_selective(requests, challenge, domain).await?;
 let report = sdk.verify_vp(&vp, challenge).await?;
 

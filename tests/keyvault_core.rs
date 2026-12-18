@@ -2,6 +2,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use did_sdk::keyvault_core::crypto::{
     account_id_to_ss58, blake2::blake2b256, encode_did_key, ss58_to_account_id,
 };
@@ -187,6 +190,91 @@ async fn file_keystore_namespace_layout_and_reload() {
         wrong.load(&client_key).await,
         Err(KeyVaultError::InvalidPassword)
     ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn file_keystore_offloads_argon2_and_io_from_async_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys");
+    let password = SecretString::from("password".to_string());
+    let vault = Arc::new(FileKeystore::new(path, password).unwrap());
+
+    let ticker_sample = Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let ticker_task = Arc::clone(&ticker_sample);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        *ticker_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
+    });
+
+    let key = vault
+        .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    let completed_at = Instant::now();
+    // Let a ticker starved by synchronous work run before inspecting its sample.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let ticker_at = ticker_sample
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .expect("ticker task must run");
+    assert!(
+        ticker_at < completed_at,
+        "FileKeystore::generate held the async worker while Argon2id/file IO ran"
+    );
+    assert!(key.0.starts_with("client-did/"));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn file_keystore_lock_wait_is_offloaded_from_async_worker() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys");
+    let password = SecretString::from("password".to_string());
+    let vault = FileKeystore::new(path.clone(), password).unwrap();
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path.join(".index.lock"))
+        .unwrap();
+    rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::LockExclusive).unwrap();
+
+    let ticker_sample = Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let ticker_task = Arc::clone(&ticker_sample);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        *ticker_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
+    });
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::Unlock).unwrap();
+        drop(lock_file);
+    });
+
+    let key = vault
+        .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    let completed_at = Instant::now();
+    releaser.join().unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let ticker_at = ticker_sample
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .expect("ticker task must run");
+    assert!(
+        ticker_at < completed_at,
+        "FileKeystore::generate blocked the async worker while waiting for the OS index lock"
+    );
+    assert!(key.0.starts_with("client-did/"));
 }
 
 #[tokio::test]
@@ -759,6 +847,55 @@ async fn cross_instance_generate_is_visible_to_other_instance() {
             .len(),
         32
     );
+}
+
+#[tokio::test]
+async fn index_cache_invalidates_on_external_index_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys");
+    let password = SecretString::from("password".to_string());
+    let reader = FileKeystore::new(path.clone(), password.clone()).unwrap();
+    let writer = FileKeystore::new(path.clone(), password).unwrap();
+    let first = writer
+        .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+
+    // Warm the reader's index cache and unlocked-key cache.
+    reader.load(&first).await.unwrap();
+    assert_eq!(reader.list_keys(None).await.unwrap(), vec![first.clone()]);
+
+    let second = writer
+        .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    let mut expected = vec![first.clone(), second.clone()];
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(reader.list_keys(None).await.unwrap(), expected);
+    assert!(matches!(
+        reader.public_key(&second).await.unwrap(),
+        did_sdk::keyvault_core::PublicKey::Ed25519(_)
+    ));
+
+    // Replace index.json outside FileKeystore (as a restore tool would) while
+    // keeping the first entry. The reader must observe the replacement.
+    let index_path = path.join("index.json");
+    let mut index: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+    index["keys"] = serde_json::json!([index["keys"][0].clone()]);
+    let replacement = path.join("index.json.replacement");
+    std::fs::write(&replacement, serde_json::to_vec(&index).unwrap()).unwrap();
+    std::fs::rename(&replacement, &index_path).unwrap();
+
+    assert_eq!(reader.list_keys(None).await.unwrap(), vec![first.clone()]);
+    assert!(matches!(
+        reader.load(&second).await,
+        Err(KeyVaultError::KeyNotFound(_))
+    ));
+    assert!(matches!(
+        reader.sign(&second, b"removed").await,
+        Err(KeyVaultError::KeyNotFound(_))
+    ));
 }
 
 #[tokio::test]

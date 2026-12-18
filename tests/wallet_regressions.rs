@@ -97,7 +97,7 @@ async fn a_disclosure_name_present_as_plaintext_is_rejected() {
 }
 
 #[tokio::test]
-async fn store_vc_preserves_existing_disclosures_and_rejects_conflicting_overwrite() {
+async fn store_vc_preserves_existing_disclosures_under_content_key() {
     let dir = tempfile::tempdir().unwrap();
     let sdk = build_did_sdk(&config(dir.path())).unwrap();
     sdk.set_request_handler(Arc::new(AutoConfirmHandler));
@@ -110,35 +110,33 @@ async fn store_vc_preserves_existing_disclosures_and_rejects_conflicting_overwri
         )
         .await
         .unwrap();
-    let anchor_id = vc.anchor_id.clone().unwrap();
-    sdk.store_vc_with_disclosures(vc.clone(), disclosures.clone())
+    let vc_hash = sdk
+        .store_vc_with_disclosures(vc.clone(), disclosures.clone())
         .await
         .unwrap();
 
     // Re-storing the identical VC through store_vc must not erase its disclosures.
-    sdk.store_vc(vc.clone()).await.unwrap();
+    assert_eq!(sdk.store_vc(vc.clone()).await.unwrap(), vc_hash);
     let (stored, stored_disclosures) = sdk
-        .get_vc_with_disclosures(&anchor_id)
+        .get_vc_with_disclosures(&vc_hash)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(stored, vc);
     assert_eq!(stored_disclosures, disclosures);
     assert_eq!(
-        sdk.list_disclosable_attributes(&anchor_id).await.unwrap(),
+        sdk.list_disclosable_attributes(&vc_hash).await.unwrap(),
         vec!["gender".to_string(), "name".to_string()]
     );
 
-    // A different VC with the same anchor_id must not replace a selective bundle silently.
+    // A different VC has a different content key; it must not replace the
+    // selective bundle or erase its disclosures.
     let mut conflicting = vc.clone();
     conflicting.credential_subject["extra"] = json!("changed");
-    let error = sdk.store_vc(conflicting).await.unwrap_err();
-    assert!(
-        matches!(error, DidSdkError::InvalidArgument(_)),
-        "conflicting store_vc must be rejected, got {error:?}"
-    );
+    let conflicting_hash = sdk.store_vc(conflicting).await.unwrap();
+    assert_ne!(conflicting_hash, vc_hash);
     let (stored, stored_disclosures) = sdk
-        .get_vc_with_disclosures(&anchor_id)
+        .get_vc_with_disclosures(&vc_hash)
         .await
         .unwrap()
         .unwrap();

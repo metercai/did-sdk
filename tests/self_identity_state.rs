@@ -96,6 +96,56 @@ async fn state_persists_across_restart_with_file_store() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn file_state_store_lock_wait_is_offloaded_from_async_worker() {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("self-identity-state.json");
+    let store = FileSelfIdentityStateStore::new(&state_path);
+    store.save(0, br#"{"revision":1}"#).await.unwrap();
+
+    let lock_path = dir.path().join("self-identity-state.json.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .unwrap();
+    rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::LockExclusive).unwrap();
+
+    let ticker_sample = Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let ticker_task = Arc::clone(&ticker_sample);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        *ticker_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
+    });
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::Unlock).unwrap();
+        drop(lock_file);
+    });
+
+    store.save(1, br#"{"revision":2}"#).await.unwrap();
+    let completed_at = Instant::now();
+    releaser.join().unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let ticker_at = ticker_sample
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .expect("ticker task must run");
+    assert!(
+        ticker_at < completed_at,
+        "FileSelfIdentityStateStore::save blocked the async worker while waiting for the OS lock"
+    );
+}
+
 #[tokio::test]
 async fn activate_and_revoke_state_invariants() {
     let vault: Arc<dyn KeyVault> = Arc::new(MemoryKeystore::new());

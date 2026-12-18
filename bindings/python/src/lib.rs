@@ -253,6 +253,8 @@ impl RequestHandler for PyRequestHandler {
             "credential_subject": request.credential_subject,
             "claims": request.claims,
             "disclosures": request.disclosures,
+            "credential_status": request.credential_status,
+            "anchor_id": request.anchor_id,
         });
         Box::pin(async move {
             let (approved, reason) = self.decide(event)?;
@@ -489,7 +491,7 @@ impl DidSdk {
         })
     }
 
-    /// 存储 VC。
+    /// 存储 VC，返回内容哈希（credential key）。
     fn store_vc<'py>(
         &self,
         py: Python<'py>,
@@ -503,10 +505,10 @@ impl DidSdk {
     }
 
     /// 获取 VC。
-    fn get_vc<'py>(&self, py: Python<'py>, anchor_id: String) -> PyResult<Bound<'py, PyAny>> {
+    fn get_vc<'py>(&self, py: Python<'py>, vc_hash: String) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let vc = inner.get_vc(&anchor_id).await.map_err(to_pyerr)?;
+            let vc = inner.get_vc(&vc_hash).await.map_err(to_pyerr)?;
             Python::with_gil(|py| match vc {
                 Some(vc) => Ok(to_py_object(py, &vc)?),
                 None => Ok(py.None()),
@@ -524,10 +526,10 @@ impl DidSdk {
     }
 
     /// 删除 VC。
-    fn remove_vc<'py>(&self, py: Python<'py>, anchor_id: String) -> PyResult<Bound<'py, PyAny>> {
+    fn remove_vc<'py>(&self, py: Python<'py>, vc_hash: String) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            inner.remove_vc(&anchor_id).await.map_err(to_pyerr)
+            inner.remove_vc(&vc_hash).await.map_err(to_pyerr)
         })
     }
 
@@ -815,7 +817,7 @@ impl DidSdk {
         })
     }
 
-    /// 存储 VC 与 Disclosures（同一加密信封）。
+    /// 存储 VC 与 Disclosures（同一加密信封），返回内容哈希。
     fn store_vc_with_disclosures<'py>(
         &self,
         py: Python<'py>,
@@ -837,12 +839,12 @@ impl DidSdk {
     fn get_vc_with_disclosures<'py>(
         &self,
         py: Python<'py>,
-        anchor_id: String,
+        vc_hash: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let bundle = inner
-                .get_vc_with_disclosures(&anchor_id)
+                .get_vc_with_disclosures(&vc_hash)
                 .await
                 .map_err(to_pyerr)?;
             Python::with_gil(|py| match bundle {
@@ -859,12 +861,12 @@ impl DidSdk {
     fn list_disclosable_attributes<'py>(
         &self,
         py: Python<'py>,
-        anchor_id: String,
+        vc_hash: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let names = inner
-                .list_disclosable_attributes(&anchor_id)
+                .list_disclosable_attributes(&vc_hash)
                 .await
                 .map_err(to_pyerr)?;
             Python::with_gil(|py| to_py_object(py, &names))

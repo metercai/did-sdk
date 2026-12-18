@@ -26,7 +26,8 @@ use crate::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault};
 
 pub use config::{
     DidSdkConfig, KeyVaultConfig, build_did_sdk, build_did_sdk_with_vault,
-    build_did_sdk_with_vault_and_resolver,
+    build_did_sdk_with_vault_and_credential_store, build_did_sdk_with_vault_and_resolver,
+    build_did_sdk_with_vault_credential_store_and_resolver,
 };
 pub use error::DidSdkError;
 pub use resolver::DidResolver;
@@ -40,7 +41,11 @@ pub use server_request::{
     VpRequest,
 };
 pub use types::*;
-pub use vc::{anchor_payload_hash, vc_hash, vc_hash_without_proof};
+pub use vc::{
+    CredentialAnchorProvider, CredentialIssuer, CredentialStatus, CredentialStatusResolver,
+    CredentialStore, FileCredentialStore, ServiceCredentialRequest, ServiceIssuedCredential,
+    StoredCredential, anchor_payload_hash, vc_hash, vc_hash_without_proof,
+};
 
 /// Single user-side DID SDK.
 pub struct DidSdk {
@@ -51,6 +56,7 @@ pub struct DidSdk {
     pub(crate) local_dids: StdRwLock<HashMap<String, DidRecord>>,
     pub(crate) local_keys: StdRwLock<HashMap<String, LocalDid>>,
     pub(crate) active: StdRwLock<Option<ActiveIdentity>>,
+    credential_status_resolver: StdRwLock<Option<Arc<dyn CredentialStatusResolver>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -130,18 +136,18 @@ const MAX_VP_SERIALIZED_BYTES: usize = 16 * 1024 * 1024;
 impl DidSdk {
     pub(crate) fn new(
         vault: Option<Arc<dyn KeyVault>>,
-        vc_storage_path: std::path::PathBuf,
-        vc_password: Option<secrecy::SecretString>,
+        credentials: Arc<dyn CredentialStore>,
         resolver: Option<Arc<dyn DidResolver>>,
     ) -> Result<Self, DidSdkError> {
         Ok(Self {
-            core: SdkCore::new(vc_storage_path, vc_password)?,
+            core: SdkCore::new(credentials),
             vault,
             resolver,
             docs: StdRwLock::new(HashMap::new()),
             local_dids: StdRwLock::new(HashMap::new()),
             local_keys: StdRwLock::new(HashMap::new()),
             active: StdRwLock::new(None),
+            credential_status_resolver: StdRwLock::new(None),
         })
     }
 
@@ -173,21 +179,38 @@ impl DidSdk {
         Ok(None)
     }
 
-    /// 存储 VC。
-    pub async fn store_vc(&self, vc: VerifiableCredential) -> Result<(), DidSdkError> {
-        self.core.vcs.put(&vc)
+    /// 存储 VC，返回内容哈希（credential key）。
+    pub async fn store_vc(&self, vc: VerifiableCredential) -> Result<String, DidSdkError> {
+        let key = vc::vc_hash(&vc)?;
+        let disclosures = match self.core.credentials.get(&key).await? {
+            Some(existing) => {
+                if existing.vc != vc {
+                    return Err(DidSdkError::InvalidArgument(
+                        "credential hash collision: existing content differs".into(),
+                    ));
+                }
+                existing.disclosures
+            }
+            None => Vec::new(),
+        };
+        self.core
+            .credentials
+            .put(&key, &StoredCredential { vc, disclosures })
+            .await?;
+        Ok(key)
     }
 
     /// 列出某 VC 可选择性披露的属性名（来自已存储的 Disclosures）。
     pub async fn list_disclosable_attributes(
         &self,
-        anchor_id: &str,
+        vc_hash: &str,
     ) -> Result<Vec<String>, DidSdkError> {
         let bundle = self
             .core
-            .vcs
-            .get_bundle(anchor_id)?
-            .ok_or_else(|| DidSdkError::VcNotFound(anchor_id.to_string()))?;
+            .credentials
+            .get(vc_hash)
+            .await?
+            .ok_or_else(|| DidSdkError::VcNotFound(vc_hash.to_string()))?;
         let mut names: Vec<String> = bundle
             .disclosures
             .into_iter()
@@ -203,39 +226,56 @@ impl DidSdk {
         &self,
         vc: VerifiableCredential,
         disclosures: Vec<Disclosure>,
-    ) -> Result<(), DidSdkError> {
+    ) -> Result<String, DidSdkError> {
         sd::verify_disclosures(&vc, &disclosures)?;
-        self.core.vcs.put_bundle(&vc, &disclosures)
+        let key = vc::vc_hash(&vc)?;
+        self.core
+            .credentials
+            .put(&key, &StoredCredential { vc, disclosures })
+            .await?;
+        Ok(key)
     }
 
-    /// 按 anchor id 获取 VC 及其 Disclosures。
+    /// 按 content hash 获取 VC 及其 Disclosures。
     pub async fn get_vc_with_disclosures(
         &self,
-        anchor_id: &str,
+        vc_hash: &str,
     ) -> Result<Option<(VerifiableCredential, Vec<Disclosure>)>, DidSdkError> {
         Ok(self
             .core
-            .vcs
-            .get_bundle(anchor_id)?
+            .credentials
+            .get(vc_hash)
+            .await?
             .map(|bundle| (bundle.vc, bundle.disclosures)))
     }
 
-    /// 按 anchor id 获取 VC。
-    pub async fn get_vc(
-        &self,
-        anchor_id: &str,
-    ) -> Result<Option<VerifiableCredential>, DidSdkError> {
-        self.core.vcs.get(anchor_id)
+    /// 按 content hash 获取 VC。
+    pub async fn get_vc(&self, vc_hash: &str) -> Result<Option<VerifiableCredential>, DidSdkError> {
+        Ok(self
+            .core
+            .credentials
+            .get(vc_hash)
+            .await?
+            .map(|bundle| bundle.vc))
     }
 
     /// 列出本地 VC。
     pub async fn list_vcs(&self) -> Result<Vec<VerifiableCredential>, DidSdkError> {
-        self.core.vcs.list()
+        let mut vcs: Vec<VerifiableCredential> = self
+            .core
+            .credentials
+            .list()
+            .await?
+            .into_iter()
+            .map(|bundle| bundle.vc)
+            .collect();
+        vcs.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(vcs)
     }
 
     /// 删除 VC。
-    pub async fn remove_vc(&self, anchor_id: &str) -> Result<(), DidSdkError> {
-        self.core.vcs.remove(anchor_id)
+    pub async fn remove_vc(&self, vc_hash: &str) -> Result<(), DidSdkError> {
+        self.core.credentials.remove(vc_hash).await
     }
 
     /// 构造 VP；使用 active DID 的本地密钥签名。
@@ -312,15 +352,13 @@ impl DidSdk {
         let mut disclosures = Vec::new();
         let mut documents = HashMap::new();
         for request in &requests {
-            let anchor_id =
-                request.credential.anchor_id.as_deref().ok_or_else(|| {
-                    DidSdkError::InvalidArgument("VC is missing anchor_id".into())
-                })?;
+            let vc_hash = vc::vc_hash(&request.credential)?;
             let bundle = self
                 .core
-                .vcs
-                .get_bundle(anchor_id)?
-                .ok_or_else(|| DidSdkError::VcNotFound(anchor_id.to_string()))?;
+                .credentials
+                .get(&vc_hash)
+                .await?
+                .ok_or_else(|| DidSdkError::VcNotFound(vc_hash.clone()))?;
             if request.credential != bundle.vc {
                 return Err(DidSdkError::InvalidArgument(
                     "requested VC does not match the stored wallet bundle".into(),
@@ -396,6 +434,34 @@ impl DidSdk {
         self.core.set_handler(handler);
     }
 
+    /// Install the optional host credential-status/anchor resolver.
+    pub fn set_credential_status_resolver(&self, resolver: Arc<dyn CredentialStatusResolver>) {
+        *self
+            .credential_status_resolver
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(resolver);
+    }
+
+    /// Resolve credential status through the installed host resolver.
+    ///
+    /// `Ok(None)` means no resolver is installed. The base `verify_vc`/`verify_vp`
+    /// methods never call this automatically; the caller decides whether and when
+    /// to enforce host status.
+    pub async fn check_credential_status(
+        &self,
+        vc: &VerifiableCredential,
+    ) -> Result<Option<CredentialStatus>, DidSdkError> {
+        let resolver = self
+            .credential_status_resolver
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        match resolver {
+            Some(resolver) => resolver.resolve(vc).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
     async fn issue_vc_local(
         &self,
         claims: serde_json::Value,
@@ -421,6 +487,8 @@ impl DidSdk {
                 credential_subject: &vc.credential_subject,
                 claims: &original_claims,
                 disclosures: &disclosures,
+                credential_status: vc.credential_status.as_ref(),
+                anchor_id: vc.anchor_id.as_deref(),
             })
             .await?;
         let signing_input = vc::vc_signing_input(&vc)?;
@@ -1109,6 +1177,115 @@ impl DidSdk {
         disclosable: &[String],
     ) -> Result<(VerifiableCredential, Vec<Disclosure>), DidSdkError> {
         self.issue_vc_local(claims, disclosable).await
+    }
+
+    /// Issue a service/host-profile W3C VC using a host-supplied issuer signer.
+    ///
+    /// did-sdk owns the credential body, selective disclosure, signing-input
+    /// and proof mechanics; the host owns issuer authority and signing key.
+    /// When `anchor` is supplied, did-sdk computes the anchor payload hash
+    /// (without proof/anchor_id), asks the host to create the anchor, writes
+    /// `anchor_id`, and signs. `credential_status` is carried as the standard
+    /// W3C field and is never resolved by did-sdk.
+    pub async fn issue_service_vc(
+        &self,
+        issuer: Arc<dyn CredentialIssuer>,
+        request: ServiceCredentialRequest,
+        anchor: Option<Arc<dyn CredentialAnchorProvider>>,
+    ) -> Result<ServiceIssuedCredential, DidSdkError> {
+        let issuer_did = issuer.issuer_did().trim();
+        validate_did_field("issuer", issuer_did)?;
+        validate_field("credential_type", &request.credential_type)?;
+        if request.credential_type.trim().is_empty() {
+            return Err(DidSdkError::InvalidArgument(
+                "credential_type must not be empty".into(),
+            ));
+        }
+        if !request.credential_subject.is_object() {
+            return Err(DidSdkError::InvalidArgument(
+                "credential_subject must be a JSON object".into(),
+            ));
+        }
+        if let Some(expiration) = &request.expiration_date {
+            crate::vc::parse_rfc3339_nanos(expiration)?;
+        }
+
+        let original_claims = serde_json::json!({
+            "type": &request.credential_type,
+            "credentialSubject": &request.credential_subject,
+            "credentialStatus": &request.credential_status,
+            "expirationDate": &request.expiration_date,
+        });
+        let wrapper = serde_json::json!({
+            "type": &request.credential_type,
+            "credentialSubject": &request.credential_subject,
+        });
+        let (wrapper, disclosures) = if request.disclosable.is_empty() {
+            (wrapper, Vec::new())
+        } else {
+            crate::sd::split_selective_claims(wrapper, &request.disclosable)?
+        };
+        let credential_subject = wrapper
+            .get("credentialSubject")
+            .cloned()
+            .ok_or_else(|| DidSdkError::InvalidArgument("missing credentialSubject".into()))?;
+
+        let mut types = vec!["VerifiableCredential".to_string()];
+        if request.credential_type != "VerifiableCredential" {
+            types.push(request.credential_type.clone());
+        }
+        let mut credential = crate::vc::build_vc_with_fields(
+            issuer_did,
+            types,
+            credential_subject,
+            request.expiration_date.clone(),
+            request.credential_status.clone(),
+            None,
+            false,
+        )?;
+
+        let mut anchor_id = None;
+        let mut anchor_payload_hash = None;
+        if let Some(provider) = &anchor {
+            let payload_hash = crate::vc::anchor_payload_hash(&credential)?;
+            let id = provider.create_anchor(&payload_hash).await?;
+            credential.anchor_id = Some(id.clone());
+            anchor_id = Some(id);
+            anchor_payload_hash = Some(payload_hash);
+        }
+
+        self.core
+            .confirm_vc_issue(&VcIssueRequest {
+                issuer: issuer_did,
+                credential_types: &credential.types,
+                credential_subject: &credential.credential_subject,
+                claims: &original_claims,
+                disclosures: &disclosures,
+                credential_status: credential.credential_status.as_ref(),
+                anchor_id: credential.anchor_id.as_deref(),
+            })
+            .await?;
+
+        let signing_input = crate::vc::vc_signing_input(&credential)?;
+        let signature = issuer.sign_credential(&signing_input).await?;
+        if signature.0.len() != 64 {
+            return Err(DidSdkError::SigningFailed(
+                "issuer signer returned a non-Ed25519 signature".into(),
+            ));
+        }
+        credential.proof = Some(crate::vc::proof_for_method(
+            issuer_did,
+            &issuer.verification_method(),
+            crate::vc::now_ts(),
+            &signature.0,
+        ));
+
+        Ok(ServiceIssuedCredential {
+            credential,
+            disclosures,
+            anchor_id,
+            anchor_payload_hash,
+        })
     }
 
     /// 签发发行授权签名（`IssuedVc-v1`）。

@@ -4,10 +4,12 @@
 //! 保存 `{key_id, namespace, algorithm, file, created_at}`。密码惰性校验。
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::time::SystemTime;
 
 use argon2::{Algorithm, Argon2, Params, Version};
-use async_lock::RwLock;
+use async_lock::{Mutex as AsyncMutex, RwLock};
 use async_trait::async_trait;
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
@@ -19,7 +21,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::keyvault_core::crypto::blake2::blake2b256;
 use crate::keyvault_core::crypto::{account_id_to_ss58, encode_did_key, ss58_to_account_id};
-use crate::keyvault_core::fsutil::{LockMode, acquire_lock, atomic_write, now_unix};
+use crate::keyvault_core::fsutil::{
+    FileLock, LockMode, acquire_lock, atomic_write, now_unix, run_blocking as run_blocking_task,
+};
 use crate::keyvault_core::{
     DerivedSecret, KeyAlgorithm, KeyId, KeyNamespace, KeyVault, KeyVaultError, Keypair, PublicKey,
     Signature,
@@ -30,7 +34,7 @@ pub mod index;
 pub mod password;
 
 use format::SALT_LEN;
-use index::KeyEntry;
+use index::{KeyEntry, KeyIndex};
 
 const ARGON2_M_COST: u32 = 65536;
 const ARGON2_T_COST: u32 = 3;
@@ -40,11 +44,142 @@ const DEFAULT_SS58_PREFIX: u16 = 42;
 
 type UnlockedEntry = (KeyNamespace, KeyAlgorithm, Keypair);
 
+/// `index.json` 的文件元数据指纹，用于检测其他进程的替换。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IndexFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+/// 索引文件当前状态（存在或缺失）的指纹。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum IndexStamp {
+    Missing,
+    Present(IndexFileStamp),
+}
+
+fn index_stamp(path: &Path) -> Result<IndexStamp, KeyVaultError> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            #[cfg(unix)]
+            let present = {
+                use std::os::unix::fs::MetadataExt as _;
+                IndexFileStamp {
+                    len: metadata.len(),
+                    modified: metadata.modified().ok(),
+                    device: metadata.dev(),
+                    inode: metadata.ino(),
+                    ctime_sec: metadata.ctime(),
+                    ctime_nsec: metadata.ctime_nsec(),
+                }
+            };
+            #[cfg(not(unix))]
+            let present = IndexFileStamp {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+            };
+            Ok(IndexStamp::Present(present))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(IndexStamp::Missing),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// 缓存的一份索引快照，附带 O(1) 的 key 查找表。
+struct CachedIndex {
+    stamp: IndexStamp,
+    index: KeyIndex,
+    positions: HashMap<String, usize>,
+}
+
+impl CachedIndex {
+    fn new(index: KeyIndex, stamp: IndexStamp) -> Self {
+        let positions = index
+            .keys
+            .iter()
+            .enumerate()
+            .map(|(position, entry)| (entry.key_id.clone(), position))
+            .collect();
+        Self {
+            stamp,
+            index,
+            positions,
+        }
+    }
+
+    fn find(&self, key_id: &str) -> Option<&KeyEntry> {
+        let position = *self.positions.get(key_id)?;
+        self.index.keys.get(position)
+    }
+}
+
+/// 索引缓存：按文件元数据指纹失效，加载由 `reload` 串行化（singleflight）。
+struct IndexCache {
+    state: StdRwLock<Option<Arc<CachedIndex>>>,
+    reload: AsyncMutex<()>,
+    #[cfg(test)]
+    loads: std::sync::atomic::AtomicU64,
+}
+
+impl IndexCache {
+    fn new(index: KeyIndex, stamp: IndexStamp) -> Arc<Self> {
+        Arc::new(Self {
+            state: StdRwLock::new(Some(Arc::new(CachedIndex::new(index, stamp)))),
+            reload: AsyncMutex::new(()),
+            #[cfg(test)]
+            loads: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    fn current(&self, stamp: &IndexStamp) -> Option<Arc<CachedIndex>> {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cached = guard.as_ref()?;
+        (cached.stamp == *stamp).then(|| Arc::clone(cached))
+    }
+
+    fn store(&self, stamp: IndexStamp, index: KeyIndex) -> Arc<CachedIndex> {
+        let cached = Arc::new(CachedIndex::new(index, stamp));
+        *self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&cached));
+        cached
+    }
+
+    fn clear(&self) {
+        *self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    #[cfg(test)]
+    fn record_load(&self) {
+        self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(not(test))]
+    fn record_load(&self) {}
+}
+
 /// 文件密钥库。
 pub struct FileKeystore {
     pub(crate) path: PathBuf,
     pub(crate) password: SecretString,
     pub(crate) unlocked: RwLock<HashMap<KeyId, UnlockedEntry>>,
+    index_cache: Arc<IndexCache>,
+    unlock_flights: StdMutex<HashMap<KeyId, Arc<AsyncMutex<()>>>>,
 }
 
 impl FileKeystore {
@@ -60,8 +195,10 @@ impl FileKeystore {
         ] {
             std::fs::create_dir_all(path.join(namespace.dir_name()))?;
         }
+        let index_path = path.join("index.json");
         let lock = acquire_lock(&path.join(".index.lock"), LockMode::Shared)?;
-        index::load(&path.join("index.json"))?;
+        let index = index::load(&index_path)?;
+        let stamp = index_stamp(&index_path)?;
         drop(lock);
         if password.expose_secret().is_empty() {
             return Err(KeyVaultError::InvalidPassword);
@@ -70,15 +207,13 @@ impl FileKeystore {
             path,
             password,
             unlocked: RwLock::new(HashMap::new()),
+            index_cache: IndexCache::new(index, stamp),
+            unlock_flights: StdMutex::new(HashMap::new()),
         })
     }
 
     fn index_path(&self) -> PathBuf {
         self.path.join("index.json")
-    }
-
-    fn key_path(&self, namespace: KeyNamespace, file: &str) -> PathBuf {
-        self.path.join(namespace.dir_name()).join(file)
     }
 
     fn lock_path(&self) -> PathBuf {
@@ -104,7 +239,10 @@ impl FileKeystore {
         format!("{base}-{}.enc", &suffix[..16])
     }
 
-    fn derive_key(&self, salt: &[u8; SALT_LEN]) -> Result<Zeroizing<[u8; 32]>, KeyVaultError> {
+    fn derive_key_with_password(
+        password: &SecretString,
+        salt: &[u8; SALT_LEN],
+    ) -> Result<Zeroizing<[u8; 32]>, KeyVaultError> {
         let params = Params::new(
             ARGON2_M_COST,
             ARGON2_T_COST,
@@ -115,13 +253,13 @@ impl FileKeystore {
         let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
         let mut key = Zeroizing::new([0u8; 32]);
         argon2
-            .hash_password_into(self.password.expose_secret().as_bytes(), salt, &mut key[..])
+            .hash_password_into(password.expose_secret().as_bytes(), salt, &mut key[..])
             .map_err(|error| KeyVaultError::SigningFailed(format!("Argon2 failed: {error}")))?;
         Ok(key)
     }
 
-    fn encrypt_plaintext(
-        &self,
+    fn encrypt_plaintext_with_password(
+        password: &SecretString,
         namespace: KeyNamespace,
         algorithm: KeyAlgorithm,
         plaintext: &[u8],
@@ -135,7 +273,7 @@ impl FileKeystore {
             KeyVaultError::SigningFailed(format!("entropy unavailable: {error}"))
         })?;
 
-        let key = self.derive_key(&salt)?;
+        let key = Self::derive_key_with_password(password, &salt)?;
         let aad = format::header_aad(namespace, algorithm, &salt);
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&key[..]));
         let mut ciphertext = Zeroizing::new(plaintext.to_vec());
@@ -155,8 +293,11 @@ impl FileKeystore {
         Ok(bytes)
     }
 
-    fn decrypt_plaintext(&self, decoded: &format::Decoded) -> Result<Vec<u8>, KeyVaultError> {
-        let key = self.derive_key(&decoded.salt)?;
+    fn decrypt_plaintext_with_password(
+        password: &SecretString,
+        decoded: &format::Decoded,
+    ) -> Result<Vec<u8>, KeyVaultError> {
+        let key = Self::derive_key_with_password(password, &decoded.salt)?;
         let aad = format::header_aad(decoded.namespace, decoded.algorithm, &decoded.salt);
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&key[..]));
         let mut plaintext = decoded.ciphertext.clone();
@@ -284,13 +425,14 @@ impl FileKeystore {
         Ok(actual_namespace)
     }
 
-    fn unlock_entry(
-        &self,
+    fn unlock_entry_at(
+        base: &Path,
+        password: &SecretString,
         key_id: &KeyId,
         entry: &KeyEntry,
     ) -> Result<UnlockedEntry, KeyVaultError> {
         Self::validate_entry(key_id, entry)?;
-        let raw = std::fs::read(self.key_path(entry.namespace, &entry.file))?;
+        let raw = std::fs::read(base.join(entry.namespace.dir_name()).join(&entry.file))?;
         let decoded = format::decode(&raw)?;
         if decoded.namespace != entry.namespace {
             return Err(KeyVaultError::InvalidKeyFormat(
@@ -302,7 +444,7 @@ impl FileKeystore {
                 "file algorithm does not match index".into(),
             ));
         }
-        let plaintext = Zeroizing::new(self.decrypt_plaintext(&decoded)?);
+        let plaintext = Zeroizing::new(Self::decrypt_plaintext_with_password(password, &decoded)?);
         let keypair = match entry.algorithm {
             KeyAlgorithm::Ed25519 => {
                 if plaintext.len() != 32 {
@@ -328,20 +470,119 @@ impl FileKeystore {
         Ok((entry.namespace, entry.algorithm, keypair))
     }
 
+    async fn run_blocking<T, F>(f: F) -> Result<T, KeyVaultError>
+    where
+        F: FnOnce() -> Result<T, KeyVaultError> + Send + 'static,
+        T: Send + 'static,
+    {
+        run_blocking_task(f).await.map_err(|error| {
+            KeyVaultError::IoError(format!("keystore blocking task failed: {error}"))
+        })?
+    }
+
+    /// 读取当前索引快照；若缓存指纹过期则通过 `reload` 串行化重新加载。
+    async fn ensure_index_current(&self) -> Result<Arc<CachedIndex>, KeyVaultError> {
+        let cache = Arc::clone(&self.index_cache);
+        let index_path = self.index_path();
+        let stamp = Self::run_blocking(move || index_stamp(&index_path)).await?;
+        if let Some(cached) = cache.current(&stamp) {
+            return Ok(cached);
+        }
+        let _reload = cache.reload.lock().await;
+        let cache = Arc::clone(&self.index_cache);
+        let index_path = self.index_path();
+        let stamp = Self::run_blocking(move || index_stamp(&index_path)).await?;
+        if let Some(cached) = cache.current(&stamp) {
+            return Ok(cached);
+        }
+        let cache = Arc::clone(&self.index_cache);
+        let index_path = self.index_path();
+        let lock_path = self.lock_path();
+        Self::run_blocking(move || {
+            let _lock = acquire_lock(&lock_path, LockMode::Shared)?;
+            let stamp = index_stamp(&index_path)?;
+            if let Some(cached) = cache.current(&stamp) {
+                return Ok(cached);
+            }
+            cache.record_load();
+            let index = index::load(&index_path)?;
+            Ok(cache.store(stamp, index))
+        })
+        .await
+    }
+
+    /// 在持有共享索引锁的情况下取一份当前缓存快照。
+    ///
+    /// 锁由 OS 内核持有；写者（本进程或其他进程）必须取得排他锁，因此快照
+    /// 与磁盘索引一致。若缓存恰好在等待锁期间失效，则释放锁后重新加载再试。
+    async fn locked_index_snapshot(&self) -> Result<(Arc<CachedIndex>, FileLock), KeyVaultError> {
+        loop {
+            let cache = Arc::clone(&self.index_cache);
+            let index_path = self.index_path();
+            let lock_path = self.lock_path();
+            let outcome = Self::run_blocking(move || {
+                let lock = acquire_lock(&lock_path, LockMode::Shared)?;
+                let stamp = index_stamp(&index_path)?;
+                Ok(cache.current(&stamp).map(|cached| (cached, lock)))
+            })
+            .await?;
+            if let Some(found) = outcome {
+                return Ok(found);
+            }
+            self.ensure_index_current().await?;
+        }
+    }
+
     async fn ensure_cached(&self, key_id: &KeyId) -> Result<(), KeyVaultError> {
         if self.unlocked.read().await.contains_key(key_id) {
             return Ok(());
         }
-        // 解密/Argon2/文件 IO 都在锁外完成，避免阻塞其他密钥操作。
+        let flight = {
+            let mut flights = self
+                .unlock_flights
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Arc::clone(
+                flights
+                    .entry(key_id.clone())
+                    .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+            )
+        };
+        let _flight = flight.lock().await;
+        let result = self.load_or_unlock_cached(key_id).await;
+        let mut flights = self
+            .unlock_flights
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if flights
+            .get(key_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &flight))
+        {
+            flights.remove(key_id);
+        }
+        drop(flights);
+        drop(_flight);
+        result
+    }
+
+    async fn load_or_unlock_cached(&self, key_id: &KeyId) -> Result<(), KeyVaultError> {
+        if self.unlocked.read().await.contains_key(key_id) {
+            return Ok(());
+        }
+        // 解密/Argon2/文件 IO 都在锁外和 blocking 线程上完成。
         let entry = {
-            let lock = acquire_lock(&self.lock_path(), LockMode::Shared)?;
-            let index = index::load(&self.index_path())?;
+            let (index, lock) = self.locked_index_snapshot().await?;
             let entry = index.find(&key_id.0).cloned();
-            drop(index);
             drop(lock);
             entry.ok_or_else(|| KeyVaultError::KeyNotFound(key_id.0.clone()))?
         };
-        let unlocked = self.unlock_entry(key_id, &entry)?;
+        let base = self.path.clone();
+        let password = self.password.clone();
+        let key_id_for_unlock = key_id.clone();
+        let unlocked = Self::run_blocking(move || {
+            Self::unlock_entry_at(&base, &password, &key_id_for_unlock, &entry)
+        })
+        .await?;
         let mut guard = self.unlocked.write().await;
         guard.entry(key_id.clone()).or_insert(unlocked);
         Ok(())
@@ -365,34 +606,47 @@ impl KeyVault for FileKeystore {
         let (keypair, local_id) = Self::generate_keypair(algorithm)?;
         let key_id = KeyId::new(namespace, &local_id);
         let file_name = Self::file_name(&key_id);
-        let path = self.key_path(namespace, &file_name);
         let seed = Zeroizing::new(match &keypair {
             Keypair::Ed25519(signing_key) => signing_key.to_bytes().to_vec(),
             Keypair::Sr25519(secret_key) => secret_key.to_bytes().to_vec(),
         });
-        let file_bytes = self.encrypt_plaintext(namespace, algorithm, &seed[..])?;
-        drop(seed);
-
-        let lock = acquire_lock(&self.lock_path(), LockMode::Exclusive)?;
-        // 重新从磁盘加载，避免覆盖其他进程的索引更新。
-        let mut disk_index = index::load(&self.index_path())?;
-        if disk_index.find(&key_id.0).is_some() {
-            return Err(KeyVaultError::KeyAlreadyExists(key_id.0));
-        }
-        atomic_write(&path, &file_bytes)?;
-        disk_index.upsert(KeyEntry {
-            key_id: key_id.0.clone(),
-            namespace,
-            algorithm,
-            file: file_name,
-            created_at: now_unix(),
-        });
-        if let Err(error) = index::save(&self.index_path(), &disk_index) {
-            // 索引未写入则回滚已写入的密钥文件，避免留下不可见孤儿文件。
-            let _ = std::fs::remove_file(&path);
-            return Err(error);
-        }
-        drop(lock);
+        let base = self.path.clone();
+        let password = self.password.clone();
+        let cache = Arc::clone(&self.index_cache);
+        let save_key_id = key_id.0.clone();
+        Self::run_blocking(move || -> Result<(), KeyVaultError> {
+            let file_bytes =
+                Self::encrypt_plaintext_with_password(&password, namespace, algorithm, &seed[..])?;
+            let key_file = base.join(namespace.dir_name()).join(&file_name);
+            let index_path = base.join("index.json");
+            let _lock = acquire_lock(&base.join(".index.lock"), LockMode::Exclusive)?;
+            // 重新从磁盘加载，避免覆盖其他进程的索引更新。
+            let mut disk_index = index::load(&index_path)?;
+            if disk_index.find(&save_key_id).is_some() {
+                return Err(KeyVaultError::KeyAlreadyExists(save_key_id));
+            }
+            atomic_write(&key_file, &file_bytes)?;
+            disk_index.upsert(KeyEntry {
+                key_id: save_key_id,
+                namespace,
+                algorithm,
+                file: file_name,
+                created_at: now_unix(),
+            });
+            if let Err(error) = index::save(&index_path, &disk_index) {
+                // 索引未写入则回滚已写入的密钥文件，避免留下不可见孤儿文件。
+                let _ = std::fs::remove_file(&key_file);
+                return Err(error);
+            }
+            match index_stamp(&index_path) {
+                Ok(stamp) => {
+                    cache.store(stamp, disk_index);
+                }
+                Err(_) => cache.clear(),
+            }
+            Ok(())
+        })
+        .await?;
 
         self.unlocked
             .write()
@@ -403,13 +657,12 @@ impl KeyVault for FileKeystore {
 
     async fn load(&self, key_id: &KeyId) -> Result<(), KeyVaultError> {
         self.ensure_cached(key_id).await?;
-        let lock = acquire_lock(&self.lock_path(), LockMode::Shared)?;
-        let index = index::load(&self.index_path())?;
+        let (index, lock) = self.locked_index_snapshot().await?;
         let entry = index.find(&key_id.0).cloned();
-        drop(index);
         match entry {
             Some(entry) => {
                 Self::validate_entry(key_id, &entry)?;
+                drop(lock);
                 Ok(())
             }
             None => {
@@ -422,10 +675,8 @@ impl KeyVault for FileKeystore {
 
     async fn sign(&self, key_id: &KeyId, payload: &[u8]) -> Result<Signature, KeyVaultError> {
         self.ensure_cached(key_id).await?;
-        let lock = acquire_lock(&self.lock_path(), LockMode::Shared)?;
-        let index = index::load(&self.index_path())?;
+        let (index, lock) = self.locked_index_snapshot().await?;
         let entry = index.find(&key_id.0).cloned();
-        drop(index);
         let Some(entry) = entry else {
             drop(lock);
             self.unlocked.write().await.remove(key_id);
@@ -448,10 +699,8 @@ impl KeyVault for FileKeystore {
 
     async fn public_key(&self, key_id: &KeyId) -> Result<PublicKey, KeyVaultError> {
         self.ensure_cached(key_id).await?;
-        let lock = acquire_lock(&self.lock_path(), LockMode::Shared)?;
-        let index = index::load(&self.index_path())?;
+        let (index, lock) = self.locked_index_snapshot().await?;
         let entry = index.find(&key_id.0).cloned();
-        drop(index);
         let Some(entry) = entry else {
             drop(lock);
             self.unlocked.write().await.remove(key_id);
@@ -483,9 +732,9 @@ impl KeyVault for FileKeystore {
         &self,
         namespace: Option<KeyNamespace>,
     ) -> Result<Vec<KeyId>, KeyVaultError> {
-        let lock = acquire_lock(&self.lock_path(), LockMode::Shared)?;
-        let index = index::load(&self.index_path())?;
+        let (index, lock) = self.locked_index_snapshot().await?;
         let mut keys: Vec<KeyId> = index
+            .index
             .keys
             .iter()
             .filter(|entry| namespace.is_none_or(|expected| entry.namespace == expected))
@@ -501,30 +750,42 @@ impl KeyVault for FileKeystore {
     }
 
     async fn delete(&self, key_id: &KeyId) -> Result<(), KeyVaultError> {
-        let index_path = self.index_path();
-        let lock = acquire_lock(&self.lock_path(), LockMode::Exclusive)?;
-        let mut disk_index = index::load(&index_path)?;
-        if let Some(entry) = disk_index.find(&key_id.0).cloned() {
-            let path = self.key_path(entry.namespace, &entry.file);
-            disk_index.remove(&key_id.0);
-            index::save(&index_path, &disk_index)?;
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    // 索引已删除但密钥文件删除失败：尽量恢复索引，保持磁盘一致。
-                    let mut rollback = disk_index;
-                    rollback.upsert(entry);
-                    if let Err(rollback_error) = index::save(&index_path, &rollback) {
-                        return Err(KeyVaultError::IoError(format!(
-                            "failed to remove key file: {error}; failed to restore index: {rollback_error}"
-                        )));
+        let base = self.path.clone();
+        let cache = Arc::clone(&self.index_cache);
+        let delete_key_id = key_id.0.clone();
+        Self::run_blocking(move || -> Result<(), KeyVaultError> {
+            let index_path = base.join("index.json");
+            let _lock = acquire_lock(&base.join(".index.lock"), LockMode::Exclusive)?;
+            let mut disk_index = index::load(&index_path)?;
+            if let Some(entry) = disk_index.find(&delete_key_id).cloned() {
+                let key_file = base.join(entry.namespace.dir_name()).join(&entry.file);
+                disk_index.remove(&delete_key_id);
+                index::save(&index_path, &disk_index)?;
+                match std::fs::remove_file(&key_file) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        // 索引已删除但密钥文件删除失败：尽量恢复索引，保持磁盘一致。
+                        let mut rollback = disk_index;
+                        rollback.upsert(entry);
+                        if let Err(rollback_error) = index::save(&index_path, &rollback) {
+                            return Err(KeyVaultError::IoError(format!(
+                                "failed to remove key file: {error}; failed to restore index: {rollback_error}"
+                            )));
+                        }
+                        return Err(KeyVaultError::IoError(error.to_string()));
                     }
-                    return Err(KeyVaultError::IoError(error.to_string()));
                 }
             }
-        }
-        drop(lock);
+            match index_stamp(&index_path) {
+                Ok(stamp) => {
+                    cache.store(stamp, disk_index);
+                }
+                Err(_) => cache.clear(),
+            }
+            Ok(())
+        })
+        .await?;
         self.unlocked.write().await.remove(key_id);
         Ok(())
     }
@@ -553,10 +814,8 @@ impl KeyVault for FileKeystore {
                 expected: expected_algorithm,
             });
         }
-        let lock = acquire_lock(&self.lock_path(), LockMode::Shared)?;
-        let index = index::load(&self.index_path())?;
+        let (index, lock) = self.locked_index_snapshot().await?;
         let entry = index.find(&key_id.0).cloned();
-        drop(index);
         let Some(entry) = entry else {
             drop(lock);
             self.unlocked.write().await.remove(key_id);
@@ -600,10 +859,8 @@ impl KeyVault for FileKeystore {
             )));
         }
         self.ensure_cached(key_id).await?;
-        let lock = acquire_lock(&self.lock_path(), LockMode::Shared)?;
-        let index = index::load(&self.index_path())?;
+        let (index, lock) = self.locked_index_snapshot().await?;
         let entry = index.find(&key_id.0).cloned();
-        drop(index);
         let Some(entry) = entry else {
             drop(lock);
             self.unlocked.write().await.remove(key_id);
@@ -663,5 +920,45 @@ fn sign_with(
             actual: algorithm,
             expected: algorithm,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_stale_index_reads_share_one_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys");
+        let password = SecretString::from("password".to_string());
+        let reader = Arc::new(FileKeystore::new(path.clone(), password.clone()).unwrap());
+        let writer = FileKeystore::new(path, password).unwrap();
+        writer
+            .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
+            .await
+            .unwrap();
+
+        // The reader was constructed before the writer changed index.json, so
+        // its cache is stale.
+        let before = reader.index_cache.loads.load(Ordering::SeqCst);
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let reader = Arc::clone(&reader);
+            tasks.push(tokio::spawn(async move {
+                reader.list_keys(None).await.unwrap()
+            }));
+        }
+        for task in tasks {
+            assert_eq!(task.await.unwrap().len(), 1);
+        }
+        let loads = reader.index_cache.loads.load(Ordering::SeqCst) - before;
+        assert_eq!(
+            loads, 1,
+            "concurrent stale index reads must share a single reload"
+        );
     }
 }
