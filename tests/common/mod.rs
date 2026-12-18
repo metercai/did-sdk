@@ -29,7 +29,7 @@ pub async fn assert_roundtrip(sdk: &DidSdk) {
         )
         .await
         .expect("sign");
-    assert!(keyvault_core::crypto::ed25519::verify(
+    assert!(did_sdk::keyvault_core::crypto::ed25519::verify(
         &public.0,
         message,
         &signature.0

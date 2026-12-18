@@ -9,8 +9,8 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::Zeroize;
 
-use crate::crypto::{account_id_to_ss58, encode_did_key};
-use crate::{
+use crate::keyvault_core::crypto::{account_id_to_ss58, encode_did_key};
+use crate::keyvault_core::{
     DerivedSecret, KeyAlgorithm, KeyId, KeyNamespace, KeyVault, KeyVaultError, Keypair, PublicKey,
     Signature,
 };
@@ -237,7 +237,30 @@ fn derive_ed25519_secret(
     Ok(DerivedSecret::new(out))
 }
 
+fn sign_with(
+    keypair: &Keypair,
+    algorithm: KeyAlgorithm,
+    payload: &[u8],
+) -> Result<Signature, KeyVaultError> {
+    match (algorithm, keypair) {
+        (KeyAlgorithm::Ed25519, Keypair::Ed25519(signing_key)) => {
+            Ok(Signature(signing_key.sign(payload).to_bytes().to_vec()))
+        }
+        (KeyAlgorithm::Sr25519, Keypair::Sr25519(secret_key)) => {
+            let public_key = secret_key.to_public();
+            let signature = secret_key.sign_simple(b"substrate", payload, &public_key);
+            Ok(Signature(signature.to_bytes().to_vec()))
+        }
+        _ => Err(KeyVaultError::AlgorithmMismatch {
+            key: String::new(),
+            actual: algorithm,
+            expected: algorithm,
+        }),
+    }
+}
+
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::derive_ed25519_secret;
 
@@ -259,27 +282,5 @@ mod tests {
             hex::encode(code.as_bytes()),
             "7b95df641894cbad34c864d0755b834b4841edc6464b0f15c470639a3b30af57"
         );
-    }
-}
-
-fn sign_with(
-    keypair: &Keypair,
-    algorithm: KeyAlgorithm,
-    payload: &[u8],
-) -> Result<Signature, KeyVaultError> {
-    match (algorithm, keypair) {
-        (KeyAlgorithm::Ed25519, Keypair::Ed25519(signing_key)) => {
-            Ok(Signature(signing_key.sign(payload).to_bytes().to_vec()))
-        }
-        (KeyAlgorithm::Sr25519, Keypair::Sr25519(secret_key)) => {
-            let public_key = secret_key.to_public();
-            let signature = secret_key.sign_simple(b"substrate", payload, &public_key);
-            Ok(Signature(signature.to_bytes().to_vec()))
-        }
-        _ => Err(KeyVaultError::AlgorithmMismatch {
-            key: String::new(),
-            actual: algorithm,
-            expected: algorithm,
-        }),
     }
 }

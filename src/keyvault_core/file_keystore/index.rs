@@ -4,8 +4,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::fsutil::atomic_write;
-use crate::{KeyAlgorithm, KeyNamespace, KeyVaultError};
+use crate::keyvault_core::fsutil::atomic_write;
+use crate::keyvault_core::{KeyAlgorithm, KeyNamespace, KeyVaultError};
 
 /// 索引格式版本。
 pub const INDEX_VERSION: u8 = 2;

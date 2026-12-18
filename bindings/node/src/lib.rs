@@ -136,7 +136,7 @@ impl DidSdk {
     ) -> napi::Result<serde_json::Value> {
         let local = self
             .inner
-            .attach_did_key(&did, keyvault_core::KeyId(key_id), label)
+            .attach_did_key(&did, did_sdk::keyvault_core::KeyId(key_id), label)
             .map_err(to_napi_err)?;
         to_json(&local)
     }
@@ -410,7 +410,7 @@ impl DidSdk {
         vc_type: String,
         vc_hash: String,
     ) -> Buffer {
-        Buffer::from(keyvault_core::signing_input::issued_vc_v1(
+        Buffer::from(did_sdk::keyvault_core::signing_input::issued_vc_v1(
             &issuer_did,
             &subject_did,
             &vc_type,
@@ -425,14 +425,14 @@ impl DidSdk {
         domain: String,
         vc_hashes: Vec<String>,
     ) -> Buffer {
-        Buffer::from(keyvault_core::signing_input::vp_v1(
+        Buffer::from(did_sdk::keyvault_core::signing_input::vp_v1(
             &holder, &challenge, &domain, &vc_hashes,
         ))
     }
 
     #[napi(js_name = "gatewayAccessV1Bytes")]
     pub fn gateway_access_v1_bytes(did: String, agent_email: String, challenge: String) -> Buffer {
-        Buffer::from(keyvault_core::signing_input::gateway_access_v1(
+        Buffer::from(did_sdk::keyvault_core::signing_input::gateway_access_v1(
             &did,
             &agent_email,
             &challenge,
@@ -447,7 +447,7 @@ impl DidSdk {
         disclosures_hash: String,
         vc_hashes: Vec<String>,
     ) -> Buffer {
-        Buffer::from(keyvault_core::signing_input::vp_sd_v1(
+        Buffer::from(did_sdk::keyvault_core::signing_input::vp_sd_v1(
             &holder,
             &challenge,
             &domain,
@@ -465,14 +465,16 @@ impl DidSdk {
         business_types: Vec<String>,
         authorized_domains: Vec<String>,
     ) -> Buffer {
-        Buffer::from(keyvault_core::signing_input::participant_registration_v1(
-            participant_id,
-            &controller_did,
-            &operator,
-            &chain_role,
-            &business_types,
-            &authorized_domains,
-        ))
+        Buffer::from(
+            did_sdk::keyvault_core::signing_input::participant_registration_v1(
+                participant_id,
+                &controller_did,
+                &operator,
+                &chain_role,
+                &business_types,
+                &authorized_domains,
+            ),
+        )
     }
 
     #[napi(js_name = "operatorRotationV1Bytes")]
@@ -481,7 +483,7 @@ impl DidSdk {
         new_operator: String,
         timestamp: u32,
     ) -> Buffer {
-        Buffer::from(keyvault_core::signing_input::operator_rotation_v1(
+        Buffer::from(did_sdk::keyvault_core::signing_input::operator_rotation_v1(
             participant_id,
             &new_operator,
             u64::from(timestamp),
@@ -494,11 +496,13 @@ impl DidSdk {
         new_controller_did: String,
         timestamp: u32,
     ) -> Buffer {
-        Buffer::from(keyvault_core::signing_input::controller_did_rotation_v1(
-            participant_id,
-            &new_controller_did,
-            u64::from(timestamp),
-        ))
+        Buffer::from(
+            did_sdk::keyvault_core::signing_input::controller_did_rotation_v1(
+                participant_id,
+                &new_controller_did,
+                u64::from(timestamp),
+            ),
+        )
     }
 
     #[napi(js_name = "delegationAuthorizationV1Bytes")]
@@ -508,12 +512,14 @@ impl DidSdk {
         delegate_operator: String,
         timestamp: u32,
     ) -> Buffer {
-        Buffer::from(keyvault_core::signing_input::delegation_authorization_v1(
-            &vc_hash,
-            &delegate_did,
-            &delegate_operator,
-            u64::from(timestamp),
-        ))
+        Buffer::from(
+            did_sdk::keyvault_core::signing_input::delegation_authorization_v1(
+                &vc_hash,
+                &delegate_did,
+                &delegate_operator,
+                u64::from(timestamp),
+            ),
+        )
     }
 
     #[napi(js_name = "ed25519SignWithSeed")]
@@ -524,7 +530,7 @@ impl DidSdk {
             .try_into()
             .map_err(|_| napi::Error::from_reason("InvalidArgument: seed must be 32 bytes"))?;
         Ok(Buffer::from(
-            keyvault_core::crypto::ed25519::sign_with_seed(&seed, payload.as_ref()),
+            did_sdk::keyvault_core::crypto::ed25519::sign_with_seed(&seed, payload.as_ref()),
         ))
     }
 }

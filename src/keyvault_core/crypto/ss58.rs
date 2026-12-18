@@ -3,8 +3,8 @@
 //! 布局：prefix(1 或 2 字节) | account_id(32) | checksum(2)
 //! checksum = BLAKE2b-512(b"SS58PRE" || prefix || account_id)[0..2]
 
-use crate::KeyVaultError;
-use crate::crypto::blake2::blake2b512;
+use crate::keyvault_core::KeyVaultError;
+use crate::keyvault_core::crypto::blake2::blake2b512;
 
 const SS58_PREFIX: &[u8] = b"SS58PRE";
 const ACCOUNT_ID_LEN: usize = 32;

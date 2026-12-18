@@ -4,7 +4,7 @@ use serde::de::Error as _;
 use serde::ser::SerializeTuple;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use keyvault_core::KeyId;
+use crate::keyvault_core::KeyId;
 
 use crate::DidSdkError;
 
@@ -73,7 +73,7 @@ impl DelegationAuthorization {
     ///
     /// 直接调用 `keyvault-core` 的参考实现，不自行拼接格式字符串。
     pub fn signing_input(&self) -> Vec<u8> {
-        keyvault_core::signing_input::delegation_authorization_v1(
+        crate::keyvault_core::signing_input::delegation_authorization_v1(
             &self.vc_hash,
             &self.delegate_did,
             &self.delegate_operator,
@@ -111,8 +111,8 @@ impl DelegationAuthorization {
     /// 链主侧仍应独立验签（不信任客户端），本方法主要用于客户端自检与测试。
     pub fn verify(&self) -> Result<(), DidSdkError> {
         self.validate()?;
-        let public_key =
-            keyvault_core::crypto::decode_did_key_pubkey(&self.signer_did).map_err(|error| {
+        let public_key = crate::keyvault_core::crypto::decode_did_key_pubkey(&self.signer_did)
+            .map_err(|error| {
                 DidSdkError::InvalidArgument(format!("invalid signer_did: {error}"))
             })?;
         if self.signature.len() != 64 {
@@ -121,7 +121,7 @@ impl DelegationAuthorization {
                 self.signature.len()
             )));
         }
-        if keyvault_core::crypto::ed25519::verify(
+        if crate::keyvault_core::crypto::ed25519::verify(
             &public_key,
             &self.signing_input(),
             &self.signature,
@@ -372,10 +372,10 @@ impl Disclosure {
         name: impl Into<String>,
         value: serde_json::Value,
     ) -> Result<Self, DidSdkError> {
-        let salt = keyvault_core::sd::generate_salt()
+        let salt = crate::keyvault_core::sd::generate_salt()
             .map_err(|error| DidSdkError::SigningFailed(error.to_string()))?;
         Ok(Self {
-            salt: keyvault_core::sd::base64url_encode(&salt),
+            salt: crate::keyvault_core::sd::base64url_encode(&salt),
             name: name.into(),
             value,
         })
@@ -383,9 +383,9 @@ impl Disclosure {
 
     /// 重算 `_sd` 中的哈希字符串。
     pub fn hash_string(&self) -> Result<String, DidSdkError> {
-        let salt = keyvault_core::sd::base64url_decode(&self.salt)
+        let salt = crate::keyvault_core::sd::base64url_decode(&self.salt)
             .map_err(|error| DidSdkError::InvalidArgument(error.to_string()))?;
-        keyvault_core::sd::disclosure_hash_string(&salt, &self.name, &self.value)
+        crate::keyvault_core::sd::disclosure_hash_string(&salt, &self.name, &self.value)
             .map_err(|error| DidSdkError::SigningFailed(error.to_string()))
     }
 }

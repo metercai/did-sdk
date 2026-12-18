@@ -5,7 +5,7 @@
 //! ```
 //! 头部（magic|version|namespace|algorithm|salt）作为 AEAD 的 AAD。
 
-use crate::{KeyAlgorithm, KeyNamespace, KeyVaultError};
+use crate::keyvault_core::{KeyAlgorithm, KeyNamespace, KeyVaultError};
 
 /// 文件魔数。
 pub const MAGIC: &[u8; 4] = b"KVLT";

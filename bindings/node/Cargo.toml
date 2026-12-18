@@ -10,7 +10,6 @@ crate-type = ["cdylib"]
 
 [dependencies]
 did-sdk = { path = "../.." }
-keyvault-core = { path = "../../keyvault-core" }
 napi = { workspace = true }
 napi-derive = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }

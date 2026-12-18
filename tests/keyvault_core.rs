@@ -2,14 +2,14 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use ed25519_dalek::Signer as _;
-use keyvault_core::crypto::{
+use did_sdk::keyvault_core::crypto::{
     account_id_to_ss58, blake2::blake2b256, encode_did_key, ss58_to_account_id,
 };
-use keyvault_core::{
+use did_sdk::keyvault_core::{
     FileKeystore, KeyAlgorithm, KeyId, KeyNamespace, KeyVault, KeyVaultError, MemoryKeystore,
     PasswordSource,
 };
+use ed25519_dalek::Signer as _;
 use secrecy::SecretString;
 
 #[tokio::test]
@@ -22,11 +22,11 @@ async fn memory_keystore_namespace_roundtrip() {
     assert!(client_key.0.starts_with("client-did/"));
     assert_eq!(client_key.namespace(), Some(KeyNamespace::ClientDid));
     let public = vault.public_key(&client_key).await.unwrap();
-    let keyvault_core::PublicKey::Ed25519(public_bytes) = public else {
+    let did_sdk::keyvault_core::PublicKey::Ed25519(public_bytes) = public else {
         panic!("expected ed25519");
     };
     let signature = vault.sign(&client_key, b"hello").await.unwrap();
-    assert!(keyvault_core::crypto::ed25519::verify(
+    assert!(did_sdk::keyvault_core::crypto::ed25519::verify(
         &public_bytes,
         b"hello",
         &signature.0
@@ -44,13 +44,13 @@ async fn memory_keystore_namespace_roundtrip() {
         .await
         .unwrap();
     assert!(chain_key.0.starts_with("chain-account/"));
-    let keyvault_core::PublicKey::Sr25519(chain_public) =
+    let did_sdk::keyvault_core::PublicKey::Sr25519(chain_public) =
         vault.public_key(&chain_key).await.unwrap()
     else {
         panic!("expected sr25519");
     };
     let signature = vault.sign(&chain_key, b"extrinsic").await.unwrap();
-    assert!(keyvault_core::crypto::sr25519::verify(
+    assert!(did_sdk::keyvault_core::crypto::sr25519::verify(
         &chain_public,
         b"extrinsic",
         &signature.0
@@ -159,10 +159,10 @@ async fn file_keystore_namespace_layout_and_reload() {
 
     let signature = vault.sign(&client_key, b"payload").await.unwrap();
     let public = match vault.public_key(&client_key).await.unwrap() {
-        keyvault_core::PublicKey::Ed25519(bytes) => bytes,
+        did_sdk::keyvault_core::PublicKey::Ed25519(bytes) => bytes,
         _ => panic!("expected ed25519"),
     };
-    assert!(keyvault_core::crypto::ed25519::verify(
+    assert!(did_sdk::keyvault_core::crypto::ed25519::verify(
         &public,
         b"payload",
         &signature.0
@@ -219,11 +219,11 @@ fn did_key_roundtrip_and_rejects_bad_prefix() {
     let did = encode_did_key(&public);
     assert!(did.starts_with("did:key:z"));
     assert_eq!(
-        keyvault_core::crypto::decode_did_key_pubkey(&did).unwrap(),
+        did_sdk::keyvault_core::crypto::decode_did_key_pubkey(&did).unwrap(),
         public
     );
-    assert!(keyvault_core::crypto::decode_did_key_pubkey("did:key:zNotAKey").is_err());
-    assert!(keyvault_core::crypto::decode_did_key_pubkey("did:example:123").is_err());
+    assert!(did_sdk::keyvault_core::crypto::decode_did_key_pubkey("did:key:zNotAKey").is_err());
+    assert!(did_sdk::keyvault_core::crypto::decode_did_key_pubkey("did:example:123").is_err());
 }
 
 #[test]
@@ -252,7 +252,7 @@ async fn password_sources() {
     let direct = PasswordSource::Direct(SecretString::from("direct".to_string()));
     assert_eq!(
         secrecy::ExposeSecret::expose_secret(
-            &keyvault_core::resolve_password(&direct).expect("direct")
+            &did_sdk::keyvault_core::resolve_password(&direct).expect("direct")
         ),
         "direct"
     );
@@ -262,7 +262,7 @@ async fn password_sources() {
     let source = PasswordSource::File(file);
     assert_eq!(
         secrecy::ExposeSecret::expose_secret(
-            &keyvault_core::resolve_password(&source).expect("file")
+            &did_sdk::keyvault_core::resolve_password(&source).expect("file")
         ),
         "from-file"
     );
@@ -271,9 +271,9 @@ async fn password_sources() {
     let source = PasswordSource::AutoGenerate {
         target_file: target.clone(),
     };
-    let generated = keyvault_core::resolve_password(&source).expect("auto");
+    let generated = did_sdk::keyvault_core::resolve_password(&source).expect("auto");
     assert!(target.exists());
-    let generated_again = keyvault_core::resolve_password(&source).expect("auto again");
+    let generated_again = did_sdk::keyvault_core::resolve_password(&source).expect("auto again");
     assert_eq!(
         secrecy::ExposeSecret::expose_secret(&generated),
         secrecy::ExposeSecret::expose_secret(&generated_again)
@@ -290,7 +290,7 @@ async fn password_sources() {
 fn env_password_source() {
     temp_env::with_vars([("KV_TEST_PASSWORD", Some("from-env"))], || {
         let source = PasswordSource::Env("KV_TEST_PASSWORD".into());
-        let password = keyvault_core::resolve_password(&source).unwrap();
+        let password = did_sdk::keyvault_core::resolve_password(&source).unwrap();
         assert_eq!(secrecy::ExposeSecret::expose_secret(&password), "from-env");
     });
 }
@@ -352,7 +352,7 @@ fn sr25519_verify_matches_schnorrkel() {
     let public = keypair.public.to_bytes();
     let message = b"sr25519 message";
     let signature = keypair.sign(signing_context(b"substrate").bytes(message));
-    assert!(keyvault_core::crypto::sr25519::verify(
+    assert!(did_sdk::keyvault_core::crypto::sr25519::verify(
         &public,
         message,
         &signature.to_bytes()
@@ -363,8 +363,8 @@ fn sr25519_verify_matches_schnorrkel() {
 fn fixed_seed_signature_is_deterministic() {
     let seed = [0x11u8; 32];
     let payload = b"deterministic";
-    let first = keyvault_core::crypto::ed25519::sign_with_seed(&seed, payload);
-    let second = keyvault_core::crypto::ed25519::sign_with_seed(&seed, payload);
+    let first = did_sdk::keyvault_core::crypto::ed25519::sign_with_seed(&seed, payload);
+    let second = did_sdk::keyvault_core::crypto::ed25519::sign_with_seed(&seed, payload);
     assert_eq!(first, second);
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
     let expected = signing_key.sign(payload).to_bytes().to_vec();

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use keyvault_core::crypto::{blake2::blake2b256, decode_did_key_pubkey, encode_did_key};
+use crate::keyvault_core::crypto::{blake2::blake2b256, decode_did_key_pubkey, encode_did_key};
 use multibase::Base;
 
 use crate::{DidDocument, DidSdkError, PeerNumalgo, VerificationMethod};

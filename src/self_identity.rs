@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault, PublicKey};
 use async_trait::async_trait;
-use keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault, PublicKey};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::core::{block_on_future, map_vault_err};
@@ -452,7 +452,7 @@ impl SelfIdentityManager {
 
     async fn did_for_key(&self, key_id: &KeyId) -> Result<String, DidSdkError> {
         match self.vault.public_key(key_id).await.map_err(map_vault_err)? {
-            PublicKey::Ed25519(bytes) => Ok(keyvault_core::crypto::encode_did_key(&bytes)),
+            PublicKey::Ed25519(bytes) => Ok(crate::keyvault_core::crypto::encode_did_key(&bytes)),
             PublicKey::Sr25519(_) => Err(DidSdkError::UnsupportedDidMethod(
                 "self identity requires an Ed25519 key".into(),
             )),
@@ -478,11 +478,12 @@ impl SelfIdentityManager {
             )
             .collect();
         for key_id in keys {
-            let did =
-                match block_on_future(self.vault.public_key(&key_id)).map_err(map_vault_err)? {
-                    PublicKey::Ed25519(bytes) => keyvault_core::crypto::encode_did_key(&bytes),
-                    PublicKey::Sr25519(_) => continue,
-                };
+            let did = match block_on_future(self.vault.public_key(&key_id))
+                .map_err(map_vault_err)?
+            {
+                PublicKey::Ed25519(bytes) => crate::keyvault_core::crypto::encode_did_key(&bytes),
+                PublicKey::Sr25519(_) => continue,
+            };
             if known_dids.iter().any(|known| known == &did) {
                 continue;
             }

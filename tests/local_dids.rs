@@ -9,10 +9,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use did_sdk::{DidSdkConfig, SigningContext, build_did_sdk, build_did_sdk_with_vault};
-use keyvault_core::{
+use did_sdk::keyvault_core::{
     KeyAlgorithm, KeyNamespace, KeyVault, MemoryKeystore, PublicKey, crypto::encode_did_key,
 };
+use did_sdk::{DidSdkConfig, SigningContext, build_did_sdk, build_did_sdk_with_vault};
 use secrecy::SecretString;
 
 fn config(dir: &Path) -> DidSdkConfig {

@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use secrecy::{ExposeSecret, SecretString};
 
-use crate::KeyVaultError;
-use crate::fsutil::{create_private_file, read_trimmed};
+use crate::keyvault_core::KeyVaultError;
+use crate::keyvault_core::fsutil::{create_private_file, read_trimmed};
 
 /// 密码来源。
 pub enum PasswordSource {

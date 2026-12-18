@@ -143,10 +143,10 @@ jobs:
           mkdir -p release-bin
           if [[ "${{ matrix.target }}" == *musl* ]]; then
             cargo zigbuild --locked --target ${{ matrix.target }} --release \
-              -p did-sdk -p did-sdk-client -p did-sdk-server -p keyvault-core --example mini_cli
+              -p did-sdk --example mini_cli
           else
             cargo build --locked --target ${{ matrix.target }} --release \
-              -p did-sdk -p did-sdk-client -p did-sdk-server -p keyvault-core --example mini_cli
+              -p did-sdk --example mini_cli
           fi
           if [[ "${{ matrix.target }}" == *windows* ]]; then
             cp target/${{ matrix.target }}/release/examples/mini_cli.exe release-bin/mini-cli-${{ matrix.target }}.exe

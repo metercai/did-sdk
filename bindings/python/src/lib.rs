@@ -158,7 +158,7 @@ impl DidSdk {
     ) -> PyResult<Py<PyAny>> {
         let local = self
             .inner
-            .attach_did_key(&did, keyvault_core::KeyId(key_id), label)
+            .attach_did_key(&did, did_sdk::keyvault_core::KeyId(key_id), label)
             .map_err(to_pyerr)?;
         to_py_object(py, &local)
     }
@@ -426,7 +426,12 @@ impl DidSdk {
     ) -> Py<PyBytes> {
         bytes(
             py,
-            keyvault_core::signing_input::issued_vc_v1(issuer_did, subject_did, vc_type, vc_hash),
+            did_sdk::keyvault_core::signing_input::issued_vc_v1(
+                issuer_did,
+                subject_did,
+                vc_type,
+                vc_hash,
+            ),
         )
     }
 
@@ -440,7 +445,7 @@ impl DidSdk {
     ) -> Py<PyBytes> {
         bytes(
             py,
-            keyvault_core::signing_input::vp_v1(holder, challenge, domain, &vc_hashes),
+            did_sdk::keyvault_core::signing_input::vp_v1(holder, challenge, domain, &vc_hashes),
         )
     }
 
@@ -455,7 +460,7 @@ impl DidSdk {
     ) -> Py<PyBytes> {
         bytes(
             py,
-            keyvault_core::signing_input::vp_sd_v1(
+            did_sdk::keyvault_core::signing_input::vp_sd_v1(
                 holder,
                 challenge,
                 domain,
@@ -474,7 +479,7 @@ impl DidSdk {
     ) -> Py<PyBytes> {
         bytes(
             py,
-            keyvault_core::signing_input::gateway_access_v1(did, agent_email, challenge),
+            did_sdk::keyvault_core::signing_input::gateway_access_v1(did, agent_email, challenge),
         )
     }
 
@@ -491,7 +496,7 @@ impl DidSdk {
     ) -> Py<PyBytes> {
         bytes(
             py,
-            keyvault_core::signing_input::participant_registration_v1(
+            did_sdk::keyvault_core::signing_input::participant_registration_v1(
                 participant_id,
                 controller_did,
                 operator,
@@ -511,7 +516,7 @@ impl DidSdk {
     ) -> Py<PyBytes> {
         bytes(
             py,
-            keyvault_core::signing_input::operator_rotation_v1(
+            did_sdk::keyvault_core::signing_input::operator_rotation_v1(
                 participant_id,
                 new_operator,
                 timestamp,
@@ -528,7 +533,7 @@ impl DidSdk {
     ) -> Py<PyBytes> {
         bytes(
             py,
-            keyvault_core::signing_input::controller_did_rotation_v1(
+            did_sdk::keyvault_core::signing_input::controller_did_rotation_v1(
                 participant_id,
                 new_controller_did,
                 timestamp,
@@ -546,7 +551,7 @@ impl DidSdk {
     ) -> Py<PyBytes> {
         bytes(
             py,
-            keyvault_core::signing_input::delegation_authorization_v1(
+            did_sdk::keyvault_core::signing_input::delegation_authorization_v1(
                 vc_hash,
                 delegate_did,
                 delegate_operator,
@@ -568,7 +573,7 @@ impl DidSdk {
             .map_err(|_| PyValueError::new_err("seed must be 32 bytes"))?;
         Ok(bytes(
             py,
-            keyvault_core::crypto::ed25519::sign_with_seed(&seed, &payload),
+            did_sdk::keyvault_core::crypto::ed25519::sign_with_seed(&seed, &payload),
         ))
     }
 }

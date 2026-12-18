@@ -1,11 +1,10 @@
 # Selective Disclosure Interoperability Contract
 
-This document fixes the byte-level contract between `did-sdk` / `keyvault-core` and `chain-sdk`
-for VC-native salted-hash selective disclosure. Both sides must use the same primitives; no
-independent implementations are permitted.
+This document fixes the byte-level contract between `did-sdk` and `chain-sdk` for VC-native
+salted-hash selective disclosure. Both sides must use the same primitives; no independent
+implementations are permitted.
 
 Related: [DidSdk Interface Contract](DidSdk-Interface-Contract.md) ·
-[KeyVaultCore Interface Contract](KeyVaultCore-Interface-Contract.md) ·
 [ChainSdk Interface Contract](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.md).
 
 ---
@@ -21,7 +20,8 @@ JSON array:
 - `salt`: 16 bytes from a CSPRNG, base64url without padding;
 - `claim_value`: strings are encoded as their raw UTF-8 bytes; non-strings use JSON serialization.
 
-`Disclosure` lives in `did-sdk`; salt and hash primitives live in `keyvault_core::sd`.
+`Disclosure` lives in `did-sdk`; salt and hash primitives live in did-sdk's internal
+`did_sdk::keyvault_core::sd` module.
 
 ---
 
@@ -56,8 +56,8 @@ VP-SD-v1
 - order of `vc_hash` matches `verifiableCredential`;
 - no trailing newline.
 
-The only implementation is `keyvault_core::signing_input::vp_sd_v1`; `chain-sdk` must call it
-directly.
+The only implementation is `did_sdk::keyvault_core::signing_input::vp_sd_v1`; `chain-sdk` calls
+it through `did_sdk::keyvault_core`.
 
 ---
 

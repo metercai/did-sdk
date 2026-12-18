@@ -9,7 +9,7 @@
 | Status | Normative |
 | Audience | user-facing SDKs, client applications, binding maintainers |
 | Normative | This document is the single source of truth for the DidSdk contract. |
-| Companion contracts | [KeyVaultCore Interface Contract](KeyVaultCore-Interface-Contract.md) · [Selective Disclosure Interoperability Contract](selective-disclosure-interop.md) |
+| Companion contracts | [Selective Disclosure Interoperability Contract](selective-disclosure-interop.md) |
 
 ---
 
@@ -97,8 +97,8 @@ and no hidden backend behind these steps.
 - an optional user-confirmation handler;
 - an optional non-native `DidResolver`.
 
-The crate re-exports `keyvault_core` so hosts can use the canonical `KeyVault` trait, `KeyId` and
-error types without adding a separate dependency.
+The crate exposes the internal `keyvault_core` module at the crate root so hosts can use the
+canonical `KeyVault` trait, `KeyId` and error types without adding a separate dependency.
 
 The active DID is a convenience for the `*_key` and issuance methods. The explicit-signer methods
 take the DID as an argument and do not depend on which DID happens to be active.
@@ -247,9 +247,332 @@ handler, but the SDK always routes these decisions through the handler.
 
 ---
 
-## 3. Keys, DIDs and signatures
+## 3. KeyVaultCore: internal module contract
 
-### 3.1 Key custody and local DID handles
+`keyvault-core` is the internal key-vault module of `did-sdk`. It is compiled into the `did-sdk`
+crate and exposed at `did_sdk::keyvault_core`; it is not a separately published crate or
+workspace member. The layering is:
+
+```text
+keyvault-core (internal module of did-sdk; did_sdk::keyvault_core)
+  └── did-sdk (base)
+        └── chain-sdk (service profile)
+              └── chain-owner-sdk (governance)
+```
+
+Consumers outside did-sdk use the `KeyVault` interface through the module path: `chain-sdk`
+through `did_sdk::keyvault_core`, and `chain-owner-sdk` through `chain_sdk::keyvault_core`.
+There is no separate `keyvault-core` package, direct dependency or second pin. The module has no
+chain or network dependency.
+
+### 3.1 Responsibilities
+
+The `keyvault-core` module owns:
+
+- the `KeyVault` trait and its implementation contract;
+- `FileKeystore` and `MemoryKeystore`;
+- namespace and algorithm isolation, and the `KeyId` namespace prefix;
+- Ed25519 / sr25519, SS58, base58, multibase and BLAKE2 primitives;
+- selective-disclosure salt, encoding and hash primitives;
+- the single implementation of the signing-input byte layouts.
+
+`did-sdk` owns the DID methods, VC wallet, VP construction and verification built on that key
+boundary. Higher layers own chain access, service profiles and governance. Namespace classes are
+isolation classes, not an authorization model; each layer still enforces its own role checks.
+
+### 3.2 Namespaces, algorithms and `KeyId`
+
+| Namespace | Prefix | Algorithm | Use |
+|---|---|---|---|
+| `ChainAccount` | `chain-account/` | Sr25519 only | Chain account / extrinsic signing |
+| `ParticipantDid` | `participant-did/` | Ed25519 only | Service participant DID, VC, assertions |
+| `ClientDid` | `client-did/` | Ed25519 only | Client DID and VP |
+| `ServiceDid` | `service-did/` | Ed25519 only | Service instance identity |
+| `IssuerDid` | `issuer-did/` | Ed25519 only | Service anchor issuer |
+| `Attestation` | `attestation/` | Ed25519 only | Dedicated attestation signer |
+
+Invalid namespace/algorithm combinations are rejected with `AlgorithmMismatch`.
+`ServiceDid`, `IssuerDid` and `Attestation` are independent namespaces: they must not reuse
+`ClientDid`, `ParticipantDid` or `ChainAccount` keys, and a key from one namespace cannot be
+used through another namespace's signing entry point. A ServiceDID, IssuerDID, attestation key
+and chain-account key are distinct keys.
+
+```rust
+pub struct KeyId(pub String);
+// "{namespace_prefix}{local_id}"
+// chain-account/chain-owner-operator
+// participant-did/did_web_issuer_example_com
+// client-did/did_key_z6Mk...
+// service-did/did_key_z6Mk...
+// issuer-did/did_key_z6Mk...
+// attestation/did_key_z6Mk...
+```
+
+`KeyId::namespace()` and `KeyId::local_id()` parse the prefix.
+
+The namespace gate is enforced by `sign_checked`:
+
+| Entry point | Expected namespace | Expected algorithm |
+|---|---|---|
+| Chain extrinsic | `ChainAccount` | `Sr25519` |
+| Participant assertion / VC | `ParticipantDid` | `Ed25519` |
+| Client DID signature / VP | `ClientDid` | `Ed25519` |
+| Service instance identity signing | `ServiceDid` | `Ed25519` |
+| Issuer / anchor assertion signing | `IssuerDid` | `Ed25519` |
+| Attestation signing | `Attestation` | `Ed25519` |
+
+### 3.3 `KeyVault` trait
+
+```rust
+#[async_trait]
+pub trait KeyVault: Send + Sync {
+    async fn generate(
+        &self,
+        namespace: KeyNamespace,
+        algorithm: KeyAlgorithm,
+    ) -> Result<KeyId, KeyVaultError>;
+
+    async fn load(&self, key_id: &KeyId) -> Result<(), KeyVaultError>;
+
+    async fn sign(
+        &self,
+        key_id: &KeyId,
+        payload: &[u8],
+    ) -> Result<Signature, KeyVaultError>;
+
+    async fn public_key(&self, key_id: &KeyId) -> Result<PublicKey, KeyVaultError>;
+
+    async fn list_keys(
+        &self,
+        namespace: Option<KeyNamespace>,
+    ) -> Result<Vec<KeyId>, KeyVaultError>;
+
+    async fn delete(&self, key_id: &KeyId) -> Result<(), KeyVaultError>;
+
+    async fn sign_checked(
+        &self,
+        key_id: &KeyId,
+        payload: &[u8],
+        expected_namespace: KeyNamespace,
+        expected_algorithm: KeyAlgorithm,
+    ) -> Result<Signature, KeyVaultError>;
+
+    /// Derive a domain-separated symmetric secret without exporting the seed.
+    async fn derive_key(
+        &self,
+        key_id: &KeyId,
+        expected_namespace: KeyNamespace,
+        context: &[u8],
+        length: usize,
+    ) -> Result<DerivedSecret, KeyVaultError>;
+}
+```
+
+Semantics:
+
+- `generate` creates a keypair, persists it according to the implementation and returns its
+  `KeyId`.
+- `sign` uses the stored algorithm and namespace; it never exports the private key.
+- `sign_checked` validates the key's namespace and algorithm against the caller's expectation,
+  then signs. It is the entry point used by the SDKs for namespace-sensitive signing.
+- `derive_key` is the only sanctioned bridge from a signing key to symmetric material. The
+  default trait implementation returns `Unsupported`; `FileKeystore` and `MemoryKeystore`
+  implement it for `ServiceDid` / Ed25519. It never exports the seed, and `DerivedSecret` is
+  opaque, non-serializable and zeroizes on drop.
+- `public_key` returns `Ed25519([u8; 32])` or `Sr25519([u8; 32])`.
+- `list_keys(None)` returns all keys; `Some(namespace)` filters by namespace. `delete` is
+  supported by both bundled implementations.
+
+```rust
+pub enum PublicKey {
+    Ed25519([u8; 32]),
+    Sr25519([u8; 32]),
+}
+
+pub enum Keypair {
+    Ed25519(ed25519_dalek::SigningKey),
+    Sr25519(schnorrkel::SecretKey),
+}
+```
+
+`Keypair` deliberately implements neither `Clone`, `Serialize` nor `Debug`.
+
+### 3.4 `KeyVaultError`
+
+| Group | Variants |
+|---|---|
+| Lookup / lifecycle | `KeyNotFound`, `KeyAlreadyExists`, `Locked` |
+| Password / crypto | `InvalidPassword`, `DecryptionFailed`, `SigningFailed` |
+| Storage / format | `IoError`, `InvalidKeyFormat`, `SerializationError` |
+| Derivation | `DerivationFailed(String)` |
+| Isolation | `NamespaceViolation`, `AlgorithmMismatch` |
+| Other | `Unsupported`, `UserRejected` |
+
+`NamespaceViolation` and `AlgorithmMismatch` are normative isolation errors. Callers must not
+degrade them into a generic signing failure. `did-sdk` maps vault failures to its own error
+surface without changing these meanings.
+
+### 3.5 `FileKeystore` and `MemoryKeystore`
+
+`FileKeystore` layout:
+
+```text
+./keystore/
+├── index.json
+├── chain-account/
+│   └── chain-owner-operator.enc
+├── participant-did/
+│   └── did_web_issuer_example_com.enc
+└── client-did/
+    └── did_key_z6Mk....enc
+```
+
+- one namespace subdirectory per class and one `.enc` file per key;
+- `index.json` is version 2 and records `{ key_id, namespace, algorithm, file, created_at }`;
+  `created_at` is Unix seconds;
+- file format:
+
+```text
+KVLT | version(1 = 0x02) | namespace(1) | algorithm(1) | salt(16) | nonce(12) |
+ciphertext | tag(16)
+```
+
+- key derivation: Argon2id from the password and per-file salt;
+- encryption: ChaCha20-Poly1305; AAD is the 23-byte header
+  (`magic | version | namespace | algorithm | salt`);
+- private key material is serialized inside the ciphertext;
+- writes are atomic and use mode `0600`.
+
+`FileKeystore::new(path, password)` creates the namespace directories and loads the index. Keys
+are decrypted lazily on first use. On load:
+
+1. the index record must exist;
+2. the file header namespace and algorithm must match the index;
+3. decryption must succeed;
+4. the Ed25519 public key must match the `did_key_...` local id when applicable.
+
+Any mismatch is `InvalidKeyFormat` or `InvalidPassword`; it is never silently ignored.
+
+Password sources:
+
+- direct secret;
+- environment variable;
+- password file;
+- auto-generated password file (mode `0600`);
+- interactive prompt (proof-of-concept stdin prompt).
+
+The password is never written into configuration files or logs. A host backend may preserve an
+existing client key path layout; path layout is a backend concern, not a second key lifecycle.
+
+`MemoryKeystore` implements the same `KeyVault` trait over an in-process map. It is intended for
+tests and explicit in-memory operation. It does not persist or encrypt keys.
+
+Stored file format and namespace layout are versioned by their own header values; memory
+keystore state is not a persistence mechanism. Changes to namespace prefixes, file header,
+hash formula or signing-input layout are breaking and update this contract together with the
+interoperability contract.
+
+### 3.6 Crypto primitives
+
+```rust
+pub mod crypto {
+    pub use ed25519_dalek;
+    pub use schnorrkel;
+    pub mod multibase;
+    pub mod base58;
+    pub mod blake2;
+
+    pub fn decode_did_key_pubkey(did: &str) -> Result<[u8; 32], KeyVaultError>;
+    pub fn encode_did_key(pubkey: &[u8; 32]) -> String;
+    pub fn ss58_to_account_id(ss58: &str) -> Result<[u8; 32], KeyVaultError>;
+    pub fn account_id_to_ss58(account_id: &[u8; 32], prefix: u16) -> String;
+}
+```
+
+- `did:key` helpers are Ed25519-only and serve `participant-did/` and `client-did/`.
+- SS58 helpers are sr25519-only and serve `chain-account/`.
+- BLAKE2b-256 is used for DID/VC hashing and SS58 checksums.
+- `did_sdk::crypto` is the user-side facade over the subset hosts should use directly; it
+  exposes Ed25519 sign/verify/public-key derivation, `did:key` encode/decode and
+  BLAKE2b-256.
+
+### 3.7 Selective-disclosure primitives
+
+```rust
+pub mod sd {
+    pub const SALT_LENGTH: usize = 16;
+
+    pub fn generate_salt() -> Result<[u8; 16], KeyVaultError>;
+    pub fn base64url_encode(data: &[u8]) -> String;
+    pub fn base64url_decode(value: &str) -> Result<Vec<u8>, KeyVaultError>;
+
+    pub fn disclosure_hash(
+        salt: &[u8],
+        name: &str,
+        value: &serde_json::Value,
+    ) -> Result<[u8; 32], KeyVaultError>;
+
+    pub fn disclosure_hash_b64(
+        salt_b64: &str,
+        name: &str,
+        value: &serde_json::Value,
+    ) -> Result<[u8; 32], KeyVaultError>;
+
+    pub fn disclosure_hash_string(
+        salt: &[u8],
+        name: &str,
+        value: &serde_json::Value,
+    ) -> Result<String, KeyVaultError>;
+}
+```
+
+```text
+H = SHA-256( base64url(salt) || base64url(name) || base64url(value) )
+```
+
+- `base64url` has no padding; strings use their raw UTF-8 bytes and non-string JSON values use
+  their JSON serialization;
+- salts are 16-byte CSPRNG values, independent per VC and per attribute;
+- `Disclosure` and `_sd` construction live in `did-sdk`; the `keyvault-core` module supplies only
+  the salt, encoding and hash primitives. This keeps the primitive in one place and the VC/VP
+  model in `did-sdk`.
+
+### 3.8 Signing inputs
+
+`did_sdk::keyvault_core::signing_input` is the single implementation of the protocol signing byte
+layouts. All functions return the exact bytes to sign; no trailing newline unless stated.
+
+| Function | Purpose | Layout summary |
+|---|---|---|
+| `issued_vc_v1` | VC issuance and issuer proof | `IssuedVc-v1` + issuer/subject/type/hash |
+| `gateway_access_v1` | HTTP gateway auth | `GatewayAccess-v1` + DID/email/challenge |
+| `vp_v1` | Ordinary VP | `VP-v1` + holder/challenge/domain/VC hashes |
+| `vp_sd_v1` | Selective-disclosure VP | `VP-SD-v1` + holder/challenge/domain/disclosures hash/VC hashes |
+| `participant_registration_v1` | Participant registration | `ParticipantRegistration-v1` + fields |
+| `operator_rotation_v1` | Operator rotation | `OperatorRotation-v1` + participant/operator/timestamp |
+| `controller_did_rotation_v1` | Controller DID rotation | `ControllerDidRotation-v1` + participant/DID/timestamp |
+| `delegation_authorization_v1` | Delegated anchoring | `DelegationAuthorization-v1` + VC hash/delegate/operator/timestamp |
+
+No layer re-implements these layouts. Mail-level payloads and protocol-specific signature headers
+are not part of this crate; a consuming protocol defines and verifies its own envelope.
+
+### 3.9 Key derivation
+
+`derive_key` is the only API that turns a signing key into symmetric material:
+
+- `expected_namespace` must be `ServiceDid` and the key must be Ed25519;
+- derivation uses HKDF-SHA256 over the Ed25519 private seed with the caller's versioned context;
+  a signing output is not a KDF;
+- the returned `DerivedSecret` is opaque, non-`Clone`, non-`Debug`, non-`Serialize`, and
+  zeroizes on drop;
+- the seed is never exported and derived material is not persisted as a new `KeyId`;
+- the default trait implementation returns `Unsupported`; `FileKeystore` and `MemoryKeystore`
+  implement it;
+- fixed derivation vectors are part of the test suite.
+
+## 4. Keys, DIDs and signatures
+
+### 4.1 Key custody and local DID handles
 
 - Private keys remain in the host `KeyVault`; `did-sdk` never exposes seed or private-key bytes.
 - The built-in `FileKeystore` (encrypted files, Argon2id + ChaCha20-Poly1305, namespace
@@ -263,7 +586,7 @@ handler, but the SDK always routes these decisions through the handler.
 - A local DID carries an opaque `label`. `did-sdk` never interprets it as an email address,
   account name or role.
 
-### 3.2 DID methods
+### 4.2 DID methods
 
 | Method | Generation and resolution | Offline proof verification | Rotation |
 |---|---|---|---|
@@ -284,7 +607,7 @@ Resolution rules:
 - `verify_with_did` uses only built-in `did:key`/`did:peer` resolution. VC/VP verification uses the
   built-in resolver first and the injected resolver for non-native DIDs.
 
-### 3.3 Signing and verification
+### 4.3 Signing and verification
 
 - `sign_with_did_key(message, ctx)` signs with the active local DID's key.
 - `sign_with_did(did, message, ctx)` signs with the selected local DID's key without changing the
@@ -298,9 +621,9 @@ Resolution rules:
 
 ---
 
-## 4. Credential wallet and selective disclosure
+## 5. Credential wallet and selective disclosure
 
-### 4.1 VC wallet
+### 5.1 VC wallet
 
 | Capability | Contract |
 |---|---|
@@ -308,12 +631,12 @@ Resolution rules:
 | Storage | `store_vc`, `store_vc_with_disclosures`, `get_vc`, `get_vc_with_disclosures`, `list_vcs`, `remove_vc` operate on the encrypted wallet keyed by `anchor_id`. |
 | Attribute discovery | `list_disclosable_attributes(anchor_id)` returns the sorted unique disclosure names currently bound to the stored VC. |
 | Presentation | `build_vp` creates an ordinary VP; `build_vp_selective` selects only the requested disclosures and creates an SD VP. |
-| Verification | `verify_vc` and `verify_vp` are base capabilities (see §5). |
+| Verification | `verify_vc` and `verify_vp` are base capabilities (see §6). |
 
 `store_vc_with_disclosures` verifies that every supplied disclosure matches an `_sd` entry in the
 VC and rejects duplicate or unmatched disclosures before writing the encrypted envelope.
 
-### 4.2 Encrypted storage
+### 5.2 Encrypted storage
 
 Each wallet file is:
 
@@ -328,7 +651,7 @@ DVCS | version | nonce(12) | ciphertext | tag(16)
   boundary.
 - A plaintext VC file encountered on read is re-written in the encrypted form before use.
 
-### 4.3 Selective-disclosure VC shape
+### 5.3 Selective-disclosure VC shape
 
 ```json
 {
@@ -396,7 +719,7 @@ VP-SD-v1
 order of the VC hashes, is shared with the
 [Selective Disclosure Interoperability Contract](selective-disclosure-interop.md).
 
-### 4.4 Privacy boundary
+### 5.4 Privacy boundary
 
 - Prevented: hidden claims appearing in a presentation, forged disclosures, duplicate disclosure
   names, cross-VC disclosure confusion and dictionary attacks against unsalted values.
@@ -407,9 +730,9 @@ order of the VC hashes, is shared with the
 
 ---
 
-## 5. Verification
+## 6. Verification
 
-### 5.1 `verify_vc`
+### 6.1 `verify_vc`
 
 `verify_vc`:
 
@@ -422,7 +745,7 @@ order of the VC hashes, is shared with the
 In the base SDK, `issuer_registered` reflects successful issuer resolution; no registry lookup is
 performed. Verification does not fetch anchors, query a chain or consult revocation data.
 
-### 5.2 `verify_vp`
+### 6.2 `verify_vp`
 
 `verify_vp(vp, expected_challenge)` performs these checks:
 
@@ -445,9 +768,9 @@ of them. A host that needs those checks applies them separately to the verified 
 
 ---
 
-## 6. Credential hashes and authorization declarations
+## 7. Credential hashes and authorization declarations
 
-### 6.1 VC hash functions
+### 7.1 VC hash functions
 
 Exported at the crate root:
 
@@ -461,7 +784,7 @@ All three hash compact `serde_json::to_vec` output with BLAKE2b-256. Field order
 `VerifiableCredential` struct. `anchor_payload_hash` is the anchor payload hash; the issuer and
 holder signatures use the per-VC hashes as specified below.
 
-### 6.2 Issuer proof and `IssuedVc-v1`
+### 7.2 Issuer proof and `IssuedVc-v1`
 
 The issuer proof and the issuance-authorization signature use the same canonical
 `IssuedVc-v1` layout:
@@ -484,7 +807,7 @@ active local `did:key` and returns the raw signature. The `timestamp` argument i
 `IssuedVc-v1` and is not a replay-binding field. Adding time binding requires a new signing-object
 identifier; the existing layout must not be modified in place.
 
-### 6.3 `DelegationAuthorization-v1`
+### 7.3 `DelegationAuthorization-v1`
 
 A holder uses `DelegationAuthorization-v1` to authorize a delegate to act on its behalf. The
 declaration is self-contained and can be verified without a database:
@@ -516,7 +839,7 @@ The signature covers only the `DelegationAuthorization-v1` bytes, never the JSON
 delegate recomputes the signing input from the declared fields, verifies `signature` with the
 public key encoded by `signer_did`, and never trusts unsigned fields.
 
-### 6.4 Delegated anchoring helper
+### 7.4 Delegated anchoring helper
 
 The SDK issues and stores the credential and produces the authorization; it does not submit
 anchors or query chains.
@@ -543,9 +866,9 @@ with `signer_did`.
 
 ---
 
-## 7. Configuration and construction
+## 8. Configuration and construction
 
-### 7.1 Configuration
+### 8.1 Configuration
 
 The configuration contains no mode, service-profile or remote-backend fields:
 
@@ -563,9 +886,10 @@ password_prompt = false
 ```
 
 Host-supplied `KeyVault` implementations are injected through the constructors. The configuration
-file only configures the built-in proof-of-concept keystore.
+file only configures the built-in proof-of-concept keystore. A complete repository example is
+[did-sdk.toml.example](../did-sdk.toml.example).
 
-### 7.2 Factories
+### 8.2 Factories
 
 ```rust
 pub fn build_did_sdk(cfg: &DidSdkConfig) -> Result<Arc<DidSdk>, DidSdkError>;
@@ -591,7 +915,7 @@ pub trait DidResolver: Send + Sync {
 host resolver for methods the base does not implement. The base never installs an implicit
 remote resolver.
 
-### 7.3 Distribution
+### 8.3 Distribution
 
 One base SDK package and its bindings expose the single `DidSdk` surface. There is no
 mode-specific runtime or separate client/server capability profile. Bindings preserve the same
@@ -599,12 +923,17 @@ semantics and error names as the Rust API.
 
 ---
 
-## 8. Security invariants
+## 9. Security invariants
 
 | Invariant | Requirement |
 |---|---|
 | Key isolation | Private keys never leave the host `KeyVault`; no export API exists. |
 | Namespace and algorithm gate | Local DID signing and key attachment use the expected namespace and Ed25519 algorithm. |
+| Service namespaces | `ServiceDid`, `IssuerDid` and `Attestation` are independent and cannot reuse client, participant, chain-account or each other's keys. |
+| Vault file integrity | Namespace, algorithm, index record and file header must agree before a key is used. |
+| Password handling | Password sources are env, file, auto-generated file or prompt; passwords are never written to configuration or logs. |
+| Key derivation | `derive_key` accepts only `ServiceDid` / Ed25519, returns an opaque zeroizing secret and never exports the seed. |
+| Signing-input authority | Only `keyvault_core::signing_input` defines the protocol signing byte layouts. |
 | User confirmation | Signature, VP and authorization requests are confirmed through the handler; rejection is `UserRejected`. |
 | No hidden network | Built-in DID resolution, VC verification and VP verification perform no network or chain access. |
 | No chain authority | The SDK holds no chain-account keys, submits no extrinsics and queries no anchors. |
@@ -616,7 +945,7 @@ semantics and error names as the Rust API.
 
 ---
 
-## 9. Self Identity: first application of did-sdk
+## 10. Self Identity: first application of did-sdk
 
 Self Identity is the first application built on the base contract and is specified here as a
 normative supplement. It provides **identity bootstrap for a service process that runs
@@ -624,7 +953,7 @@ normative supplement. It provides **identity bootstrap for a service process tha
 load its own local identity from the host `KeyVault`, select its active DID, and continue along the
 same signing and credential spine. It adds no authority or service semantics to the base.
 
-### 9.1 Bootstrap model
+### 10.1 Bootstrap model
 
 ```text
 service process starts
@@ -648,7 +977,7 @@ service process starts
   `SelfIdentityBindingProvider`; it is not an ID=DID lifecycle mode of the core manager.
 - The manager is not a network client and does not verify authority credentials by itself.
 
-### 9.2 Types
+### 10.2 Types
 
 ```rust
 pub struct SelfIdentity {
@@ -680,7 +1009,7 @@ pub struct SelfIdentityBindingVerification {
 `SelfIdentityBindingView` is a read-only view supplied by an extension provider. It is not a second
 signed credential format; the provider defines and verifies the credential it accepts.
 
-### 9.3 `SelfIdentityManager`
+### 10.3 `SelfIdentityManager`
 
 ```rust
 pub struct SelfIdentityManager { /* KeyVault + local index + optional provider */ }
@@ -737,7 +1066,7 @@ Rules:
 - The manager does not verify authority credentials, does not contact a network, and does not
   interpret the opaque `role` field.
 
-### 9.4 Binding extension
+### 10.4 Binding extension
 
 ```rust
 #[async_trait]
@@ -763,7 +1092,7 @@ pub trait SelfIdentityBindingProvider: Send + Sync {
 - If no provider is installed, `bindings` and `verify_binding` return
   `SelfIdentityBindingUnavailable`. The ID=DID lifecycle remains fully functional.
 
-### 9.5 Self Identity errors
+### 10.5 Self Identity errors
 
 | Variant | Meaning |
 |---|---|
@@ -774,7 +1103,7 @@ pub trait SelfIdentityBindingProvider: Send + Sync {
 
 These variants extend the single `DidSdkError` enum; all other error meanings are unchanged.
 
-### 9.6 Storage and interoperability
+### 10.6 Storage and interoperability
 
 - The namespace is supplied to `SelfIdentityManager::new`; `did-sdk` treats it as an interface
   value and assigns no service semantics to it.
@@ -786,7 +1115,7 @@ These variants extend the single `DidSdkError` enum; all other error meanings ar
 - No chain, service-registry, anchor or authority type appears in the core Self Identity API or
   adds a dependency to the base SDK.
 
-### 9.7 Acceptance
+### 10.7 Acceptance
 
 - ID=DID `SelfIdentityManager` lifecycle: generate, load, list, rotate, activate, revoke, history,
   backup and restore.
@@ -797,7 +1126,7 @@ These variants extend the single `DidSdkError` enum; all other error meanings ar
 
 ---
 
-## 10. Conformance and contract maintenance
+## 11. Conformance and contract maintenance
 
 Conformance is demonstrated by tests grouped along the contract spine:
 
@@ -809,8 +1138,12 @@ Conformance is demonstrated by tests grouped along the contract spine:
 - VP construction, selective disclosure and disclosure verification, including the shared
   interoperability vectors;
 - VC hash, `IssuedVc-v1`, `DelegationAuthorization-v1` and `VP-SD-v1` signing inputs;
+- `KeyVault` trait behavior, namespace/algorithm rejection, keystore file format, password
+  sources, error mapping and `derive_key` vectors;
+- crypto and selective-disclosure primitive parity and the single signing-input implementation;
 - Self Identity lifecycle, binding provider and KeyVault-only storage;
-- dependency isolation: the base SDK has no chain or service dependency.
+- dependency isolation: the `keyvault-core` module ships inside `did-sdk`; downstream code uses
+  `did_sdk::keyvault_core`, and the base SDK has no chain or service dependency.
 
 This document is the contract as a whole; it is not a changelog. When behavior changes, the
 normative text is edited in place and the tests and companion contracts are updated in the same

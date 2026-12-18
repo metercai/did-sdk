@@ -12,7 +12,7 @@ fi
 for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
   rustup target add "$target"
   cargo zigbuild --locked --target "$target" --release \
-    -p did-sdk -p keyvault-core --example mini_cli
+    -p did-sdk --example mini_cli
 
   bin="target/$target/release/examples/mini_cli"
   file "$bin"

@@ -1,6 +1,6 @@
 //! base58btc 编解码的薄封装。
 
-use crate::KeyVaultError;
+use crate::keyvault_core::KeyVaultError;
 
 /// 将字节编码为 base58btc 字符串。
 pub fn encode(data: &[u8]) -> String {

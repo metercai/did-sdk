@@ -11,7 +11,6 @@ crate-type = ["cdylib"]
 
 [dependencies]
 did-sdk = { path = "../.." }
-keyvault-core = { path = "../../keyvault-core" }
 pyo3 = { workspace = true, features = ["multiple-pymethods"] }
 pyo3-async-runtimes = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }

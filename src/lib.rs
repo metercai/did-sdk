@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod error;
+pub mod keyvault_core;
 pub mod sd;
 pub mod server_request;
 pub mod types;
@@ -20,16 +21,14 @@ mod vc;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock as StdRwLock};
 
-use keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault};
-
 use crate::core::{SdkCore, block_on_future, map_vault_err};
+use crate::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault};
 
 pub use config::{
     DidSdkConfig, KeyVaultConfig, build_did_sdk, build_did_sdk_with_vault,
     build_did_sdk_with_vault_and_resolver,
 };
 pub use error::DidSdkError;
-pub use keyvault_core;
 pub use resolver::DidResolver;
 pub use self_identity::{
     SelfIdentity, SelfIdentityBindingProvider, SelfIdentityBindingVerification,
@@ -221,7 +220,7 @@ impl DidSdk {
 
         let disclosures_hash = sd::disclosures_hash(&disclosures)?;
         let vc_hashes = vcs.iter().map(vc::vc_hash).collect::<Result<Vec<_>, _>>()?;
-        let signing_input = keyvault_core::signing_input::vp_sd_v1(
+        let signing_input = crate::keyvault_core::signing_input::vp_sd_v1(
             &holder,
             challenge,
             domain,
@@ -367,19 +366,23 @@ impl DidSdk {
 
         let mut reason = None;
         let signature_ok = match (issuer_key, &vc.proof) {
-            (Ok(key), Some(proof)) => match keyvault_core::crypto::base58::decode(&proof.jws) {
-                Ok(signature) => match vc::vc_signing_input(vc) {
-                    Ok(input) => keyvault_core::crypto::ed25519::verify(&key, &input, &signature),
+            (Ok(key), Some(proof)) => {
+                match crate::keyvault_core::crypto::base58::decode(&proof.jws) {
+                    Ok(signature) => match vc::vc_signing_input(vc) {
+                        Ok(input) => {
+                            crate::keyvault_core::crypto::ed25519::verify(&key, &input, &signature)
+                        }
+                        Err(error) => {
+                            reason = Some(error.to_string());
+                            false
+                        }
+                    },
                     Err(error) => {
-                        reason = Some(error.to_string());
+                        reason = Some(format!("invalid proof encoding: {error}"));
                         false
                     }
-                },
-                Err(error) => {
-                    reason = Some(format!("invalid proof encoding: {error}"));
-                    false
                 }
-            },
+            }
             (Err(error), _) => {
                 reason = Some(error.to_string());
                 false
@@ -426,38 +429,44 @@ impl DidSdk {
             Err(error) => (Err(error), false),
         };
         let holder_ok = match (holder_key, &vp.proof) {
-            (Ok(key), Some(proof)) => match keyvault_core::crypto::base58::decode(&proof.jws) {
-                Ok(signature) => {
-                    let vc_hashes = vp
-                        .verifiable_credential
-                        .iter()
-                        .map(vc::vc_hash)
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let signing_input = match &vp.disclosures {
-                        Some(disclosures) => {
-                            let body_hash = sd::disclosures_hash(disclosures)?;
-                            keyvault_core::signing_input::vp_sd_v1(
+            (Ok(key), Some(proof)) => {
+                match crate::keyvault_core::crypto::base58::decode(&proof.jws) {
+                    Ok(signature) => {
+                        let vc_hashes = vp
+                            .verifiable_credential
+                            .iter()
+                            .map(vc::vc_hash)
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let signing_input = match &vp.disclosures {
+                            Some(disclosures) => {
+                                let body_hash = sd::disclosures_hash(disclosures)?;
+                                crate::keyvault_core::signing_input::vp_sd_v1(
+                                    &vp.holder,
+                                    &vp.challenge,
+                                    &vp.domain,
+                                    &body_hash,
+                                    &vc_hashes,
+                                )
+                            }
+                            None => crate::keyvault_core::signing_input::vp_v1(
                                 &vp.holder,
                                 &vp.challenge,
                                 &vp.domain,
-                                &body_hash,
                                 &vc_hashes,
-                            )
-                        }
-                        None => keyvault_core::signing_input::vp_v1(
-                            &vp.holder,
-                            &vp.challenge,
-                            &vp.domain,
-                            &vc_hashes,
-                        ),
-                    };
-                    keyvault_core::crypto::ed25519::verify(&key, &signing_input, &signature)
+                            ),
+                        };
+                        crate::keyvault_core::crypto::ed25519::verify(
+                            &key,
+                            &signing_input,
+                            &signature,
+                        )
+                    }
+                    Err(error) => {
+                        reason = Some(format!("invalid VP proof encoding: {error}"));
+                        false
+                    }
                 }
-                Err(error) => {
-                    reason = Some(format!("invalid VP proof encoding: {error}"));
-                    false
-                }
-            },
+            }
             (Err(error), _) => {
                 reason = Some(error.to_string());
                 false
@@ -593,8 +602,8 @@ impl DidSdk {
             .ok_or_else(|| DidSdkError::Unsupported("no KeyVault".into()))?;
         let vault_key = block_on_future(vault.public_key(&key_id)).map_err(map_vault_err)?;
         let vault_key = match vault_key {
-            keyvault_core::PublicKey::Ed25519(bytes) => bytes,
-            keyvault_core::PublicKey::Sr25519(_) => {
+            crate::keyvault_core::PublicKey::Ed25519(bytes) => bytes,
+            crate::keyvault_core::PublicKey::Sr25519(_) => {
                 return Err(DidSdkError::UnsupportedDidMethod(
                     "sr25519 cannot back a local did:key".into(),
                 ));
@@ -645,8 +654,8 @@ impl DidSdk {
         )
         .map_err(map_vault_err)?;
         let public_key = match public_key {
-            keyvault_core::PublicKey::Ed25519(bytes) => bytes,
-            keyvault_core::PublicKey::Sr25519(_) => {
+            crate::keyvault_core::PublicKey::Ed25519(bytes) => bytes,
+            crate::keyvault_core::PublicKey::Sr25519(_) => {
                 return Err(DidSdkError::UnsupportedDidMethod(
                     "sr25519 cannot be used for did:peer".into(),
                 ));
@@ -729,14 +738,14 @@ impl DidSdk {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let key = did::public_key_from_did_with_docs(did, &docs)?;
-        Ok(keyvault_core::crypto::ed25519::verify(
+        Ok(crate::keyvault_core::crypto::ed25519::verify(
             &key, message, signature,
         ))
     }
 
     /// 解析 did:key。
     pub fn resolve_did_key(&self, did: &str) -> Result<Ed25519PublicKey, DidSdkError> {
-        keyvault_core::crypto::decode_did_key_pubkey(did)
+        crate::keyvault_core::crypto::decode_did_key_pubkey(did)
             .map(Ed25519PublicKey)
             .map_err(|error| DidSdkError::DidResolutionFailed(error.to_string()))
     }
@@ -800,8 +809,12 @@ impl DidSdk {
             .vault
             .as_ref()
             .ok_or_else(|| DidSdkError::Unsupported("no KeyVault".into()))?;
-        let signing_input =
-            keyvault_core::signing_input::issued_vc_v1(&issuer_did, subject_did, vc_type, vc_hash);
+        let signing_input = crate::keyvault_core::signing_input::issued_vc_v1(
+            &issuer_did,
+            subject_did,
+            vc_type,
+            vc_hash,
+        );
         let signature = vault
             .sign_checked(
                 &key_id,
@@ -837,7 +850,7 @@ impl DidSdk {
     /// {timestamp}
     /// ```
     ///
-    /// 由 `keyvault_core::signing_input::delegation_authorization_v1` 生成，
+    /// 由 `crate::keyvault_core::signing_input::delegation_authorization_v1` 生成，
     /// 不覆盖 JSON 外壳。
     pub async fn sign_delegation_authorization(
         &self,
@@ -885,7 +898,7 @@ impl DidSdk {
             .vault
             .as_ref()
             .ok_or_else(|| DidSdkError::Unsupported("no KeyVault".into()))?;
-        let signing_input = keyvault_core::signing_input::delegation_authorization_v1(
+        let signing_input = crate::keyvault_core::signing_input::delegation_authorization_v1(
             vc_hash,
             delegate_did,
             delegate_operator,

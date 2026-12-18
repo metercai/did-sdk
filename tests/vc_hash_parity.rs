@@ -11,8 +11,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use did_sdk::keyvault_core::crypto::blake2::blake2b256;
 use did_sdk::{Proof, VerifiableCredential};
-use keyvault_core::crypto::blake2::blake2b256;
 use serde_json::json;
 
 fn fixed_vc() -> VerifiableCredential {

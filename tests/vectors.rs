@@ -19,7 +19,7 @@ fn issued_vc_v1_bytes() {
     let json = vectors();
     for case in json["issued_vc_v1"].as_array().expect("array") {
         let input = &case["input"];
-        let bytes = keyvault_core::signing_input::issued_vc_v1(
+        let bytes = did_sdk::keyvault_core::signing_input::issued_vc_v1(
             input["issuer_did"].as_str().unwrap(),
             input["subject_did"].as_str().unwrap(),
             input["vc_type"].as_str().unwrap(),
@@ -43,7 +43,7 @@ fn vp_v1_bytes() {
             .iter()
             .map(|value| value.as_str().unwrap().to_string())
             .collect::<Vec<_>>();
-        let bytes = keyvault_core::signing_input::vp_v1(
+        let bytes = did_sdk::keyvault_core::signing_input::vp_v1(
             input["holder"].as_str().unwrap(),
             input["challenge"].as_str().unwrap(),
             input["domain"].as_str().unwrap(),
@@ -64,7 +64,7 @@ fn fixed_seed_signature() {
         let mut seed = [0u8; 32];
         seed.copy_from_slice(&seed_bytes);
         let payload = case["payload_utf8"].as_str().unwrap().as_bytes();
-        let signature = keyvault_core::crypto::ed25519::sign_with_seed(&seed, payload);
+        let signature = did_sdk::keyvault_core::crypto::ed25519::sign_with_seed(&seed, payload);
         assert_eq!(
             hex::encode(&signature),
             case["expected_signature_hex"].as_str().unwrap()
@@ -72,7 +72,7 @@ fn fixed_seed_signature() {
 
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
         let public_key = signing_key.verifying_key().to_bytes();
-        assert!(keyvault_core::crypto::ed25519::verify(
+        assert!(did_sdk::keyvault_core::crypto::ed25519::verify(
             &public_key,
             payload,
             &signature
@@ -100,7 +100,7 @@ fn governance_signing_inputs() {
             .iter()
             .map(|value| value.as_str().unwrap().to_string())
             .collect::<Vec<_>>();
-        let bytes = keyvault_core::signing_input::participant_registration_v1(
+        let bytes = did_sdk::keyvault_core::signing_input::participant_registration_v1(
             input["participant_id"].as_u64().unwrap() as u32,
             input["controller_did"].as_str().unwrap(),
             input["operator"].as_str().unwrap(),
@@ -115,7 +115,7 @@ fn governance_signing_inputs() {
     }
     for case in json["operator_rotation_v1"].as_array().expect("array") {
         let input = &case["input"];
-        let bytes = keyvault_core::signing_input::operator_rotation_v1(
+        let bytes = did_sdk::keyvault_core::signing_input::operator_rotation_v1(
             input["participant_id"].as_u64().unwrap() as u32,
             input["new_operator"].as_str().unwrap(),
             input["timestamp"].as_u64().unwrap(),
@@ -130,7 +130,7 @@ fn governance_signing_inputs() {
         .expect("array")
     {
         let input = &case["input"];
-        let bytes = keyvault_core::signing_input::controller_did_rotation_v1(
+        let bytes = did_sdk::keyvault_core::signing_input::controller_did_rotation_v1(
             input["participant_id"].as_u64().unwrap() as u32,
             input["new_controller_did"].as_str().unwrap(),
             input["timestamp"].as_u64().unwrap(),
@@ -145,7 +145,7 @@ fn governance_signing_inputs() {
         .expect("array")
     {
         let input = &case["input"];
-        let bytes = keyvault_core::signing_input::delegation_authorization_v1(
+        let bytes = did_sdk::keyvault_core::signing_input::delegation_authorization_v1(
             input["vc_hash"].as_str().unwrap(),
             input["delegate_did"].as_str().unwrap(),
             input["delegate_operator"].as_str().unwrap(),
@@ -163,7 +163,7 @@ fn gateway_access_v1_bytes() {
     let json = vectors();
     for case in json["gateway_access_v1"].as_array().expect("array") {
         let input = &case["input"];
-        let bytes = keyvault_core::signing_input::gateway_access_v1(
+        let bytes = did_sdk::keyvault_core::signing_input::gateway_access_v1(
             input["did"].as_str().unwrap(),
             input["agent_email"].as_str().unwrap(),
             input["challenge"].as_str().unwrap(),
@@ -186,7 +186,7 @@ fn vp_sd_v1_bytes() {
             .iter()
             .map(|value| value.as_str().unwrap().to_string())
             .collect::<Vec<_>>();
-        let bytes = keyvault_core::signing_input::vp_sd_v1(
+        let bytes = did_sdk::keyvault_core::signing_input::vp_sd_v1(
             input["holder"].as_str().unwrap(),
             input["challenge"].as_str().unwrap(),
             input["domain"].as_str().unwrap(),

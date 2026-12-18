@@ -9,11 +9,11 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use did_sdk::keyvault_core::{KeyVault, MemoryKeystore};
 use did_sdk::{
     DidDocument, DidResolver, DidSdkConfig, DidSdkError, SigningContext, build_did_sdk,
     build_did_sdk_with_vault, build_did_sdk_with_vault_and_resolver,
 };
-use keyvault_core::{KeyVault, MemoryKeystore};
 use secrecy::SecretString;
 use serde_json::json;
 

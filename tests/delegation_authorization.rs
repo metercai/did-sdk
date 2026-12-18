@@ -102,14 +102,14 @@ async fn signs_with_active_did_key_and_verifies() {
 
     // 链主侧视角：did:key 自包含公钥 + keyvault-core 的签名对象构造。
     let public_key = sdk.resolve_did_key(&authorization.signer_did).unwrap();
-    let signing_input = keyvault_core::signing_input::delegation_authorization_v1(
+    let signing_input = did_sdk::keyvault_core::signing_input::delegation_authorization_v1(
         &vc_hash,
         CHAIN_DID,
         CHAIN_OPERATOR,
         TIMESTAMP,
     );
     assert_eq!(authorization.signing_input(), signing_input);
-    assert!(keyvault_core::crypto::ed25519::verify(
+    assert!(did_sdk::keyvault_core::crypto::ed25519::verify(
         &public_key.0,
         &signing_input,
         &authorization.signature
@@ -153,15 +153,15 @@ fn fixed_seed_signature_is_deterministic() {
     }
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
     let public_key = signing_key.verifying_key().to_bytes();
-    let signer_did = keyvault_core::crypto::encode_did_key(&public_key);
+    let signer_did = did_sdk::keyvault_core::crypto::encode_did_key(&public_key);
 
-    let signing_input = keyvault_core::signing_input::delegation_authorization_v1(
+    let signing_input = did_sdk::keyvault_core::signing_input::delegation_authorization_v1(
         "blake2b:fixed-vc-hash",
         CHAIN_DID,
         CHAIN_OPERATOR,
         1_700_000_001,
     );
-    let signature = keyvault_core::crypto::ed25519::sign_with_seed(&seed, &signing_input);
+    let signature = did_sdk::keyvault_core::crypto::ed25519::sign_with_seed(&seed, &signing_input);
     let authorization = DelegationAuthorization {
         version: 1,
         vc_hash: "blake2b:fixed-vc-hash".into(),
@@ -174,7 +174,7 @@ fn fixed_seed_signature_is_deterministic() {
     authorization.verify().unwrap();
 
     // 同一输入重复签名逐字节一致。
-    let again = keyvault_core::crypto::ed25519::sign_with_seed(&seed, &signing_input);
+    let again = did_sdk::keyvault_core::crypto::ed25519::sign_with_seed(&seed, &signing_input);
     assert_eq!(authorization.signature, again);
 }
 

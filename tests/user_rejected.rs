@@ -10,14 +10,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use did_sdk::keyvault_core::{
+    KeyAlgorithm, KeyId, KeyNamespace, KeyVault, KeyVaultError, MemoryKeystore, PublicKey,
+    Signature,
+};
 use did_sdk::server_request::{
     AuthorizationResponse, RequestHandler, SignatureResponse, VpResponse,
 };
 use did_sdk::{DidSdkConfig, DidSdkError, SigningContext, build_did_sdk, build_did_sdk_with_vault};
-use keyvault_core::{
-    KeyAlgorithm, KeyId, KeyNamespace, KeyVault, KeyVaultError, MemoryKeystore, PublicKey,
-    Signature,
-};
 use secrecy::SecretString;
 
 fn config(dir: &Path) -> DidSdkConfig {

@@ -6,7 +6,7 @@
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::KeyVaultError;
+use crate::keyvault_core::KeyVaultError;
 
 /// 默认盐长度（字节）。
 pub const SALT_LENGTH: usize = 16;

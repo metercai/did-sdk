@@ -3,8 +3,8 @@
 use std::future::Future;
 use std::sync::{Arc, RwLock as StdRwLock};
 
+use crate::keyvault_core::{KeyId, KeyVaultError};
 use async_lock::RwLock;
-use keyvault_core::{KeyId, KeyVaultError};
 
 use crate::DidSdkError;
 use crate::server_request::{RequestHandler, approve_authorization, approve_signature, approve_vp};
@@ -92,7 +92,7 @@ pub(crate) fn block_on_future<F: Future>(future: F) -> F::Output {
 
 /// 把 `KeyVaultError` 映射为 `DidSdkError`。
 pub(crate) fn map_vault_err(error: KeyVaultError) -> DidSdkError {
-    use keyvault_core::KeyVaultError as KE;
+    use crate::keyvault_core::KeyVaultError as KE;
     match error {
         KE::KeyNotFound(message) => DidSdkError::KeyNotFound(message),
         KE::KeyAlreadyExists(message) => {

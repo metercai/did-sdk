@@ -8,8 +8,8 @@
 
 use std::path::Path;
 
+use did_sdk::keyvault_core::crypto::blake2::blake2b256;
 use did_sdk::{DidSdkConfig, build_did_sdk};
-use keyvault_core::crypto::blake2::blake2b256;
 use secrecy::SecretString;
 
 fn client_config(dir: &Path) -> DidSdkConfig {

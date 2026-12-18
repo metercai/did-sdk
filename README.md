@@ -1,45 +1,57 @@
+> **[简体中文](README_zh.md)**
+
 # did-sdk
 
-面向 SDK / client 的 DID 基础 SDK：**DID methods + VC wallet + selective disclosure**。
+`did-sdk` is the base DID, VC-wallet and selective-disclosure SDK for user-facing SDKs and
+clients: **DID methods + VC wallet + selective disclosure**.
 
-一个 `DidSdk` 类型，覆盖本地 DID/密钥、VC 签发与持有、选择性披露、VC/VP 校验，以及 Self
-Identity 进程身份自举。服务侧能力（如 `did:web`、参与方/发行方签名、服务侧 VC 组装、链访问）
-由上层 SDK 提供，不在本仓库范围内。
+One `DidSdk` type covers local DIDs and keys, VC issuance and holding, selective disclosure,
+VC/VP verification, and Self Identity process bootstrap. Service-side capabilities (such as
+`did:web`, participant/issuer signing, service-side VC assembly and chain access) are provided
+by higher-level SDKs and are outside this repository.
 
-## 能力
+## Capabilities
 
-- **DID**：`did:key` / `did:peer` 生成、解析、签名、验签；非原生 DID 通过 `DidResolver` 扩展。
-- **密钥与本地 DID**：主机注入 `KeyVault`（内置 `FileKeystore` 仅 POC）；一 SDK 多 DID、显式
-  signer、已有 key 挂接。
-- **VC wallet**：自断言/选择性 VC 签发、加密存储、查询、移除、VP 构建。
-- **Selective disclosure**：加盐哈希属性、按需披露、校验。
-- **Verification**：VC/VP 签名、过期时间、challenge、disclosure 校验。
-- **Self Identity**：进程身份自举，支持 generate / load / rotate / activate / revoke / history /
-  backup / restore。
+- **DIDs**: generate, resolve, sign and verify `did:key` / `did:peer`; non-native DIDs through
+  the `DidResolver` extension.
+- **Keys and local DIDs**: `keyvault-core` is an internal module exposed at
+  `did_sdk::keyvault_core`; hosts inject a `KeyVault` (`FileKeystore` is POC only); one SDK with
+  multiple DIDs, explicit signer and attaching existing keys.
+- **VC wallet**: issue self-asserted/selective VCs, encrypted storage, lookup, removal and VP
+  construction.
+- **Selective disclosure**: salted-hash attributes, selective presentation and verification.
+- **Verification**: VC/VP signatures, expiry, challenge and disclosure checks.
+- **Self Identity**: process identity bootstrap with generate / load / rotate / activate / revoke /
+  history / backup / restore.
 
-## API 概览
+## API overview
 
 ```rust
-let sdk = build_did_sdk(&cfg)?; // 或 build_did_sdk_with_vault(&cfg, host_vault)
+let sdk = build_did_sdk(&cfg)?; // or build_did_sdk_with_vault(&cfg, host_vault)
 
-// 多 DID / 显式 signer / 已有密钥挂接
+// multiple DIDs / explicit signer / attach an existing key
 let did = sdk.generate_did_key_with_label(Some("mail-signing"))?;
 let other = sdk.attach_did_key("did:key:z...", key_id, Some("api-access"))?;
 let sig = sdk.sign_with_did(&other.did, message, ctx).await?;
 
-// VC wallet、选择性披露与校验
+// VC wallet, selective disclosure and verification
 let (vc, disclosures) = sdk.issue_selective_vc(claims, &["name".into()])?;
 sdk.store_vc_with_disclosures(vc, disclosures).await?;
 let vp = sdk.build_vp_selective(requests, challenge, domain).await?;
 let report = sdk.verify_vp(&vp, challenge).await?;
 
-// 进程身份自举
+// process identity bootstrap
 let manager = SelfIdentityManager::new(vault, namespace, None);
 let identity = manager.generate(Some("mail-service")).await?;
 ```
 
-## 文档
+## Examples
+
+`cargo run --example mini_cli` runs the end-to-end Self Identity example: KeyVault injection,
+DID generation and rotation, DID signing and verification, VC issuance and encrypted storage,
+selective disclosure and VP verification. See [examples/README.md](examples/README.md).
+
+## Documentation
 
 - [DidSdk Interface Contract](docs/DidSdk-Interface-Contract.md)
-- [KeyVaultCore Interface Contract](docs/KeyVaultCore-Interface-Contract.md)
 - [Selective Disclosure Interop](docs/selective-disclosure-interop.md)

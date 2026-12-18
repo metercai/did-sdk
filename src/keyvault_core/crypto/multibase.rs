@@ -6,7 +6,7 @@
 
 use multibase::Base;
 
-use crate::KeyVaultError;
+use crate::keyvault_core::KeyVaultError;
 
 /// `did:key:` 前缀。
 pub const DID_KEY_PREFIX: &str = "did:key:";

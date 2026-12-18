@@ -1,24 +1,103 @@
-//! 最小可执行示例：生成 did:key、签一段字节、打印结果。
+//! Self Identity end-to-end example.
+//!
+//! Shows a host-provided `KeyVault`, Self Identity bootstrap and DID rotation, signing
+//! with the derived DID, VC issuance and encrypted wallet storage, and a selective
+//! disclosure presentation with verification.
 
-use did_sdk::{DidSdkConfig, SigningContext, build_did_sdk};
+use std::sync::Arc;
+
+use did_sdk::keyvault_core::{KeyNamespace, KeyVault, MemoryKeystore};
+use did_sdk::{
+    DidSdkConfig, SelectiveVpRequest, SelfIdentityManager, SigningContext, build_did_sdk_with_vault,
+};
+use secrecy::SecretString;
+use serde_json::json;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = DidSdkConfig::default();
-    let sdk = build_did_sdk(&config)?;
+    let dir = tempfile::tempdir()?;
+    let vault: Arc<dyn KeyVault> = Arc::new(MemoryKeystore::new());
 
-    let did = sdk.generate_did_key()?;
+    let config = DidSdkConfig {
+        vc_storage_path: dir.path().join("vc-store"),
+        resolved_password: Some(SecretString::from("self-identity-demo".to_owned())),
+        ..DidSdkConfig::default()
+    };
+    let sdk = build_did_sdk_with_vault(&config, vault.clone())?;
+
+    // Self Identity: bootstrap an identity in the same KeyVault, then rotate its DID.
+    let manager = SelfIdentityManager::new(vault.clone(), KeyNamespace::ClientDid, None);
+    let initial = manager.generate(Some("mail-service")).await?;
+    let identity = manager.rotate(&initial.self_id).await?;
+    let history = manager.history(&identity.self_id)?;
+    let vault_keys = vault.list_keys(Some(KeyNamespace::ClientDid)).await?;
+
+    // Use the active Self Identity DID as the SDK's local signing DID.
+    let local = sdk.attach_did_key(
+        &identity.active_did,
+        identity.key_id.clone(),
+        Some("mail-service".into()),
+    )?;
+    sdk.set_active_did(&local.did)?;
+
+    let signing_context = SigningContext {
+        purpose: "self-identity-demo".into(),
+        payload_summary: "sign a message with the process identity".into(),
+        requestor: None,
+    };
     let signature = sdk
-        .sign_with_did_key(
-            b"hello static world",
-            SigningContext {
-                purpose: "smoke".into(),
-                payload_summary: "static".into(),
-                requestor: None,
-            },
+        .sign_with_did(
+            &identity.active_did,
+            b"hello self identity",
+            signing_context,
         )
         .await?;
+    let signature_verified = sdk
+        .verify_with_did(&identity.active_did, b"hello self identity", &signature.0)
+        .await?;
 
-    println!("did={did}\nsig_len={}", signature.0.len());
+    // VC wallet: issue a credential with two disclosable claims and store it encrypted.
+    let claims = json!({
+        "type": "ContactCredential",
+        "credentialSubject": {
+            "id": identity.active_did,
+            "name": "Alice",
+            "email": "alice@example.com"
+        }
+    });
+    let (vc, disclosures) = sdk.issue_selective_vc(claims, &["name".into(), "email".into()])?;
+    let vc_verification = sdk.verify_vc(&vc).await?;
+    let anchor_id = vc
+        .anchor_id
+        .clone()
+        .ok_or("issued VC is missing anchor_id")?;
+    sdk.store_vc_with_disclosures(vc.clone(), disclosures)
+        .await?;
+    let disclosable = sdk.list_disclosable_attributes(&anchor_id).await?;
+
+    // Selective disclosure: reveal only `name`; `email` remains hidden.
+    let vp = sdk
+        .build_vp_selective(
+            vec![SelectiveVpRequest {
+                credential: vc,
+                disclose: vec!["name".into()],
+            }],
+            "challenge-demo",
+            "example.com",
+        )
+        .await?;
+    let vp_verification = sdk.verify_vp(&vp, "challenge-demo").await?;
+
+    println!("self_id={}", identity.self_id);
+    println!("active_did={}", identity.active_did);
+    println!("did_rotation_history={}", history.len());
+    println!("keyvault_keys={}", vault_keys.len());
+    println!("signature_verified={signature_verified}");
+    println!("vc_verified={}", vc_verification.verified);
+    println!("stored_anchor_id={anchor_id}");
+    println!("disclosable_attributes={}", disclosable.join(","));
+    println!("vp_verified={}", vp_verification.verified);
+    println!("disclosed_claim_count={}", vp_verification.disclosure_count);
+
     Ok(())
 }

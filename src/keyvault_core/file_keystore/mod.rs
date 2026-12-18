@@ -17,10 +17,10 @@ use secrecy::{ExposeSecret, SecretString};
 use sha2::Sha256;
 use zeroize::Zeroize;
 
-use crate::crypto::blake2::blake2b256;
-use crate::crypto::{account_id_to_ss58, encode_did_key, ss58_to_account_id};
-use crate::fsutil::{atomic_write, now_unix};
-use crate::{
+use crate::keyvault_core::crypto::blake2::blake2b256;
+use crate::keyvault_core::crypto::{account_id_to_ss58, encode_did_key, ss58_to_account_id};
+use crate::keyvault_core::fsutil::{atomic_write, now_unix};
+use crate::keyvault_core::{
     DerivedSecret, KeyAlgorithm, KeyId, KeyNamespace, KeyVault, KeyVaultError, Keypair, PublicKey,
     Signature,
 };
@@ -213,13 +213,14 @@ impl FileKeystore {
             (KeyAlgorithm::Ed25519, Keypair::Ed25519(signing_key)) => {
                 if let Some(encoded) = local_id.strip_prefix("did_key_") {
                     let expected = signing_key.verifying_key().to_bytes();
-                    let actual =
-                        crate::crypto::decode_did_key_pubkey(&format!("did:key:{encoded}"))
-                            .map_err(|error| {
-                                KeyVaultError::InvalidKeyFormat(format!(
-                                    "invalid did:key local id: {error}"
-                                ))
-                            })?;
+                    let actual = crate::keyvault_core::crypto::decode_did_key_pubkey(&format!(
+                        "did:key:{encoded}"
+                    ))
+                    .map_err(|error| {
+                        KeyVaultError::InvalidKeyFormat(format!(
+                            "invalid did:key local id: {error}"
+                        ))
+                    })?;
                     if actual != expected {
                         return Err(KeyVaultError::InvalidKeyFormat(
                             "key file does not match KeyId".into(),

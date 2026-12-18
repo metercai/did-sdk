@@ -2,11 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::keyvault_core::crypto::blake2::blake2b256;
+use crate::keyvault_core::signing_input::{issued_vc_v1, vp_v1};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
-use keyvault_core::crypto::blake2::blake2b256;
-use keyvault_core::signing_input::{issued_vc_v1, vp_v1};
 use zeroize::Zeroize;
 
 use crate::storage::atomic_write;
