@@ -11,14 +11,11 @@ class DidSdk:
     def __init__(
         self,
         *,
-        mode: Optional[str] = ...,
         vc_storage_path: Optional[str] = ...,
         key_vault_path: Optional[str] = ...,
         key_vault_scheme: Optional[str] = ...,
         key_vault_password: Optional[str] = ...,
         key_vault_password_file: Optional[str] = ...,
-        centralized_endpoint: Optional[str] = ...,
-        cache_ttl_secs: Optional[int] = ...,
     ) -> None: ...
     async def generate_did_key(self) -> str: ...
     async def generate_did_peer(self, numalgo: str) -> str: ...

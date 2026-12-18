@@ -117,7 +117,6 @@ describe("golden vectors", () => {
 describe("SDK roundtrip", () => {
   test("selective disclosure issue/store/VP", async () => {
     const sdk = new DidSdk({
-      mode: "mock",
       keyVaultScheme: "memory-keystore",
       keyVaultPassword: "p",
       vcStoragePath: tempDir(),
@@ -156,12 +155,11 @@ describe("SDK roundtrip", () => {
 
   test("async API and local VC/VP flow", async () => {
     const sdk = new DidSdk({
-      mode: "mock",
       keyVaultScheme: "memory-keystore",
       keyVaultPassword: "test-password",
       vcStoragePath: tempDir(),
     });
-    expect(sdk.resolvedConfig().mode).toBe("mock");
+    expect(sdk.resolvedConfig().key_vault.scheme).toBe("memory-keystore");
 
     const did = await sdk.generateDidKey();
     expect(did.startsWith("did:key:z")).toBe(true);
@@ -195,20 +193,6 @@ describe("SDK roundtrip", () => {
     expect(vp.holder).toBe(record.did);
     expect(vp.proof.jws).toBeTruthy();
 
-    const header = await sdk.buildDidSignatureHeader(
-      "alice@example.com",
-      "anchor:abc",
-      "body-hash",
-      "rcpt-hash"
-    );
-    const verified = sdk.verifyDidSignatureHeader(
-      header,
-      "alice@example.com",
-      "body-hash",
-      "rcpt-hash"
-    );
-    expect(verified.verified).toBe(true);
-
     const authorization = await sdk.signIssueAuthorization(
       record.did,
       "TestCredential",
@@ -223,7 +207,6 @@ describe("SDK roundtrip", () => {
 
   test("invalid VC maps to InvalidArgument", async () => {
     const sdk = new DidSdk({
-      mode: "mock",
       keyVaultScheme: "memory-keystore",
       keyVaultPassword: "test-password",
       vcStoragePath: tempDir(),

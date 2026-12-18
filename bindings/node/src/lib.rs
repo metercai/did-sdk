@@ -1,4 +1,4 @@
-//! did-sdk Node 绑定（Client 模式）。
+//! did-sdk Node/TypeScript 绑定。
 
 #![allow(missing_docs)]
 
@@ -89,7 +89,7 @@ fn parse_numalgo(value: &str) -> napi::Result<PeerNumalgo> {
     }
 }
 
-/// did-sdk Client Node 客户端。
+/// did-sdk Node/TypeScript 客户端。
 #[napi]
 pub struct DidSdk {
     inner: Arc<Sdk>,

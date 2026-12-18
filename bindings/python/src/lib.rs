@@ -1,4 +1,4 @@
-//! did-sdk Python 绑定（Client 模式）。
+//! did-sdk Python 绑定。
 
 #![allow(missing_docs)]
 
@@ -101,7 +101,7 @@ fn parse_numalgo(value: &str) -> PyResult<PeerNumalgo> {
     }
 }
 
-/// did-sdk Client Python 客户端。
+/// did-sdk Python 客户端。
 #[pyclass]
 pub struct DidSdk {
     inner: Arc<Sdk>,

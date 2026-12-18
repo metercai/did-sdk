@@ -1,13 +1,13 @@
-# did-sdk-client (Python)
+# did-sdk (Python)
 
-`did-sdk` Client 模式的 Python 绑定，基于 PyO3 + maturin，与 Rust 核心共享同一套签名对象、
-配置解析与错误映射。
+`did-sdk` 的 Python 绑定，基于 PyO3 + maturin，提供 DID、VC 钱包和选择性披露能力，与 Rust
+核心共享同一套签名对象、配置解析与错误映射。
 
 ## 构建
 
 ```bash
 maturin build --release
-pip install dist/*.whl  # did-sdk-client
+pip install dist/*.whl
 ```
 
 ## 免配置示例

@@ -51,6 +51,16 @@ let identity = manager.generate(Some("mail-service")).await?;
 DID generation and rotation, DID signing and verification, VC issuance and encrypted storage,
 selective disclosure and VP verification. See [examples/README.md](examples/README.md).
 
+## Release packages
+
+Each release publishes all three languages for the same four targets:
+`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin` and
+`x86_64-pc-windows-msvc`.
+
+- Rust: `mini-cli-<target>`
+- Python: platform wheels (`did_sdk-...whl`)
+- Node/TypeScript: one npm tarball per target (`did-sdk-<version>-<target>.tgz`)
+
 ## Documentation
 
 - [DidSdk Interface Contract](docs/DidSdk-Interface-Contract.md)

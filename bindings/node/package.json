@@ -1,7 +1,7 @@
 {
-  "name": "@did-sdk/client",
-  "version": "0.3.0",
-  "description": "DID SDK native Node addon (Mock/Centralized modes)",
+  "name": "did-sdk",
+  "version": "0.4.1",
+  "description": "DID SDK native Node/TypeScript binding: DID, VC wallet and selective disclosure",
   "license": "Apache-2.0",
   "main": "wrapper.js",
   "types": "index.d.ts",
@@ -13,7 +13,7 @@
     "*.node"
   ],
   "napi": {
-    "name": "did-sdk-client"
+    "name": "did-sdk"
   },
   "engines": {
     "node": ">=18"

@@ -3,9 +3,9 @@ requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "did-sdk-client"
-version = "0.3.0"
-description = "DID SDK Client Python binding (Mock/Centralized modes)"
+name = "did-sdk"
+version = "0.4.1"
+description = "DID SDK Python binding: DID, VC wallet and selective disclosure"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "Apache-2.0" }

@@ -46,6 +46,16 @@ let identity = manager.generate(Some("mail-service")).await?;
 DID 签名校验、VC 签发与加密存储、选择性披露与 VP 校验。说明见
 [examples/README_zh.md](examples/README_zh.md)。
 
+## Release 包
+
+每次 release 同时发布同一组四个平台上的三种语言包：
+`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`、`aarch64-apple-darwin`、
+`x86_64-pc-windows-msvc`。
+
+- Rust：`mini-cli-<target>`
+- Python：平台 wheel（`did_sdk-...whl`）
+- Node/TypeScript：每个目标一个 npm tarball（`did-sdk-<version>-<target>.tgz`）
+
 ## 文档
 
 - [DidSdk Interface Contract](docs/DidSdk-Interface-Contract.md)

@@ -11,7 +11,6 @@ def test_selective_disclosure_roundtrip():
     async def run():
         with tempfile.TemporaryDirectory() as tmp:
             client = DidSdk(
-                mode="mock",
                 key_vault_scheme="memory-keystore",
                 key_vault_password="p",
                 vc_storage_path=tmp + "/client",

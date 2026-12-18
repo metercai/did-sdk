@@ -9,9 +9,8 @@ from ._did_sdk import (
     InvalidArgumentError,
     NotFoundError,
     UserRejectedError,
+    __version__,
 )
-
-__version__ = "0.1.0"
 
 __all__ = [
     "DidSdk",
@@ -19,4 +18,5 @@ __all__ = [
     "InvalidArgumentError",
     "NotFoundError",
     "UserRejectedError",
+    "__version__",
 ]

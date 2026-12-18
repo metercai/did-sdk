@@ -7,28 +7,20 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.1)"
+        description: "Release tag (e.g. v0.4.1)"
         required: true
-        default: "v0.2.1"
+        default: "v0.4.1"
 
 permissions:
   contents: write
 
 jobs:
   python:
-    name: wheel (${{ matrix.variant.name }}, ${{ matrix.target.target }})
+    name: python wheel (${{ matrix.target.target }})
     strategy:
       fail-fast: false
       matrix:
-        variant:
-          - name: client
-            binding: bindings/python
-          - name: server
-            binding: bindings/python-server
         target:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-            maturin_args: --release --out dist -i python3.12
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
             maturin_args: --release --out dist -i python3.12
@@ -50,29 +42,20 @@ jobs:
       - uses: messense/maturin-action@v1
         with:
           target: ${{ matrix.target.target }}
-          working-directory: ${{ matrix.variant.binding }}
+          working-directory: bindings/python
           args: ${{ matrix.target.maturin_args }}
           manylinux: auto
       - uses: actions/upload-artifact@v4
         with:
-          name: py-${{ matrix.variant.name }}-${{ matrix.target.target }}
-          path: ${{ matrix.variant.binding }}/dist/*.whl
+          name: py-${{ matrix.target.target }}
+          path: bindings/python/dist/*.whl
 
   node:
-    name: addon (${{ matrix.variant.name }}, ${{ matrix.target.target }})
+    name: node addon (${{ matrix.target.target }})
     strategy:
       fail-fast: false
       matrix:
-        variant:
-          - name: client
-            binding: bindings/node
-            install: npm ci
-          - name: server
-            binding: bindings/node-server
-            install: npm install
         target:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
           - target: aarch64-unknown-linux-musl
@@ -92,22 +75,22 @@ jobs:
         uses: goto-bus-stop/setup-zig@v2
         with:
           version: 0.13.0
-      - run: cd ${{ matrix.variant.binding }} && ${{ matrix.variant.install }}
+      - run: cd bindings/node && npm ci
       - name: Build addon
         shell: bash
         run: |
           if [[ "${{ matrix.target.target }}" == *musl* ]]; then
-            cd ${{ matrix.variant.binding }} && npx napi build --platform --release --target ${{ matrix.target.target }} --zig
+            cd bindings/node && npx napi build --platform --release --target ${{ matrix.target.target }} --zig
           else
-            cd ${{ matrix.variant.binding }} && npx napi build --platform --release --target ${{ matrix.target.target }}
+            cd bindings/node && npx napi build --platform --release --target ${{ matrix.target.target }}
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: node-${{ matrix.variant.name }}-${{ matrix.target.target }}
-          path: ${{ matrix.variant.binding }}/*.node
+          name: node-${{ matrix.target.target }}
+          path: bindings/node/*.node
 
   rust:
-    name: rust-cli (${{ matrix.target }})
+    name: rust cli (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
@@ -172,6 +155,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - uses: actions/download-artifact@v4
         with:
           pattern: py-*
@@ -187,22 +173,42 @@ jobs:
           pattern: rust-*
           merge-multiple: true
           path: release/rust
-      - name: Pack Python and npm artifacts
+      - name: Pack per-platform npm artifacts
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p release/npm/client release/npm/server
-          cp bindings/node/package.json bindings/node/index.js bindings/node/index.d.ts \
-             bindings/node/wrapper.js bindings/node/wrapper.d.ts release/npm/client/
-          cp bindings/node-server/package.json bindings/node-server/index.js bindings/node-server/index.d.ts \
-             bindings/node-server/wrapper.js bindings/node-server/wrapper.d.ts release/npm/server/
-          cp release/node/did-sdk-client.*.node release/npm/client/
-          cp release/node/did-sdk-server.*.node release/npm/server/
-          ( cd release/npm/client && npm pack --pack-destination .. )
-          ( cd release/npm/server && npm pack --pack-destination .. )
-          rm -rf release/npm/client release/npm/server
+          version="$(node -p "require('./bindings/node/package.json').version")"
+          mkdir -p release/npm
+
+          pack_node() {
+            local target="$1"
+            local platform="$2"
+            local work="release/npm/work-${target}"
+            mkdir -p "$work"
+            cp bindings/node/package.json bindings/node/index.js bindings/node/index.d.ts \
+               bindings/node/wrapper.js bindings/node/wrapper.d.ts "$work/"
+            cp "release/node/did-sdk.${platform}.node" "$work/"
+            ( cd "$work" && npm pack --pack-destination .. >/dev/null )
+            mv "release/npm/did-sdk-${version}.tgz" \
+               "release/npm/did-sdk-${version}-${target}.tgz"
+            rm -rf "$work"
+          }
+
+          pack_node x86_64-unknown-linux-musl linux-x64-musl
+          pack_node aarch64-unknown-linux-musl linux-arm64-musl
+          pack_node aarch64-apple-darwin darwin-arm64
+          pack_node x86_64-pc-windows-msvc win32-x64-msvc
+
           ( cd release && find python npm rust -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS )
           ls -lR release
+      - name: Check release package matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(find release/python -name '*.whl' | wc -l)" -eq 4
+          test "$(find release/npm -name '*.tgz' | wc -l)" -eq 4
+          test "$(find release/rust -type f | wc -l)" -eq 4
+          ls release/python release/npm release/rust
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:

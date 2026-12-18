@@ -5,14 +5,11 @@
 
 /** JS 构造参数。 */
 export interface JsConfigOverrides {
-  mode?: string
   vcStoragePath?: string
   keyVaultPath?: string
   keyVaultScheme?: string
   keyVaultPassword?: string
   keyVaultPasswordFile?: string
-  centralizedEndpoint?: string
-  cacheTtlSecs?: number
 }
 /** JS 签名上下文。 */
 export interface JsSigningContext {
@@ -20,36 +17,18 @@ export interface JsSigningContext {
   payloadSummary?: string
   requestor?: string
 }
-/** did-sdk Server Node 客户端。 */
-export declare class ServerDidSdk {
-  constructor(participantDid: string, overrides?: JsConfigOverrides | undefined | null)
-  get participantDid(): string
-  get hasSigner(): boolean
-  resolveDidWeb(did: string): Promise<any>
-  assembleVcWithProof(claims: any, subjectDid: string, proof: any): any
-  verifyVc(vc: any): Promise<any>
-  storeVc(vc: any): Promise<void>
-  getVc(anchorId: string): Promise<any | null>
-  listVcs(): Promise<Array<any>>
-  removeVc(anchorId: string): Promise<void>
-  buildVp(vcs: Array<any>, challenge: string, domain: string): Promise<any>
-  resolveDid(did: string): any | null
-  signWithParticipantKey(message: Buffer, context?: JsSigningContext | undefined | null): Promise<Buffer>
-  issueSelfAssertedVc(claims: any): Promise<any>
-  issueSelectiveVc(claims: any, disclosable: Array<string>): Promise<any>
-  storeVcWithDisclosures(vc: any, disclosures: Array<any>): Promise<void>
-  getVcWithDisclosures(anchorId: string): Promise<any | null>
-  listDisclosableAttributes(anchorId: string): Promise<Array<string>>
-  buildVpSelective(requests: Array<any>, challenge: string, domain: string): Promise<any>
-  verifyVp(vp: any, expectedChallenge: string): Promise<any>
-  resolvedConfig(): any
-}
-/** did-sdk Client Node 客户端。 */
+/** did-sdk Node/TypeScript 客户端。 */
 export declare class DidSdk {
   constructor(overrides?: JsConfigOverrides | undefined | null)
   generateDidKey(): Promise<string>
+  generateDidKeyWithLabel(label?: string | undefined | null): any
+  listLocalDids(): any
+  attachDidKey(did: string, keyId: string, label?: string | undefined | null): any
+  setActiveDid(did: string): void
   generateDidPeer(numalgo: string): Promise<string>
   signWithDidKey(message: Buffer, context?: JsSigningContext | undefined | null): Promise<Buffer>
+  signWithDid(did: string, message: Buffer, context?: JsSigningContext | undefined | null): Promise<Buffer>
+  verifyWithDid(did: string, message: Buffer, signature: Buffer): Promise<boolean>
   resolveDidKey(did: string): Buffer
   resolveDidPeer(did: string): any
   createDid(): Promise<any>
