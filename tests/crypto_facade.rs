@@ -1,5 +1,7 @@
 //! Crypto facade roundtrip checks.
 
+#![allow(clippy::unwrap_used)]
+
 use did_sdk::crypto::{blake2b256, decode_did_key_pubkey, ed25519, encode_did_key};
 
 #[test]

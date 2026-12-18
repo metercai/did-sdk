@@ -1,5 +1,7 @@
 //! SelfIdentityManager lifecycle and provider tests.
 
+#![allow(clippy::expect_used)]
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
