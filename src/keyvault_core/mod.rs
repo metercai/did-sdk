@@ -13,7 +13,7 @@ pub mod signing_input;
 pub mod trait_;
 
 mod file_keystore;
-mod fsutil;
+pub(crate) mod fsutil;
 mod memory_keystore;
 
 pub use file_keystore::{

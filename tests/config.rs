@@ -77,3 +77,21 @@ fn from_toml_file_reports_missing_or_invalid_files() {
         Err(DidSdkError::ConfigError(_))
     ));
 }
+
+#[test]
+fn from_toml_str_rejects_unknown_fields() {
+    for text in [
+        "[did_sdk]\nvc_storage_pth = \"/tmp/vc\"\n",
+        "[did_sdk]\nvc_storage_path = \"/tmp/vc\"\nunknown = true\n",
+        "[did_sdk]\nvc_storage_path = \"/tmp/vc\"\n[did_sdk.key_vault]\nwrong_field = 1\n",
+        "[did_sdk]\nvc_storage_path = \"/tmp/vc\"\n[unexpected]\nfoo = 1\n",
+    ] {
+        assert!(
+            matches!(
+                DidSdkConfig::from_toml_str(text),
+                Err(DidSdkError::ConfigError(_))
+            ),
+            "unknown field must be rejected for input: {text}"
+        );
+    }
+}

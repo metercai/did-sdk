@@ -13,7 +13,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use did_sdk::keyvault_core::{KeyVault, MemoryKeystore};
 use did_sdk::server_request::{
-    AuthorizationResponse, AutoConfirmHandler, RequestHandler, SignatureResponse, VpResponse,
+    AuthorizationRequest, AuthorizationResponse, AutoConfirmHandler, RequestHandler,
+    SignatureRequest, SignatureResponse, VcIssueRequest, VpRequest, VpResponse,
 };
 use did_sdk::{
     DidSdkConfig, DidSdkError, SelectiveVpRequest, SigningContext, build_did_sdk,
@@ -23,6 +24,9 @@ use secrecy::SecretString;
 use serde_json::json;
 
 const VC_HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const DELEGATION_VC_HASH: &str =
+    "blake2b:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const VALID_OPERATOR: &str = "5CDvHBym6RLoxTdX9MS1acpaDbNxaFagqM5LpBiFGjWT6o1n";
 
 fn config(dir: &Path) -> DidSdkConfig {
     let mut config = DidSdkConfig::default();
@@ -74,9 +78,9 @@ async fn no_handler_fails_closed_for_sign_and_authorization() {
     ));
     assert!(matches!(
         sdk.sign_delegation_authorization(
-            VC_HASH,
+            DELEGATION_VC_HASH,
             "did:web:identity.example.com:chain-owner",
-            "5GrwvaEF5zXb26Fz9rcQpDWSZ",
+            VALID_OPERATOR,
             1_700_000_000,
         )
         .await,
@@ -164,9 +168,9 @@ async fn explicit_auto_confirm_allows_all_signature_paths() {
 
     let delegation = sdk
         .sign_delegation_authorization(
-            VC_HASH,
+            DELEGATION_VC_HASH,
             "did:web:identity.example.com:chain-owner",
-            "5GrwvaEF5zXb26Fz9rcQpDWSZ",
+            VALID_OPERATOR,
             1_700_000_000,
         )
         .await
@@ -180,8 +184,7 @@ struct RejectVcIssue;
 impl RequestHandler for RejectVcIssue {
     async fn on_challenge(
         &self,
-        _challenge: &str,
-        _requestor: &str,
+        _request: &SignatureRequest<'_>,
     ) -> Result<SignatureResponse, DidSdkError> {
         Ok(SignatureResponse {
             approved: true,
@@ -189,11 +192,7 @@ impl RequestHandler for RejectVcIssue {
         })
     }
 
-    async fn on_vp_request(
-        &self,
-        _credential_types: &[String],
-        _challenge: &str,
-    ) -> Result<VpResponse, DidSdkError> {
+    async fn on_vp_request(&self, _request: &VpRequest<'_>) -> Result<VpResponse, DidSdkError> {
         Ok(VpResponse {
             approved: true,
             reason: None,
@@ -202,9 +201,7 @@ impl RequestHandler for RejectVcIssue {
 
     async fn on_authorization_request(
         &self,
-        _fields: &[String],
-        _purpose: &str,
-        _requestor: &str,
+        _request: &AuthorizationRequest<'_>,
     ) -> Result<AuthorizationResponse, DidSdkError> {
         Ok(AuthorizationResponse {
             approved: true,
@@ -214,9 +211,7 @@ impl RequestHandler for RejectVcIssue {
 
     async fn on_vc_issue(
         &self,
-        _issuer: &str,
-        _credential_types: &[String],
-        _credential_subject: &serde_json::Value,
+        _request: &VcIssueRequest<'_>,
     ) -> Result<AuthorizationResponse, DidSdkError> {
         Ok(AuthorizationResponse {
             approved: false,

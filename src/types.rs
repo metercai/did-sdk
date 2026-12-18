@@ -14,6 +14,9 @@ pub struct SigningContext {
     /// 签名目的。
     pub purpose: String,
     /// 载荷摘要。
+    ///
+    /// 由调用方提供，仅用于向 handler 展示；安全决策应同时检查
+    /// [`SignatureRequest::message_digest`](crate::server_request::SignatureRequest::message_digest)。
     pub payload_summary: String,
     /// 请求方。
     pub requestor: Option<String>,
@@ -141,9 +144,16 @@ impl DelegationAuthorization {
                 self.version
             )));
         }
-        crate::validate_hash_field("vc_hash", &self.vc_hash)?;
+        crate::validate_blake2b_hash_field("vc_hash", &self.vc_hash)?;
         crate::validate_did_field("delegate_did", &self.delegate_did)?;
         crate::validate_field("delegate_operator", &self.delegate_operator)?;
+        crate::keyvault_core::crypto::ss58_to_account_id(&self.delegate_operator).map_err(
+            |error| {
+                DidSdkError::InvalidArgument(format!(
+                    "delegate_operator must be a valid SS58 address: {error}"
+                ))
+            },
+        )?;
         if self.timestamp == 0 {
             return Err(DidSdkError::InvalidArgument("timestamp must be > 0".into()));
         }
@@ -296,36 +306,6 @@ pub struct Service {
     pub service_endpoint: serde_json::Value,
 }
 
-/// DID/Anchor 状态。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum AddressStatus {
-    /// 有效。
-    Active,
-    /// 已撤销。
-    Revoked,
-    /// 已过期。
-    Expired,
-    /// 待确认。
-    Pending,
-}
-
-/// 完整性状态。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum IntegrityStatus {
-    /// 有效。
-    Valid,
-    /// 无效。
-    Invalid,
-    /// 已撤销。
-    Revoked,
-    /// 已过期。
-    Expired,
-    /// 未知。
-    Unknown,
-}
-
 /// 验证失败原因（稳定字符串值，序列化为 snake_case）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -475,6 +455,12 @@ pub struct Proof {
     #[serde(rename = "type")]
     pub type_: String,
     /// 创建时间（Unix 秒）。
+    ///
+    /// 该字段不直接进入当前版本的 proof 签名输入：VC 的签发签名
+    /// （`IssuedVc-v1`）不覆盖它，VP 自身的证明签名（`VP-v1`/`VP-SD-v1`）也不
+    /// 覆盖它。VP 的 vc_hash 会覆盖完整 VC，因此已出示 VC 的 proof.created 可能
+    /// 被间接纳入 VP 签名输入。无论哪种情况，它都属于 advisory metadata；
+    /// 除非调用方另行验证，不应作为安全决策依据。
     pub created: u64,
     /// 验证方法。
     #[serde(rename = "verificationMethod")]

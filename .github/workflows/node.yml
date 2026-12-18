@@ -24,13 +24,13 @@ jobs:
             os: windows-latest
     runs-on: ${{ matrix.target.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22
       - name: Install zig (musl cross)
         if: contains(matrix.target.target, 'musl')
-        uses: goto-bus-stop/setup-zig@v2
+        uses: goto-bus-stop/setup-zig@abea47f85e598557f500fa1fd2ab7464fcb39406
         with:
           version: 0.13.0
       - run: cd bindings/node && npm ci
@@ -42,7 +42,7 @@ jobs:
           else
             cd bindings/node && npx napi build --platform --release --cargo-flags=--locked --target ${{ matrix.target.target }}
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: addons-${{ matrix.target.target }}
           path: bindings/node/*.node

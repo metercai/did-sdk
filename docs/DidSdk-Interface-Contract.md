@@ -76,7 +76,7 @@ and no hidden backend behind these steps.
 | **Key custody** | Private keys remain in the host `KeyVault`; there is no seed or private-key export API. Signing passes through the KeyVault namespace and algorithm gates. |
 | **Local DID authority** | `did:key` and `did:peer` are generated, resolved, signed with and verified without network access. |
 | **Explicit signer** | A process may hold multiple local DIDs. Signing can select a DID explicitly; a mismatched DID/key pair is rejected. |
-| **User consent** | Signing, VC issuance, VP presentation and authorization requests pass through the installed `RequestHandler`. Rejection is always `DidSdkError::UserRejected`. If no handler is installed, the operation fails closed with `DidSdkError::ConfirmationUnavailable`; approval is never assumed. |
+| **User consent** | Signing, VC issuance, VP presentation and authorization requests pass through the installed `RequestHandler` with structured requests containing the actual signed or approved data. Rejection is always `DidSdkError::UserRejected`. If no handler is installed, the operation fails closed with `DidSdkError::ConfirmationUnavailable`; approval is never assumed. |
 | **Complete wallet** | A VC can be issued, held encrypted, listed, presented and verified by the base SDK; selective credentials carry their disclosures in the same encrypted envelope. |
 | **Minimum disclosure** | Only the disclosures requested for a presentation are revealed. Salted hashes bind every revealed claim to the credential. |
 | **Verification semantics** | Verification returns a structured result with a stable `VerificationReason` and, for VPs, per-credential disclosure attribution. The base performs no network fetch, chain query or anchor lookup. |
@@ -195,8 +195,19 @@ Contract notes:
 - `resolve_did_key` and `resolve_did_peer` are local operations. `verify_vc` and `verify_vp` may
   use the configured `DidResolver` for non-native issuer/holder DIDs.
 - Every call that needs the user's approval requires an installed `RequestHandler`; without one it
-  returns `ConfirmationUnavailable`. A handler rejection returns `UserRejected`; the rejection
-  reason is not part of the error value.
+  returns `ConfirmationUnavailable`. A valid denial from the handler returns `UserRejected`; the
+  rejection reason is not part of the error value.
+
+**Breaking API surface.** This contract specifies a breaking API revision; there are no
+compatibility shims for the following surfaces:
+
+- `RequestHandler` callbacks take `&SignatureRequest`, `&VpRequest`, `&AuthorizationRequest` or
+  `&VcIssueRequest` instead of positional arguments;
+- `SelfIdentityStateStore::save` takes `expected_revision` and state bytes, and manager reads use
+  the refresh/revision rules in §10;
+- Python and Node handler events carry structured fields in place of the former minimal event
+  payload, and Node handler errors and default signing purposes follow §8.3;
+- authorization inputs enforce the DID, hash-form and SS58 validation described in §7.2 and §7.3.
 
 ### 2.3 Data types
 
@@ -204,7 +215,7 @@ Contract notes:
 |---|---|
 | `LocalDid` | `did`, `key_id`, `label: Option<String>`; the label is host metadata and is not interpreted by the SDK. |
 | `DidResolver` | Host-supplied async resolver for non-native DID methods; `resolve_did` returns `Ok(None)` when the method is not handled. |
-| `SigningContext` | `purpose`, `payload_summary`, `requestor: Option<String>`. |
+| `SigningContext` | `purpose`, `payload_summary` (caller-supplied, untrusted display hint forwarded to `SignatureRequest`), `requestor: Option<String>`. |
 | `Signature` | Newtype over `Vec<u8>`. |
 | `Ed25519PublicKey` | Newtype over `[u8; 32]`. |
 | `IssueAuthorizationSignature` | Newtype over `Vec<u8>`. |
@@ -213,11 +224,15 @@ Contract notes:
 | `DidMethod` | `Key`, `Peer`. |
 | `PeerNumalgo` | `Zero`, `One`, `Two`. |
 | `DidDocument` | W3C subset: `id`, `also_known_as`, `verification_method`, `authentication`, `assertion_method`, `service`. |
-| `Proof` | `type_`, `created`, `verification_method`, `jws` (base58btc proof-of-concept encoding). |
+| `Proof` | `type_`, `created` (advisory and not validated), `verification_method`, `jws` (base58btc proof-of-concept encoding). |
 | `VerifiableCredential` | W3C credential fields, `credentialSubject: serde_json::Value`, optional `proof`, optional `anchor_id`. |
 | `VerifiablePresentation` | W3C presentation fields, `holder`, `verifiableCredential`, `challenge`, `domain`, optional `disclosures`, optional `proof`. |
 | `Disclosure` | `salt` (canonical unpadded base64url of exactly 16 bytes), `name`, `value: serde_json::Value`. |
 | `SelectiveVpRequest` | `credential: VerifiableCredential`, `disclose: Vec<String>`. |
+| `SignatureRequest` | `signer_did`, `purpose`, `payload_summary`, `message_digest`, `message_len`, `requestor`; semantics in §2.5. |
+| `VpRequest` | `holder`, `challenge`, `domain`, `credential_types`, `credentials`, `disclosures`; semantics in §2.5. |
+| `AuthorizationRequest` | `fields`, `purpose`, `requestor`, `values`; semantics in §2.5. |
+| `VcIssueRequest` | `issuer`, `credential_types`, `credential_subject`, `claims`, `disclosures`; semantics in §2.5. |
 | `VerificationReason` | Stable snake_case enum: `issuer_unresolved`, `holder_unresolved`, `verification_method_invalid`, `proof_missing`, `proof_type_unsupported`, `proof_encoding_invalid`, `proof_invalid`, `expired`, `expiration_date_invalid`, `issuance_date_invalid`, `not_yet_valid`, `challenge_mismatch`, `credential_invalid`. |
 | `VcVerificationResult` | `verified`, `issuer_resolved`, `issuer_registered`, `reason: Option<VerificationReason>`. |
 | `VpVerificationResult` | `verified`, `holder_resolved`, `credentials`, `credential_disclosures: Vec<Vec<Disclosure>>`, `disclosure_count`, `reason: Option<VerificationReason>`. |
@@ -231,7 +246,7 @@ Contract notes:
 | VC / DID | `VcNotFound`, `UnsupportedDidMethod`, `DidResolutionFailed`, `VcVerificationFailed` |
 | Selective disclosure | `DisclosureHashMismatch`, `DisclosureDuplicate`, `DisclosureAmbiguous`, `DisclosureMissing`, `SdAlgUnsupported` |
 | Input / availability | `BackendUnavailable`, `InvalidArgument`, `Unsupported`, `ConfigError` |
-| Self Identity | `SelfIdentityNotFound`, `SelfIdentityRevoked`, `SelfIdentityBindingUnavailable`, `SelfIdentityBindingInvalid` |
+| Self Identity | `SelfIdentityNotFound`, `SelfIdentityRevoked`, `SelfIdentityBindingUnavailable`, `SelfIdentityBindingInvalid`, `SelfIdentityStateConflict` |
 
 `ConfirmationUnavailable` means that no handler is installed; it is distinct from `UserRejected`,
 which means that an installed handler declined. `UserRejected` maps 1:1 to Python
@@ -240,33 +255,101 @@ which means that an installed handler declined. `UserRejected` maps 1:1 to Pytho
 `err.code === "ConfirmationUnavailable"`. KeyVault failures preserve their specific password,
 format, decryption and lock meanings; the complete mapping is in §3.4.
 
+`SelfIdentityStateConflict` is returned when Self Identity state revisions conflict or when the
+store is behind the manager's in-memory revision. Handler callback exceptions and malformed
+binding return values are not user denials: Node surfaces them as `SigningFailed`, and Python
+raises the generic `DidSdkError` base exception; see §8.3 for the binding error mappings.
+
 ### 2.5 User request handler
 
+Each callback takes a borrowed request struct. The structs collect the actual data being authorized,
+not just labels supplied by the caller:
+
 ```rust
+#[derive(Debug, Clone)]
+pub struct SignatureRequest<'a> {
+    pub signer_did: &'a str,
+    pub purpose: &'a str,
+    pub payload_summary: &'a str,
+    pub message_digest: &'a str,
+    pub message_len: usize,
+    pub requestor: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VpRequest<'a> {
+    pub holder: &'a str,
+    pub challenge: &'a str,
+    pub domain: &'a str,
+    pub credential_types: &'a [String],
+    pub credentials: &'a [VerifiableCredential],
+    pub disclosures: &'a [Disclosure],
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthorizationRequest<'a> {
+    pub fields: &'a [String],
+    pub purpose: &'a str,
+    pub requestor: &'a str,
+    pub values: &'a serde_json::Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct VcIssueRequest<'a> {
+    pub issuer: &'a str,
+    pub credential_types: &'a [String],
+    pub credential_subject: &'a serde_json::Value,
+    pub claims: &'a serde_json::Value,
+    pub disclosures: &'a [Disclosure],
+}
+
 #[async_trait]
 pub trait RequestHandler: Send + Sync {
-    async fn on_challenge(&self, challenge: &str, requestor: &str)
+    async fn on_challenge(&self, request: &SignatureRequest<'_>)
         -> Result<SignatureResponse, DidSdkError>;
-    async fn on_vp_request(&self, credential_types: &[String], challenge: &str)
+    async fn on_vp_request(&self, request: &VpRequest<'_>)
         -> Result<VpResponse, DidSdkError>;
-    async fn on_authorization_request(&self, fields: &[String], purpose: &str, requestor: &str)
+    async fn on_authorization_request(&self, request: &AuthorizationRequest<'_>)
         -> Result<AuthorizationResponse, DidSdkError>;
-    async fn on_vc_issue(
-        &self,
-        issuer: &str,
-        credential_types: &[String],
-        credential_subject: &serde_json::Value,
-    ) -> Result<AuthorizationResponse, DidSdkError>;
+    async fn on_vc_issue(&self, request: &VcIssueRequest<'_>)
+        -> Result<AuthorizationResponse, DidSdkError>;
 }
 ```
 
+Request fields:
+
+- `SignatureRequest` — `signer_did` is the local DID whose key signs; `purpose` and `requestor` come
+  from `SigningContext`; `payload_summary` is the caller-supplied summary forwarded from
+  `SigningContext` and is an **untrusted display hint**, not a security guarantee; `message_digest`
+  is the lowercase hex BLAKE2b-256 digest of the exact message bytes; `message_len` is the message
+  length in bytes. The raw message bytes are not included in this request.
+- `VpRequest` — `holder`, `challenge`, `domain`, the sorted/deduplicated `credential_types`, the
+  full `credentials` in presentation order, and the `disclosures` that will be signed. Both ordinary
+  VP construction and selective VP construction call `on_vp_request`; the ordinary builder passes
+  an empty `disclosures` slice, while the selective builder passes the selected disclosures.
+- `AuthorizationRequest` — `fields` are the signed field names, `purpose` is the operation label,
+  `requestor` is the relying party or subject DID, and `values` is the JSON object of actual signed
+  values. For `sign_issue_authorization`, `fields = [vc_type]`, `purpose = "issue-vc"`,
+  `requestor = subject_did`, and `values` has `{signer_did, subject_did, vc_type, vc_hash}`. For
+  `sign_delegation_authorization`, `fields = ["DelegationAuthorization"]`,
+  `purpose = "delegation"`, `requestor = delegate_did`, and `values` has
+  `{version, signer_did, vc_hash, delegate_did, delegate_operator, timestamp}`.
+- `VcIssueRequest` — `issuer`, `credential_types`, the built `credential_subject` (including `_sd`
+  commitments and excluding selectively disclosed plaintext), the original caller `claims` before
+  selective splitting, and the derived `disclosures`. For a plain VC, `disclosures` is empty. The
+  handler can therefore see both the hidden attribute values in `disclosures` and the resulting
+  subject commitment. The issuer proof is signed only after `on_vc_issue` approves.
+
 Responses contain `approved: bool` and `reason: Option<String>`. `approved == false` maps to
-`DidSdkError::UserRejected` by the SDK. Handler installation is required for every operation that
-obtains consent: signing calls `on_challenge`, VP construction calls `on_vp_request`, VC issuance
-calls `on_vc_issue` before the issuer proof is signed, and authorization/delegation calls
+`DidSdkError::UserRejected` by the SDK. A handler that returns an error propagates that error in
+Rust; in the Python and Node bindings, callback exceptions and invalid return shapes are mapped as
+described in §8.3 and are not treated as a valid user denial. Handler installation is required for
+every operation that obtains consent: signing calls `on_challenge`, VP construction calls
+`on_vp_request`, VC issuance calls `on_vc_issue`, and authorization/delegation calls
 `on_authorization_request`. If no handler is installed, the operation fails closed with
 `DidSdkError::ConfirmationUnavailable`; the SDK does not implicitly approve or skip confirmation.
-All four trait methods are mandatory and have no default implementations.
+All four trait methods are mandatory and have no default implementations. The binding event shapes
+for these four requests are specified in §8.3.
 
 `AutoConfirmHandler` in `did_sdk::server_request` approves all four callbacks. It is a policy
 implementation that a host must install explicitly (`set_request_handler`) and is never installed
@@ -328,15 +411,18 @@ and chain-account key are distinct keys.
 ```rust
 pub struct KeyId(pub String);
 // "{namespace_prefix}{local_id}"
-// chain-account/chain-owner-operator
-// participant-did/did_web_issuer_example_com
-// client-did/did_key_z6Mk...
-// service-did/did_key_z6Mk...
-// issuer-did/did_key_z6Mk...
-// attestation/did_key_z6Mk...
+// chain-account/<valid SS58 account id>
+// participant-did/did_key_<multibase>
+// client-did/did_key_<multibase>
+// service-did/did_key_<multibase>
+// issuer-did/did_key_<multibase>
+// attestation/did_key_<multibase>
 ```
 
-`KeyId::namespace()` and `KeyId::local_id()` parse the prefix.
+`KeyId::namespace()` and `KeyId::local_id()` parse the prefix. `FileKeystore` enforces the local-id
+format when loading its index: `ChainAccount` local ids must be valid SS58 accounts, and every
+Ed25519 namespace local id must start with `did_key_` followed by a valid `did:key` multibase
+public key.
 
 The namespace gate is enforced by `sign_checked`:
 
@@ -459,16 +545,19 @@ surface as follows; the dedicated password, format, decryption and lock errors r
 
 ```text
 ./keystore/
+├── .index.lock
 ├── index.json
 ├── chain-account/
-│   └── chain-owner-operator.enc
+│   └── <SS58-local-id>-<16-hex-suffix>.enc
 ├── participant-did/
-│   └── did_web_issuer_example_com.enc
+│   └── did_key_<multibase>-<16-hex-suffix>.enc
 └── client-did/
-    └── did_key_z6Mk....enc
+    └── did_key_<multibase>-<16-hex-suffix>.enc
 ```
 
 - one namespace subdirectory per class and one `.enc` file per key;
+- `.index.lock` is a persistent lock file used for OS advisory locking; it is not deleted after an
+  operation, and the OS releases the lock when the file handle closes or the process exits;
 - `index.json` is version 2 and records `{ key_id, namespace, algorithm, file, created_at }`;
   `created_at` is Unix seconds;
 - file format:
@@ -484,8 +573,11 @@ ciphertext | tag(16)
 - private key material is serialized inside the ciphertext;
 - writes are atomic and use mode `0600`.
 
-`FileKeystore::new(path, password)` creates the namespace directories and loads the index. Keys
-are decrypted lazily on first use. On load:
+`FileKeystore::new(path, password)` creates the namespace directories, validates the index under a
+shared OS lock, and rejects an empty password with `InvalidPassword`. The index is not cached:
+every key operation reloads it from disk while holding the OS lock, so keys generated or deleted by
+another `FileKeystore` instance become visible on the next operation. Keys are decrypted lazily on
+first use. On load:
 
 1. the index record must exist;
 2. the file header namespace and algorithm must match the index;
@@ -493,6 +585,33 @@ are decrypted lazily on first use. On load:
 4. the Ed25519 public key must match the `did_key_...` local id when applicable.
 
 Any mismatch is `InvalidKeyFormat` or `InvalidPassword`; it is never silently ignored.
+
+Concurrency and cache semantics:
+
+- index reads use a shared OS advisory lock and index modifications use an exclusive lock on
+  `.index.lock`. On Unix this is `flock`; on Windows `share_mode(0)` is exclusive, so the shared
+  mode is also exclusive. The wait is bounded and does not steal locks based on age: a timed-out
+  acquisition returns an I/O error rather than deleting another holder's lock;
+- decrypted keys are cached in memory per `KeyId`. `load`, `sign`, `public_key` and `derive_key`
+  re-check the on-disk index before using the cache and remove the entry if the key is no longer
+  present. `delete` removes the local cache entry, and `list_keys` prunes entries absent from the
+  reloaded index. A key deleted by another instance therefore fails with `KeyNotFound` instead of
+  remaining usable through a stale cache;
+- `generate` inserts the new keypair into the cache after a successful index write; a failed index
+  write removes the key file.
+
+These guarantees are implemented by the POC `FileKeystore`, with the following production caveats:
+
+- Argon2id, file I/O and lock wait loops run synchronously inside the async `KeyVault` methods.
+  They can block the calling runtime worker; a host serving production traffic should use an async
+  `KeyVault` implementation;
+- every key operation reloads the full index, and generate/delete rewrite it. Index load and write
+  cost therefore grows with the number of keys, and key use can require an Argon2id unlock per key.
+
+Password files use the shared file policy: on Unix a file readable by group or others is rejected,
+files larger than 64 KiB are rejected, and empty files are invalid. `FileKeystore::new` rejects an
+empty password, including a direct secret. Non-Unicode environment values are errors. The
+interactive prompt is a POC convenience and may echo input.
 
 Password sources:
 
@@ -659,9 +778,11 @@ Resolution rules:
 
 - Built-in `did:key`/`did:peer` resolution is local and does not use the network.
 - `did:peer:1` requires its local document to be available; without it the peer document cannot be
-  reconstructed. The retained document must satisfy the generator-hash check below.
+  reconstructed. The retained document must satisfy the canonical single-key and generator-hash
+  checks below.
 - The `did:peer:1` document cache is process-local. After restart the host can restore a retained
-  document with `register_did_document`; the method validates the generator hash before caching.
+  document with `register_did_document`; the method validates the canonical single-key document
+  and generator hash before caching.
 - `DidResolver::resolve_did` returns `Ok(Some(document))` for a handled DID and `Ok(None)` when it
   does not handle the method. An unhandled method is reported as `UnsupportedDidMethod`.
 - The base SDK does not silently fetch a non-native DID. A resolver must be supplied explicitly at
@@ -681,6 +802,20 @@ Peer standard, and this contract makes no standard-compatibility claim**. The fo
   full DID document. Resolving that DID must recompute the generator hash and reject a mismatched
   or tampered document.
 
+For numalgo 1, the retained document must be the canonical single-key document for its DID:
+
+- `id` equals the DID; `also_known_as` and `service` are empty;
+- there is exactly one verification method, with id `{did}#key-1`, type
+  `Ed25519VerificationKey2020` (the generated form) or `Ed25519VerificationKey2018`, controller
+  equal to the DID, a `publicKeyMultibase` value whose generator hash equals the DID suffix, and
+  no `publicKeyJwk`;
+- `authentication` and `assertion_method` are each exactly `[{did}#key-1]`.
+
+Extra verification methods, alias/service entries, extra authentication/assertion references,
+controller changes and public-key changes are rejected by resolution and by
+`register_did_document`. `register_did_document` accepts only `did:peer:1` documents and validates
+the canonical document before inserting it into the process-local cache.
+
 These encodings are local to this SDK's POC and must not be treated as portable to a
 spec-compliant `did:peer` implementation.
 
@@ -689,10 +824,13 @@ spec-compliant `did:peer` implementation.
 - `sign_with_did_key(message, ctx)` signs with the active local DID's key.
 - `sign_with_did(did, message, ctx)` signs with the selected local DID's key without changing the
   active DID.
-- Every signature path first asks the installed handler for confirmation, passing the purpose and
-  requestor from `SigningContext`. Without an installed handler the call fails with
-  `ConfirmationUnavailable`. `UserRejected`, `ConfirmationUnavailable` and `Timeout` are distinct
-  contract errors.
+- Every signature path first asks the installed handler for confirmation through
+  `SignatureRequest { signer_did, purpose, payload_summary, message_digest, message_len, requestor }`.
+  `payload_summary` is forwarded from `SigningContext` as an untrusted display hint, `message_digest`
+  is the lowercase hex BLAKE2b-256 digest of the exact message bytes, and `message_len` is their
+  byte length; the raw message is not passed to the handler. Without an installed handler the call
+  fails with `ConfirmationUnavailable`. `UserRejected`, `ConfirmationUnavailable` and `Timeout`
+  are distinct contract errors.
 - `verify_with_did` returns `Ok(true)`/`Ok(false)` for a valid/invalid signature and returns an
   error when the DID cannot be resolved or the input is otherwise invalid.
 - A DID and its key are a pair. Using a key that does not belong to the selected DID, or a key
@@ -707,14 +845,21 @@ spec-compliant `did:peer` implementation.
 
 | Capability | Contract |
 |---|---|
-| Issuance | `issue_self_asserted_vc` issues a plain VC; `issue_selective_vc` removes the named claims from the subject and returns the VC plus their `Disclosure` records. Both are async, confirm the issuer and credential contents through `RequestHandler::on_vc_issue`, and fail with `ConfirmationUnavailable` when no handler is installed. |
-| Storage | `store_vc`, `store_vc_with_disclosures`, `get_vc`, `get_vc_with_disclosures`, `list_vcs`, `remove_vc` operate on the encrypted wallet keyed by `anchor_id`. |
+| Issuance | `issue_self_asserted_vc` issues a plain VC; `issue_selective_vc` removes the named claims from the subject and returns the VC plus their `Disclosure` records. Both are async, confirm the issuer, types and subject through `RequestHandler::on_vc_issue` with a `VcIssueRequest`, and fail with `ConfirmationUnavailable` when no handler is installed. |
+| Storage | `store_vc`, `store_vc_with_disclosures`, `get_vc`, `get_vc_with_disclosures`, `list_vcs`, `remove_vc` operate on the encrypted wallet keyed by `anchor_id`. `store_vc` preserves disclosures when the same VC is stored again. A different VC that would replace a bundle that has disclosures is rejected with `InvalidArgument`; remove the existing VC first or store the replacement with `store_vc_with_disclosures`. |
 | Attribute discovery | `list_disclosable_attributes(anchor_id)` returns the sorted unique disclosure names currently bound to the stored VC. |
-| Presentation | `build_vp` creates an ordinary VP; `build_vp_selective` selects only the requested disclosures and creates an SD VP. Both require confirmation through `RequestHandler::on_vp_request`. |
+| Presentation | `build_vp` creates an ordinary VP; `build_vp_selective` selects only the requested disclosures and creates an SD VP. Both require confirmation through `RequestHandler::on_vp_request` with a `VpRequest`. |
 | Verification | `verify_vc` and `verify_vp` are base capabilities (see §6). |
 
 `store_vc_with_disclosures` verifies that every supplied disclosure matches an `_sd` entry in the
-VC and rejects duplicate or unmatched disclosures before writing the encrypted envelope.
+VC and rejects duplicate, unmatched or plaintext-overlapping disclosures before writing the
+encrypted envelope. A disclosure name that is also present as a top-level plaintext field of
+`credentialSubject` is rejected with `InvalidArgument`; a verifier must never accept two different
+values for the same attribute.
+
+`build_vp_selective` runs the same disclosure-grouping preflight that `verify_vp` uses before it
+asks for confirmation. It therefore rejects unmatched, duplicate, ambiguous or plaintext-overlapping
+disclosures at build time rather than constructing a VP that verification will reject.
 
 ### 5.2 Encrypted storage
 
@@ -725,12 +870,34 @@ DVCS | version(1) | nonce(12) | ciphertext | tag(16)
 ```
 
 - ChaCha20-Poly1305 with AAD `DVCS`.
-- The wallet key is derived by Argon2id from the KeyVault password by default. Without a resolved
-  password, `DID_SDK_VC_STORAGE_PASSWORD` or an auto-generated `.vc_password` (mode 0600) is used.
+- Wallet files are written atomically and use mode `0600` on Unix.
+- The wallet key is derived by Argon2id with the `.vc_meta` salt from the KeyVault password by
+  default. Without a resolved password, `DID_SDK_VC_STORAGE_PASSWORD` or an auto-generated
+  `.vc_password` (mode 0600) is used.
 - The encrypted envelope contains `{ vc, disclosures }`; disclosures share the VC's encryption
   boundary.
 - Plaintext VC files are not accepted: storage reads require a valid `DVCS` envelope. Unreadable,
   malformed or undecryptable stored files are reported as errors rather than skipped.
+- First-use credential material is created with `create_new` (never overwriting existing files):
+  `.vc_meta` is a 21-byte `DVCM`/version/16-byte-salt file, and `.vc_password` is a random
+  base58-encoded password when neither the environment nor the KeyVault password is available.
+  Both are created with mode `0600` on Unix. When two processes initialize concurrently, one
+  creation wins and the other reads the winner's file after a bounded retry.
+- `.vc_password` reads require the private-file policy: mode `0600` on Unix, at most 64 KiB, and a
+  non-empty value after trimming trailing line endings. A non-empty `DID_SDK_VC_STORAGE_PASSWORD`
+  takes precedence; a non-Unicode value fails with `ConfigError` and an empty value is treated as
+  unset. Existing `.vc_password` and `.vc_meta` files are never overwritten.
+- If existing VC files are present and `.vc_meta` (or the password file when no password source is
+  configured) is missing, initialization fails with `ConfigError` and does not create replacement
+  credential material. A `.vc_meta` file with the wrong size or header also fails with
+  `ConfigError`.
+- VC IDs include a 16-byte CSPRNG nonce. CSPRNG failure for VC IDs, salts, nonces, generated
+  passwords, wallet files or key material returns an error (for example `SigningFailed` or
+  `ConfigError`) instead of falling back to predictable identifiers.
+- The automatic `.vc_password` file and the default POC keystore are convenience mechanisms, not a
+  production secret-storage design. Wallet initialization performs Argon2id and file I/O
+  synchronously; a host should prepare the password explicitly and avoid treating this POC wallet
+  as a server-grade HSM or concurrent database.
 
 ### 5.3 Selective-disclosure VC shape
 
@@ -747,6 +914,9 @@ DVCS | version(1) | nonce(12) | ciphertext | tag(16)
 
 Mandatory claims stay in plaintext. A disclosable claim is removed from the subject and represented
 only by a salted hash in `_sd`. `id` is mandatory and cannot be selected for disclosure.
+A disclosure name must not also appear as a top-level plaintext property of `credentialSubject`;
+storing, building or verifying such a pair is rejected with `InvalidArgument`. This prevents a VC
+from asserting one value in plaintext and another value in a disclosure of the same name.
 
 Hash and disclosure:
 
@@ -793,6 +963,11 @@ let vp = sdk.build_vp_selective(
 ```
 
 - Only the selected disclosures are sent. `disclosures` is present on the VP, possibly as `[]`.
+- `build_vp_selective` calls the same `sd::group_disclosures` rule used by `verify_vp` before
+  requesting confirmation. Each disclosure must hash to exactly one presented VC, a duplicate name
+  in that VC is rejected (`DisclosureDuplicate`), a hash matching multiple VC slots is rejected
+  (`DisclosureAmbiguous`), and a name that overlaps plaintext `credentialSubject` is rejected
+  (`InvalidArgument`). The builder therefore refuses to construct a VP that fails attribution.
 - The holder proof signs the `VP-SD-v1` layout:
 
 ```text
@@ -838,7 +1013,8 @@ shared with the
 3. requires `proof` with type `Ed25519Signature2020`, rejects any other proof type, selects the
    exact verification method named by `proof.verificationMethod`, requires its type to be
    `Ed25519VerificationKey2020` or `Ed25519VerificationKey2018`, requires its controller to equal
-   the document's `id`, and requires the method ID to be listed in `assertionMethod`;
+   the document's `id`, and requires the method ID to be listed in the document's
+   `assertion_method`;
 4. verifies the issuer proof over the canonical VC signing input;
 5. parses `expirationDate` (when present) and `issuanceDate` as RFC3339 and compares them with the
    current time; an expiration at or before the current instant is expired, and an issuance date
@@ -852,9 +1028,25 @@ are reported through `reason`; structural SD errors are returned as `DidSdkError
 SDK, `issuer_registered` reflects successful issuer resolution; no registry lookup is performed.
 Verification does not fetch anchors, query a chain or consult revocation data.
 
+`Proof.created` is advisory metadata and is not validated by `verify_vc` or `verify_vp`. The
+issuer's `IssuedVc-v1` signature does not cover VC proof fields, including `created`, so changing
+`created` does not invalidate the issuer signature. A VP's own `proof.created` is not part of the
+`vp_v1` or `vp_sd_v1` signing inputs. Those VP inputs hash complete VCs, so they transitively cover
+a presented VC's proof metadata, but this does not make `created` issuer-authenticated or safe for
+security decisions.
+
 ### 6.2 `verify_vp`
 
 `verify_vp(vp, expected_challenge)` performs these checks:
+
+Before proof or disclosure processing, `verify_vp` rejects a VP that exceeds any of these bounds:
+
+- more than 256 VCs (`verifiableCredential`);
+- more than 8,192 disclosures (`disclosures`);
+- a serialized JSON VP larger than 16 MiB (16,777,216 bytes).
+
+Each rejection is `InvalidArgument` and names the exceeded bound. The limits apply to `verify_vp`;
+the VP builders do not enforce them. The checks below then run in order:
 
 1. `vp.challenge` equals `expected_challenge`;
 2. the holder DID resolves, the holder proof has type `Ed25519Signature2020`, names the exact
@@ -864,10 +1056,11 @@ Verification does not fetch anchors, query a chain or consult revocation data.
 3. each contained VC passes `verify_vc`, including its SD-structure, issuer-resolution, proof,
    assertion-method and date checks;
 4. when `disclosures` is present, every disclosure matches an `_sd` entry in exactly one presented
-   VC; a hash that matches no VC is `DisclosureHashMismatch`, a hash that matches more than one VC
-   is `DisclosureAmbiguous`, and a duplicate name within the matched VC is `DisclosureDuplicate`;
-   the same attribute name may be disclosed from different VCs when each hash resolves to its own
-   VC;
+   VC using the same grouping rule as `build_vp_selective`; a hash that matches no VC is
+   `DisclosureHashMismatch`, a hash that matches more than one VC is `DisclosureAmbiguous`, a
+   duplicate name within the matched VC is `DisclosureDuplicate`, and a name that also appears in
+   plaintext at the top level of that VC's `credentialSubject` is `InvalidArgument`; the same
+   attribute name may be disclosed from different VCs when each hash resolves to its own VC;
 5. the result reports `verified`, `holder_resolved`, per-credential results, per-credential
    `credential_disclosures`, `disclosure_count` and `reason`.
 
@@ -888,7 +1081,8 @@ the domain they expect as part of their acceptance decision; without that compar
 non-empty, newline-free domain supplied by the holder is accepted.
 
 Structural disclosure violations (`DisclosureDuplicate`, `DisclosureHashMismatch`,
-`DisclosureAmbiguous`, `SdAlgUnsupported` and related input errors) are returned as `DidSdkError`.
+`DisclosureAmbiguous`, `SdAlgUnsupported`), plaintext/disclosure overlap (`InvalidArgument`) and
+related input errors are returned as `DidSdkError`.
 
 Anchor, revocation and chain-registry checks are outside this contract: `verify_vp` performs none
 of them. A host that needs those checks applies them separately to the verified result.
@@ -913,6 +1107,15 @@ holder signatures use the per-VC hashes as specified below. These VC and anchor 
 BLAKE2b-256; they are distinct from the selective-disclosure attribute hash, which uses SHA-256
 with the domain-separated input in §3.7.
 
+Authorization APIs use distinct hash forms:
+
+- `sign_issue_authorization` accepts only an unprefixed 64-character lowercase hex `vc_hash`;
+- `anchor_payload_hash` returns `blake2b:<64 lowercase hex>`, and
+  `sign_delegation_authorization` plus `DelegationAuthorization::to_bytes`, `from_bytes` and
+  `verify` require that prefixed form;
+- malformed lengths, uppercase hex, missing or extra prefixes and newline-containing values are
+  rejected with `InvalidArgument`.
+
 ### 7.2 Issuer proof and `IssuedVc-v1`
 
 The issuer proof and the issuance-authorization signature use the same canonical
@@ -936,7 +1139,8 @@ active local DID's key and returns the raw signature. It requires confirmation t
 `RequestHandler::on_authorization_request`; a missing handler returns `ConfirmationUnavailable`
 and a rejection returns `UserRejected`. The `timestamp` argument is not part of `IssuedVc-v1` and
 is not a replay-binding field. Adding time binding requires a new signing-object identifier; the
-existing layout must not be modified in place.
+existing layout must not be modified in place. `subject_did` must satisfy the DID validation
+contract and `vc_hash` must be unprefixed lowercase hex (§7.1).
 
 ### 7.3 `DelegationAuthorization-v1`
 
@@ -954,11 +1158,19 @@ DelegationAuthorization-v1
 `sign_delegation_authorization(vc_hash, delegate_did, delegate_operator, timestamp)`:
 
 - requires a local `did:key`; a `did:peer` signer returns `Unsupported`;
-- validates non-empty `vc_hash`, `delegate_did`, `delegate_operator`, a `did:`-prefixed
-  `delegate_did`, and `timestamp > 0`;
+- requires `vc_hash` in `blake2b:<64 lowercase hex>` form;
+- requires `delegate_did` to satisfy the DID validation contract, `delegate_operator` to be a
+  valid SS58 address, and `timestamp > 0`;
 - requires confirmation through `RequestHandler::on_authorization_request`; a missing handler
   returns `ConfirmationUnavailable` and rejection returns `UserRejected`;
 - returns a `DelegationAuthorization` with `signer_did` and `signature`.
+
+DID fields validated by the authorization APIs must have the form
+`did:<method>:<identifier>`, where `<method>` is one or more lowercase ASCII letters or digits,
+`<identifier>` is non-empty and may contain additional `:` separators, and the value contains no
+whitespace. These checks are syntactic; DID resolution is a separate operation.
+`DelegationAuthorization` applies the same hash, DID and SS58 validation, and additionally requires
+`signer_did` to be a `did:key`.
 
 JSON envelope (`DelegationAuthorization::to_bytes`, compact `serde_json::to_vec`):
 
@@ -986,7 +1198,7 @@ let authorization = sdk
     .sign_delegation_authorization(
         &vc_hash,
         "did:web:delegate.example.com",
-        "5GrwvaEF5zXb26Fz9rcQpDWSZ",
+        "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
         now,
     )
     .await?;
@@ -1011,7 +1223,9 @@ impl DidSdkConfig {
 ```
 
 Both loaders expect the top-level `[did_sdk]` table shown below. A missing file, malformed TOML or
-missing `[did_sdk]` table returns `DidSdkError::ConfigError`.
+missing `[did_sdk]` table returns `DidSdkError::ConfigError`. Unknown fields at the top level, in
+`[did_sdk]` or in `[did_sdk.key_vault]` are rejected with `DidSdkError::ConfigError` rather than
+ignored, so misspelled configuration keys cannot silently fall back to defaults.
 
 ```toml
 [did_sdk]
@@ -1062,19 +1276,88 @@ One base SDK package and its bindings expose the single `DidSdk` surface. There 
 mode-specific runtime or separate client/server capability profile. Bindings preserve the same
 semantics and stable error distinctions as the Rust API.
 
-Confirmation callbacks are a required part of the binding surface. A binding must expose a way to
-install callbacks for all four `RequestHandler` events, including `on_vc_issue`, and operations
-that need consent must fail closed with the binding's `ConfirmationUnavailable` error when no
-callback is installed. No binding installs `AutoConfirmHandler` or another permissive default.
-The Python binding exposes this surface as `set_request_handler(callback)` and the Node binding as
-`setRequestHandler(callback)`; in both cases the callback receives an event object and returns a
-boolean or `{approved, reason}`.
+**Binding scope.** Bindings expose the DID, VC wallet, selective-disclosure, verification,
+authorization and retained-document registration APIs: Rust `register_did_document`, Python
+`register_did_document`, Node `registerDidDocument`. The following remain **Rust-only** and are not
+exposed by either binding:
 
-Custom host `KeyVault` and `DidResolver` injection remains a limited, Rust-only extension subset;
-neither is available through the bindings. Bindings use the built-in
-`FileKeystore`/`MemoryKeystore` selection and built-in DID resolution; only the configuration
-overrides exposed by each binding apply. In particular, bindings do not accept arbitrary host
-vaults or custom non-native DID resolvers.
+- `SelfIdentityManager`, `SelfIdentityStateStore`, `SelfIdentityBindingProvider` and the Self
+  Identity lifecycle. Bindings cannot create, persist, rotate, activate, revoke or restore local
+  self identities.
+- host `KeyVault` and `DidResolver` injection. Bindings use the built-in
+  `FileKeystore`/`MemoryKeystore` selection and built-in DID resolution; only the configuration
+  overrides exposed by each binding apply.
+
+For Node/TypeScript, `wrapper.js` is the package entry point and the public API. `package.json`
+exports only the package root (and `package.json`), so package-subpath loading of `index.js` is
+blocked. Directly loading the native `index.js` by file path still bypasses the safe handler
+wrapper and constructor/static error normalization; it is not a supported public surface.
+
+**Confirmation callbacks.** Every binding must expose handlers for all four request events,
+including `vc_issue`. Python installs them with `set_request_handler(callback)`; Node installs them
+with `setRequestHandler(callback)`. No binding installs `AutoConfirmHandler` or another permissive
+default. Without an installed callback, consent-bearing operations fail closed with
+`ConfirmationUnavailable` (Python `ConfirmationUnavailableError`, Node `code ===
+"ConfirmationUnavailable"`). Callbacks receive one event object and return `true`/`false` or
+`{approved: bool, reason?: string}`. A valid denial (`false` or `approved: false`) is
+`UserRejected`; it is distinct from the absence of a handler and from a callback failure.
+
+Handler failures are **not** user denials:
+
+- Node's public wrapper wraps the host callback in a safe synchronous adapter. An exception,
+  `undefined`, a Promise/async result, a non-boolean `approved`, a non-null/non-string `reason`, a
+  BigInt or another invalid return shape or getter failure is reported as `SigningFailed`
+  (`err.code === "SigningFailed"`), never `UserRejected`; `null`/`undefined` `reason` values are
+  treated as an omitted reason. The operation fails closed without aborting the process. Node
+  callbacks must return synchronously; returning a Promise is not supported. `setRequestHandler`
+  unrefs its native callback handle so an installed handler does not keep the Node event loop
+  alive after pending SDK calls finish.
+- Python invokes the callback synchronously while holding the GIL. An exception or invalid return
+  value becomes a generic `DidSdkError` base-class exception, not `UserRejectedError`. Python
+  callbacks must not return coroutines, and should not block on futures from the same SDK while
+  the callback is running.
+
+When no signing context is supplied, both bindings default the signing purpose to `"sign"` and
+`payload_summary` to the empty string. A supplied `payload_summary` is forwarded as the
+caller-supplied display hint described in §2.5.
+
+**Binding handler event fields.** Rust callbacks receive the typed request structs; bindings pass
+the following flat event objects. Python uses snake_case keys, and an absent signature `requestor`
+is serialized as `None`; Node uses camelCase fields and omits absent optional fields. Nested
+credential, disclosure and `values` objects retain their serialized field names.
+
+| Event `type` | Python event keys | Node event fields |
+|---|---|---|
+| `challenge` | `type`, `signer_did`, `purpose`, `payload_summary`, `message_digest`, `message_len`, `requestor` | `type`, `signerDid`, `purpose`, `payloadSummary`, `messageDigest`, `messageLen`, `requestor` |
+| `vp_request` | `type`, `holder`, `challenge`, `domain`, `credential_types`, `credentials`, `disclosures` | `type`, `holder`, `challenge`, `domain`, `credentialTypes`, `credentials`, `disclosures` |
+| `authorization_request` | `type`, `fields`, `purpose`, `requestor`, `values` | `type`, `fields`, `purpose`, `requestor`, `values` |
+| `vc_issue` | `type`, `issuer`, `credential_types`, `credential_subject`, `claims`, `disclosures` | `type`, `issuer`, `credentialTypes`, `credentialSubject`, `claims`, `disclosures` |
+
+Node `messageLen` is a JavaScript number (the native event field is an `f64`); Python `message_len`
+is an integer. The field meanings are those of the corresponding Rust request in §2.5.
+
+**Binding errors.**
+
+- Python exposes `DidSdkError` (base), `UserRejectedError`, `NotFoundError`,
+  `ConfirmationUnavailableError`, `InvalidPasswordError`, `InvalidKeyFormatError`,
+  `DecryptionFailedError`, `KeystoreLockedError`, `DisclosureHashMismatchError`,
+  `DisclosureDuplicateError`, `DisclosureAmbiguousError`, `DisclosureMissingError` and
+  `SdAlgUnsupportedError` as subclasses of `DidSdkError`, plus `InvalidArgumentError`, which
+  inherits `ValueError` rather than `DidSdkError`. `NotFoundError` covers `KeyNotFound`, `VcNotFound`
+  and `SelfIdentityNotFound`; `InvalidArgumentError` covers `InvalidArgument`,
+  `UnsupportedDidMethod` and `DidResolutionFailed`; the remaining variants use their named
+  subclasses where present and the `DidSdkError` base otherwise.
+- Node exposes stable `err.code` values on instance methods, the constructor and static helpers:
+  `UserRejected`, `SigningFailed`, `ConfirmationUnavailable`, `InvalidPassword`, `InvalidKeyFormat`,
+  `DecryptionFailed`, `KeystoreLocked`, `NotFound`, `DisclosureHashMismatch`,
+  `DisclosureDuplicate`, `DisclosureAmbiguous`, `DisclosureMissing`, `SdAlgUnsupported`,
+  `InvalidArgument`, with `DidSdkError` as the fallback. Unknown constructor override keys are
+  rejected with a TypeError whose `code` is `"InvalidArgument"`; constructor and static-method
+  failures receive the same normalization as instance calls.
+
+The TOML loaders reject unknown fields as described in §8.1; Python already rejects unknown
+constructor overrides, and Node rejects them in its public wrapper. FileKeystore and the VC wallet
+remain POC components under the caveats in §3.5 and §5.2.
 
 ---
 
@@ -1086,21 +1369,27 @@ vaults or custom non-native DID resolvers.
 | Namespace and algorithm gate | Local DID signing and key attachment use the expected namespace and Ed25519 algorithm. |
 | Service namespaces | `ServiceDid`, `IssuerDid` and `Attestation` are independent and cannot reuse client, participant, chain-account or each other's keys. |
 | Vault file integrity | Namespace, algorithm, index record and file header must agree before a key is used. |
-| Password handling | Password sources are env, file, auto-generated file or prompt; passwords are never written to configuration or logs. |
+| Vault concurrency | FileKeystore uses OS advisory locks, reloads the disk index for key operations, and invalidates cached keys removed from disk; no age-based stale lock stealing. |
+| Password handling | Password sources are env, file, auto-generated file or prompt; password files enforce private permissions and bounded size, empty KeyVault passwords are rejected, and passwords are never written to configuration or logs. |
 | Key derivation | `derive_key` accepts only `ServiceDid` / Ed25519, returns an opaque zeroizing secret and never exports the seed. |
 | Signing-input authority | Only `keyvault_core::signing_input` defines the protocol signing byte layouts. |
-| User confirmation | Signature, VC issuance, VP and authorization requests require an installed handler; a missing handler is `ConfirmationUnavailable`, rejection is `UserRejected`, and `AutoConfirmHandler` is explicit opt-in only. |
+| User confirmation | Signature, VC issuance, VP and authorization requests require an installed handler and carry the structured data they approve; a missing handler is `ConfirmationUnavailable`, a valid denial is `UserRejected`, handler failures are not denials, and `AutoConfirmHandler` is explicit opt-in only. |
+| Consent data | Signature confirmation includes the signer, message digest and length; VP confirmation includes holder, challenge, domain, full credentials and disclosures; authorization confirmation includes actual signed values; VC-issue confirmation includes original claims and derived disclosures. |
+| Proof metadata | `proof.created` is advisory and not checked by verification; VC issuer signatures exclude proof fields and a VP's own `proof.created` is outside its signing input. |
 | Verification-method selection | VC and VP proofs must name the exact document verification method and satisfy controller and purpose checks; unknown proof types are rejected. |
 | VP domain | The VP domain is signed and must be compared with the expected domain by the caller; `verify_vp` does not enforce an expected domain. |
-| Disclosure attribution | Each disclosure hash must resolve to exactly one presented VC; a duplicate name within a VC or an ambiguous hash is rejected. |
+| VP bounds | `verify_vp` rejects more than 256 VCs, more than 8,192 disclosures or a serialized VP larger than 16 MiB. |
+| Disclosure attribution | Each disclosure hash must resolve to exactly one presented VC; a duplicate name within a VC, an ambiguous hash or a name also present in plaintext `credentialSubject` is rejected. |
 | SD salt canonicality | Disclosure salts are 16 CSPRNG bytes encoded as canonical unpadded base64url; malformed, non-canonical or wrong-length salts are rejected. |
+| Wallet initialization | First-run `.vc_password`/`.vc_meta` creation is create-new, private and race-safe; missing `.vc_meta`, or required `.vc_password` when no other password source exists, fails closed with existing VC files. |
+| Entropy | CSPRNG failure is an error; VC IDs, salts, nonces, passwords and keys never fall back to predictable values. |
 | No hidden network | Built-in DID resolution, VC verification and VP verification perform no network or chain access. |
 | No chain authority | The SDK holds no chain-account keys, submits no extrinsics and queries no anchors. |
 | VC confidentiality | VC and disclosures are held in the same `DVCS` encryption envelope. |
 | SD proof binding | `vp_sd_v1` covers the holder, challenge, domain, disclosures hash and every VC hash. |
 | Delegation binding | `DelegationAuthorization-v1` covers `vc_hash`, `delegate_did`, `delegate_operator` and `timestamp`. |
 | Explicit signer | The signer DID is selected explicitly; a mismatched key or namespace is rejected. |
-| Process identity | Self Identity metadata and history persist through a `SelfIdentityStateStore` while key material stays in the `KeyVault`; unknown keys require explicit import and restore validates every key/DID binding. |
+| Process identity | Self Identity metadata and history persist through a revision-checked `SelfIdentityStateStore` while key material stays in the `KeyVault`; managers reload committed state, unknown keys require explicit import, restore validates keys/DIDs and cannot revive revocations. |
 
 ---
 
@@ -1131,9 +1420,9 @@ service process starts
   derives a `did:key` from each public key.
 - The manager delegates all key operations to `KeyVault`. It owns no second seed store, never
   exports seed or private-key bytes, and may share the same `KeyVault` as the process's `DidSdk`.
-- Metadata and lineage history are persisted through the supplied `SelfIdentityStateStore`. Each
-  successful mutation is saved before it is treated as current. Keys remain only in the
-  `KeyVault`; the state store holds metadata, not key material.
+- Metadata and lineage history are persisted through the supplied `SelfIdentityStateStore` with
+  revision compare-and-swap. Each successful mutation is saved before it is treated as current.
+  Keys remain only in the `KeyVault`; the state store holds metadata, not key material.
 - Keys already present in the manager's namespace are not imported implicitly. A host that wants
   to adopt them calls `import_existing_keys` explicitly.
 - The manager does not implement service authority, roles, delegation, chain access, anchors or
@@ -1163,7 +1452,7 @@ pub enum SelfIdentityState {
 
 pub trait SelfIdentityStateStore: Send + Sync {
     async fn load(&self) -> Result<Option<Vec<u8>>, DidSdkError>;
-    async fn save(&self, state: &[u8]) -> Result<(), DidSdkError>;
+    async fn save(&self, expected_revision: u64, state: &[u8]) -> Result<(), DidSdkError>;
 }
 
 pub struct FileSelfIdentityStateStore { /* path */ }
@@ -1194,11 +1483,21 @@ pub struct SelfIdentityBindingVerification {
 `SelfIdentityBindingView` is a read-only view supplied by an extension provider. It is not a second
 signed credential format; the provider defines and verifies the credential it accepts.
 
-`FileSelfIdentityStateStore` persists manager metadata with atomic writes at mode `0600`;
-`MemorySelfIdentityStateStore` keeps it for the lifetime of the process and is intended for tests
-or explicit in-memory operation. The manager commits every mutation through the store before it
-becomes the in-memory current state. Current lineage entries may be `Active` or `Revoked`;
-`Inactive` records live in history.
+`SelfIdentityStateStore::save` is a compare-and-swap: `expected_revision` is the revision the
+caller believes is current (`0` when no state exists), and `state` must be JSON with top-level
+`revision = expected_revision + 1`. A store must reject a mismatch with
+`DidSdkError::SelfIdentityStateConflict` without writing. The persisted `ManagerState` JSON contains
+`identities`, `history`, `lineages` and `revision`; `backup()` returns that serialization including
+its revision.
+
+`FileSelfIdentityStateStore` persists manager metadata as a 0600 atomic JSON write and serializes
+saves with an exclusive OS lock on `<state-file-name>.lock` as well as the revision check.
+`MemorySelfIdentityStateStore` performs the same revision check in memory and keeps state only for
+the lifetime of the process. State files and backups are plain JSON: they are neither encrypted nor
+authenticated, and restore relies on structural, key-binding and revocation checks rather than
+provenance. The manager commits every mutation through the store before it becomes the in-memory
+current state. Current lineage entries may be `Active` or `Revoked`; `Inactive` records live in
+history.
 
 ### 10.3 `SelfIdentityManager`
 
@@ -1230,6 +1529,7 @@ impl SelfIdentityManager {
     pub async fn revoke(&self, self_id: &str, did: &str) -> Result<(), DidSdkError>;
     pub async fn history(&self, self_id: &str)
         -> Result<Vec<SelfIdentity>, DidSdkError>;
+    pub async fn refresh(&self) -> Result<(), DidSdkError>;
     pub async fn import_existing_keys(&self)
         -> Result<Vec<SelfIdentity>, DidSdkError>;
     pub async fn backup(&self) -> Result<Vec<u8>, DidSdkError>;
@@ -1245,23 +1545,48 @@ impl SelfIdentityManager {
 
 Rules:
 
-- `open` loads the state store when it contains state, validates its structure, and reconciles
-  every recorded key/DID pair with the `KeyVault`. A recorded identity whose key is missing or no
-  longer derives the recorded DID is marked `Revoked`. Existing keys that are absent from stored
-  state are not scanned into new identities. An empty store starts with no identities.
+- `open` loads the state store when it contains state, validates its structure (including lineage
+  roots, orphan history and cycles), and immediately reconciles every recorded key/DID pair with
+  the `KeyVault`. A recorded identity whose key is missing or no longer derives the recorded DID
+  is marked `Revoked`. Existing keys that are absent from stored state are not scanned into new
+  identities. An empty store starts with no identities.
+- Structure validation (used by both `open` and `restore`) requires every recorded identity's
+  lineage mapping to resolve to a lineage root that is itself a recorded identity, rejects cycles
+  and orphan history lineages, requires at most one current identity per lineage and rejects
+  history entries that are still current.
 - `generate` creates a key in the manager's namespace, derives its `did:key`, and records a
   `SelfIdentity` whose `self_id` equals that DID as an independent `Active` lineage. It does not
-  create a separate key store.
-- `list`, `load`, `active_did` and `history` are async, refresh known identities against the
-  `KeyVault`, and operate on the current lineage entries; `history` operates on the history.
-  `list` returns current entries sorted by `self_id`; `load` returns `None` for an unknown
-  identity. `active_did` returns `Some(did)` only while the current identity is `Active`;
-  `history` returns the lineage's historical records excluding the current identity.
+  create a separate key store. If derivation or the state-store save fails, the newly generated
+  key is deleted from the `KeyVault` before the error is returned.
+- Read operations (`list`, `load`, `active_did`, `history` and `backup`) use a 5-second refresh
+  TTL. Within that interval they use the in-memory state; once it expires, they reload the store
+  and reconcile all known identities against the `KeyVault` under the mutation lock. `refresh()`
+  forces that reload/reconciliation immediately. Reconcile does not scan unknown vault keys into
+  identities. `list` returns current entries sorted by `self_id`; `load` returns `None` for an
+  unknown identity. `active_did` returns `Some(did)` only while the current identity is `Active`;
+  `history` returns the lineage's historical records excluding the current identity. The TTL is a
+  consistency/performance tradeoff: call `refresh()` when immediate visibility of external vault
+  or store changes is required.
+- `generate`, `rotate`, `activate`, `revoke`, `import_existing_keys` and `refresh()` run under the
+  manager's mutation lock and reload the state store before proceeding. If the stored revision is
+  greater than the in-memory revision, the manager validates the stored state's structure and
+  adopts it; if it is lower, the call fails with `SelfIdentityStateConflict`; if the store has
+  disappeared while the manager still holds identities, history or lineage mappings, the call
+  fails with `BackendUnavailable`. The manager then reconciles the `KeyVault` and commits changes
+  with compare-and-swap. A concurrent writer that commits between reload and save makes the loser
+  return `SelfIdentityStateConflict` without replacing committed state. A failed `generate` or
+  `rotate` also removes its newly generated key. `restore` runs under the same mutation lock,
+  reloads the store before validating the supplied backup and commits with compare-and-swap
+  against the manager's current revision; a concurrent revocation therefore makes the backup fail
+  the revocation check after reload instead of being overwritten.
 - `rotate` creates a successor DID in the same lineage. The previous current DID is marked
   `Inactive`, moved into history, and removed as the current entry; the successor's `self_id`
-  equals its `active_did`. Only one identity in a lineage is current at a time. Callers must use
-  the identity returned by `rotate` as the new current identity. Rotating a revoked current
-  identity returns `SelfIdentityRevoked`.
+  equals its `active_did`, and its `created_at` is the successor's creation time rather than the
+  predecessor's. The previous record keeps its original `created_at` and receives the new
+  `updated_at`. Only one identity in a lineage is current at a time. Callers must use the identity
+  returned by `rotate` as the new current identity. Rotating a revoked current identity returns
+  `SelfIdentityRevoked`. If derivation or the state-store save fails, the newly generated key is
+  deleted.
 - `activate` selects an existing historical DID in the lineage, rejects a `Revoked` target with
   `SelfIdentityRevoked`, removes the target from history, and replaces the current identity. The
   previously current DID becomes `Inactive` in history. The current identity must be `Active`;
@@ -1274,12 +1599,18 @@ Rules:
 - `import_existing_keys` is the explicit adoption path for keys already in the manager's
   namespace. It skips keys and DIDs already present in the current or historical records and
   imports each remaining Ed25519 key as a new independent `Active` identity with
-  `self_id == active_did` and no label.
-- `backup` returns manager metadata and history only; key material remains in the injected
-  `KeyVault`. `restore` validates the backup structure and every recorded key/DID binding (key
-  exists in the manager's namespace, is Ed25519, and derives the recorded `did:key`) before
-  replacing state. Any invalid record rejects the whole restore and leaves current state
-  unchanged.
+  `self_id == active_did` and no label. A `UnsupportedDidMethod` result for an unsupported key is
+  skipped; every other vault error propagates. The known key and DID sets are updated as imports
+  are accepted, so two key IDs that derive the same DID yield at most one identity.
+- `backup` returns manager metadata and history, including the revision, as plain JSON; key
+  material remains in the injected `KeyVault`. `restore` runs under the mutation lock, reloads the
+  store, decodes the backup, validates its structure and every recorded key/DID binding (key
+  exists in the manager's namespace, is Ed25519, and derives the recorded `did:key`) and rejects a backup that would
+  revive a revocation: for every identity currently `Revoked`, the backup must contain that
+  `self_id` as `Revoked` too. Any invalid record rejects the whole restore and leaves current
+  state unchanged. The accepted state is written as the next revision of the manager's current
+  in-memory state (the backup's revision does not replace it), so a concurrent writer still wins
+  via the store's compare-and-swap or the restore returns `SelfIdentityStateConflict`.
 - The manager does not verify authority credentials, does not contact a network, and does not
   interpret the opaque `role` field.
 
@@ -1317,26 +1648,49 @@ pub trait SelfIdentityBindingProvider: Send + Sync {
 | `SelfIdentityRevoked` | The requested identity or DID has been revoked and cannot be used for this operation. |
 | `SelfIdentityBindingUnavailable` | No binding provider is installed. |
 | `SelfIdentityBindingInvalid` | The provider or authority returned an invalid binding, or a restored record's key/DID binding is invalid. |
+| `SelfIdentityStateConflict` | The state store or manager revision is stale, or a compare-and-swap save lost to another writer. |
 
-`restore` returns `InvalidArgument` for structurally invalid backup state and
-`SelfIdentityBindingInvalid` for a missing, wrong-namespace, wrong-algorithm or mismatched
-key/DID binding; it rejects the entire backup before changing current state. These variants extend
-the single `DidSdkError` enum; all other error meanings are unchanged.
+`open` and `restore` return `InvalidArgument` for structurally invalid state, including lineage
+cycles, orphans and multiple current entries in one lineage. `restore` returns
+`InvalidArgument` when a backup would revive a revoked identity and `SelfIdentityBindingInvalid`
+for a missing, wrong-namespace, wrong-algorithm or mismatched key/DID binding; it rejects the
+entire backup before changing current state. A revision conflict, or a save that loses a
+compare-and-swap race, is `SelfIdentityStateConflict`. These variants extend the single
+`DidSdkError` enum; all other error meanings are unchanged.
 
 ### 10.6 Storage and interoperability
 
 - The namespace is supplied to `SelfIdentityManager::open`; `did-sdk` treats it as an interface
   value and assigns no service semantics to it.
-- Manager state records `self_id`, `active_did`, `key_id`, label, state and timestamps. Key
-  material is read from and written to the injected `KeyVault`; metadata and lineage mapping are
-  persisted through the supplied `SelfIdentityStateStore`. The store never contains seed or
-  private-key material.
+- Manager state records `self_id`, `active_did`, `key_id`, label, state, timestamps and the revision.
+  Key material is read from and written to the injected `KeyVault`; metadata and lineage mapping
+  are persisted through the supplied `SelfIdentityStateStore`. The store never contains seed or
+  private-key material. Metadata and backups are plain JSON and are not authenticated or encrypted.
+- `FileSelfIdentityStateStore` stores one JSON state file, writes it atomically with mode `0600`,
+  and serializes saves with an exclusive OS lock on `<state-file>.lock`. Its `save` implementation
+  reads the current revision under that lock and enforces `expected_revision`; a store file that
+  disappears while a manager still has state is treated as an error rather than an empty wallet.
+- Reconciliation is O(number of recorded current and historical identities) and may call
+  `KeyVault::public_key` for each entry; generate/rotate/activate/revoke/import, `refresh()` and
+  `restore` reload the store first. The 5-second read TTL reduces the frequency but does not
+  remove that work. `FileSelfIdentityStateStore` performs synchronous file I/O and OS-lock waits inside async
+  manager calls. These are POC constraints; hosts should call `refresh()` deliberately around
+  external key changes and use an appropriate asynchronous production store/KeyVault.
+- Read methods reuse the refreshed view for up to 5 seconds; after that they reload the store and
+  reconcile all recorded identities against the `KeyVault` under the manager mutation lock.
+  `refresh()` forces this. Generate/rotate/activate/revoke/import reload and reconcile; `restore`
+  also reloads the store, validates its backup and commits with compare-and-swap. A concurrent
+  manager can therefore lose
+  with `SelfIdentityStateConflict`, and state adoption/revocation is visible without a restart on
+  subsequent refreshes.
 - Rotating or activating an identity preserves the lineage history. A process can therefore
   restart, open the manager with the same store, load its current identity and retain a record of
   earlier DIDs without exporting keys. Keys remain discoverable only when recorded in metadata;
   adopting an unrecorded vault key requires explicit `import_existing_keys`.
 - The manager does not auto-import namespace keys on open or refresh, and it validates
   restored metadata against the vault's keys and derived DIDs.
+- Self Identity manager, state-store and provider APIs are Rust-only and are not exposed by the
+  Python or Node bindings (§8.3).
 - No chain, service-registry, anchor or authority type appears in the core Self Identity API or
   adds a dependency to the base SDK.
 
@@ -1346,6 +1700,13 @@ the single `DidSdkError` enum; all other error meanings are unchanged.
   revoke, history, explicit import, backup and restore.
 - State persistence through file and memory stores, including restart continuity, revoked entries
   remaining revoked, and restore rejecting missing or mismatched key/DID bindings.
+- Revision compare-and-swap in both stores, manager reload under the mutation lock, concurrent
+  `SelfIdentityStateConflict`, the 5-second read-refresh TTL, forced `refresh()`, and `rotate`
+  assigning a new `created_at`.
+- `FileSelfIdentityStateStore` atomic 0600 state writes with its OS lock file; backup revision
+  handling; restore rejecting lineage cycles, orphans and attempts to revive a revoked identity.
+- Explicit key import propagating non-unsupported vault errors, de-duplicating keys that derive
+  the same DID, and failed generate/rotate removing newly generated orphan keys.
 - Unknown vault keys are not auto-imported; `import_existing_keys` imports only unrecorded keys.
 - KeyVault-only key use: no seed exposure and no second key store.
 - Provider extension: missing, invalid and valid credentials, plus the no-provider case.
@@ -1358,31 +1719,43 @@ the single `DidSdkError` enum; all other error meanings are unchanged.
 
 Conformance is demonstrated by tests grouped along the contract spine:
 
-- single `DidSdk` surface, factories and `[did_sdk]` TOML loading;
+- single `DidSdk` surface, factories and `[did_sdk]` TOML loading, including rejection of unknown
+  TOML fields and Node constructor overrides;
 - local `did:key`/`did:peer` POC generation, resolution, signing and verification, including
-  `did:peer:1` generator-hash validation, retained-document registration after restart, and the
-  explicit non-standard encoding statement;
+  `did:peer:1` canonical single-key validation, generator-hash validation, retained-document
+  registration after restart, and the explicit non-standard encoding statement;
 - multiple local DIDs, async key generation/attachment, explicit signer and host `KeyVault`
   injection;
 - confirmation fail-closed behavior: missing handler returns `ConfirmationUnavailable`,
-  `AutoConfirmHandler` is explicit opt-in, rejection maps to `UserRejected`, and VC issuance calls
-  `on_vc_issue` before signing;
+  `AutoConfirmHandler` is explicit opt-in, valid denial maps to `UserRejected`, callback failures
+  are not denials, and VC issuance calls `on_vc_issue` before signing;
+- structured handler data: message digest/length and forwarded payload summary, full VP credentials
+  and disclosures, authorization values, and original claims plus derived disclosures;
 - VC issuance, encrypted wallet storage, retrieval and removal, including rejection of plaintext
-  or malformed VC storage files;
+  or malformed VC storage files, first-run metadata/password initialization races, missing
+  `.vc_meta`/`.vc_password` fail-closed behavior, private-file policy and CSPRNG failure errors;
 - VP construction, selective-disclosure v2 hashing, canonical salt validation, per-VC disclosure
-  attribution, same-name disclosure across different VCs, duplicate and ambiguity rejection, and
-  the shared interoperability vectors;
+  attribution shared by builder and verifier, same-name disclosure across different VCs, duplicate,
+  ambiguity and plaintext-name overlap rejection, the VP size/count bounds, and the shared
+  interoperability vectors;
 - verification results with `VerificationReason`, SD-structure validation, exact
   `verificationMethod` selection with controller and assertion/authentication checks, RFC3339
-  date checks, and the caller-side `vp.domain` check;
+  date checks, advisory `proof.created`, and the caller-side `vp.domain` check;
 - VC hash, `IssuedVc-v1`, `DelegationAuthorization-v1` and `VP-SD-v1` signing inputs;
-- `KeyVault` trait behavior, namespace/algorithm rejection, keystore file format, password
-  sources, error mapping and `derive_key` vectors;
+- authorization validation: DID syntax, unprefixed issue hash versus `blake2b:` delegation hash,
+  valid SS58 operator addresses, and preserved disclosure data on `store_vc`;
+- `KeyVault` trait behavior, namespace/algorithm rejection, OS-lock behavior, cross-instance index
+  visibility, cache invalidation on delete, empty-password rejection, keystore file format,
+  password sources, error mapping and `derive_key` vectors;
 - crypto and selective-disclosure primitive parity and the single signing-input implementation;
-- Self Identity lifecycle with async opening and reads, state-store persistence, explicit key
-  import, restore validation, binding provider and KeyVault-only key storage;
-- binding confirmation callbacks, including `on_vc_issue`, and the Rust-only scope of custom host
-  `KeyVault`/`DidResolver` injection;
+- Self Identity lifecycle with async opening and reads, revision compare-and-swap, reload before
+  mutations, the 5-second refresh TTL and `refresh()`, File state-store locking, explicit key
+  import, restore revocation protection, lineage validation, orphan-key cleanup, binding provider
+  and KeyVault-only key storage;
+- binding confirmation callbacks with Python snake_case events and Node camelCase events, Node
+  safe synchronous wrapper and `unref`, stable Python exception subclasses and Node error codes,
+  default signing purpose, `register_did_document`/`registerDidDocument`, and the Rust-only scope
+  of Self Identity plus custom host `KeyVault`/`DidResolver` injection;
 - dependency isolation: the `keyvault-core` module ships inside `did-sdk`; downstream code uses
   `did_sdk::keyvault_core`, and the base SDK has no chain or service dependency.
 

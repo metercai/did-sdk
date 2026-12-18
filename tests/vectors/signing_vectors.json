@@ -95,16 +95,104 @@
   "vp_sd_v1": [
     {
       "input": {
-        "holder": "did:key:zHolder",
-        "challenge": "c",
+        "holder": "did:key:z6MkFixedHolder",
+        "challenge": "challenge-sd-v1",
         "domain": "example.com",
-        "disclosures_hash": "dh",
+        "disclosures_hash": "2938063d878f90935e0f3b6e53c47483dcae35a6a7f4fe57ff8d6890f9a691ee",
         "vc_hashes": [
-          "h1",
-          "h2"
+          "80de7db33013020fc6a3f9e694e5eb391bd7aabeef2903fbf3557f6a2d42a0f7",
+          "be8b8973662db1eeb535df57680eedc163264534b0c9430e3ac3d527cb161a5b"
         ]
       },
-      "expected_bytes_utf8": "VP-SD-v1\ndid:key:zHolder\nc\nexample.com\ndh\nh1\nh2"
+      "expected_bytes_utf8": "VP-SD-v1\ndid:key:z6MkFixedHolder\nchallenge-sd-v1\nexample.com\n2938063d878f90935e0f3b6e53c47483dcae35a6a7f4fe57ff8d6890f9a691ee\n80de7db33013020fc6a3f9e694e5eb391bd7aabeef2903fbf3557f6a2d42a0f7\nbe8b8973662db1eeb535df57680eedc163264534b0c9430e3ac3d527cb161a5b",
+      "source": {
+        "disclosures": [
+          [
+            "AAECAwQFBgcICQoLDA0ODw",
+            "name",
+            "Alice"
+          ]
+        ],
+        "credentials": [
+          {
+            "@context": [
+              "https://www.w3.org/ns/credentials/v2"
+            ],
+            "id": "urn:did-sdk:vc:9f2c1a",
+            "type": [
+              "VerifiableCredential",
+              "IdentityCredential"
+            ],
+            "issuer": "did:key:z6MkFixedIssuer",
+            "issuanceDate": "2026-11-13T00:00:00Z",
+            "expirationDate": "2030-11-13T00:00:00Z",
+            "credentialSubject": {
+              "_sd": [
+                "6PQn1bHhZ7HvRIw18Pli-D5E1WuhAkLI70p_GqfCvAc"
+              ],
+              "_sd_alg": "sha-256-v2",
+              "id": "did:key:z6MkFixedSubject",
+              "role": "holder"
+            },
+            "proof": {
+              "type": "Ed25519Signature2020",
+              "created": 1763000000,
+              "verificationMethod": "did:key:z6MkFixedIssuer#key-1",
+              "jws": "3sigFixedValue"
+            },
+            "anchor_id": "anchor-fixed-001"
+          },
+          {
+            "@context": [
+              "https://www.w3.org/ns/credentials/v2"
+            ],
+            "id": "urn:did-sdk:vc:9f2c1b",
+            "type": [
+              "VerifiableCredential",
+              "IdentityCredential"
+            ],
+            "issuer": "did:key:z6MkFixedIssuer2",
+            "issuanceDate": "2026-11-13T00:00:00Z",
+            "expirationDate": "2030-11-13T00:00:00Z",
+            "credentialSubject": {
+              "id": "did:key:z6MkFixedSubject",
+              "name": "Bob"
+            },
+            "proof": {
+              "type": "Ed25519Signature2020",
+              "created": 1763000000,
+              "verificationMethod": "did:key:z6MkFixedIssuer2#key-1",
+              "jws": "3sigFixedValue"
+            },
+            "anchor_id": "anchor-fixed-002"
+          }
+        ]
+      }
+    }
+  ],
+  "sd_disclosure_v2": [
+    {
+      "salt_hex": "000102030405060708090a0b0c0d0e0f",
+      "salt_b64u": "AAECAwQFBgcICQoLDA0ODw",
+      "name": "name",
+      "value": "Alice",
+      "expected_hash_hex": "e8f427d5b1e167b1ef448c35f0f962f83e44d56ba10242c8ef4a7f1aa7c2bc07",
+      "expected_hash_b64u": "6PQn1bHhZ7HvRIw18Pli-D5E1WuhAkLI70p_GqfCvAc"
+    },
+    {
+      "salt_hex": "000102030405060708090a0b0c0d0e0f",
+      "salt_b64u": "AAECAwQFBgcICQoLDA0ODw",
+      "name": "payload",
+      "value": {
+        "a": [
+          true,
+          null,
+          "x"
+        ],
+        "b": 1
+      },
+      "expected_hash_hex": "b836c4d80e9d8a1476169fc2af7044da6b947180bf3004a2399d4535bc3e04f2",
+      "expected_hash_b64u": "uDbE2A6dihR2Fp_Cr3BE2muUcYC_MASiOZ1FNbw-BPI"
     }
   ]
 }

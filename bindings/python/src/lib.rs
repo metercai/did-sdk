@@ -17,9 +17,12 @@ use serde::de::DeserializeOwned;
 use secrecy::SecretString;
 
 use did_sdk::{
-    DidSdkConfig, DidSdkError as CoreError, Disclosure, PeerNumalgo, SelectiveVpRequest,
-    VerifiableCredential, VerifiablePresentation, build_did_sdk,
-    server_request::{AuthorizationResponse, RequestHandler, SignatureResponse, VpResponse},
+    DidDocument, DidSdkConfig, DidSdkError as CoreError, Disclosure, PeerNumalgo,
+    SelectiveVpRequest, VerifiableCredential, VerifiablePresentation, build_did_sdk,
+    server_request::{
+        AuthorizationRequest, AuthorizationResponse, RequestHandler, SignatureRequest,
+        SignatureResponse, VcIssueRequest, VpRequest, VpResponse,
+    },
 };
 
 type Sdk = did_sdk::DidSdk;
@@ -32,6 +35,11 @@ create_exception!(_did_sdk, InvalidPasswordError, DidSdkError);
 create_exception!(_did_sdk, InvalidKeyFormatError, DidSdkError);
 create_exception!(_did_sdk, DecryptionFailedError, DidSdkError);
 create_exception!(_did_sdk, KeystoreLockedError, DidSdkError);
+create_exception!(_did_sdk, DisclosureHashMismatchError, DidSdkError);
+create_exception!(_did_sdk, DisclosureDuplicateError, DidSdkError);
+create_exception!(_did_sdk, DisclosureAmbiguousError, DidSdkError);
+create_exception!(_did_sdk, DisclosureMissingError, DidSdkError);
+create_exception!(_did_sdk, SdAlgUnsupportedError, DidSdkError);
 create_exception!(_did_sdk, InvalidArgumentError, PyValueError);
 
 fn to_pyerr(error: CoreError) -> PyErr {
@@ -51,11 +59,11 @@ fn to_pyerr(error: CoreError) -> PyErr {
         CoreError::DecryptionFailed => DecryptionFailedError::new_err("DecryptionFailed"),
         CoreError::KeystoreLocked => KeystoreLockedError::new_err("KeystoreLocked"),
         CoreError::VcVerificationFailed(message) => DidSdkError::new_err(message),
-        CoreError::DisclosureHashMismatch(message)
-        | CoreError::DisclosureDuplicate(message)
-        | CoreError::DisclosureAmbiguous(message)
-        | CoreError::DisclosureMissing(message)
-        | CoreError::SdAlgUnsupported(message) => DidSdkError::new_err(message),
+        CoreError::DisclosureHashMismatch(message) => DisclosureHashMismatchError::new_err(message),
+        CoreError::DisclosureDuplicate(message) => DisclosureDuplicateError::new_err(message),
+        CoreError::DisclosureAmbiguous(message) => DisclosureAmbiguousError::new_err(message),
+        CoreError::DisclosureMissing(message) => DisclosureMissingError::new_err(message),
+        CoreError::SdAlgUnsupported(message) => SdAlgUnsupportedError::new_err(message),
         other => DidSdkError::new_err(other.to_string()),
     }
 }
@@ -157,8 +165,7 @@ impl PyRequestHandler {
 impl RequestHandler for PyRequestHandler {
     fn on_challenge<'life0, 'life1, 'life2, 'async_trait>(
         &'life0 self,
-        challenge: &'life1 str,
-        requestor: &'life2 str,
+        request: &'life1 SignatureRequest<'life2>,
     ) -> Pin<Box<dyn Future<Output = Result<SignatureResponse, CoreError>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
@@ -168,8 +175,12 @@ impl RequestHandler for PyRequestHandler {
     {
         let event = serde_json::json!({
             "type": "challenge",
-            "challenge": challenge,
-            "requestor": requestor,
+            "signer_did": request.signer_did,
+            "purpose": request.purpose,
+            "payload_summary": request.payload_summary,
+            "message_digest": request.message_digest,
+            "message_len": request.message_len,
+            "requestor": request.requestor,
         });
         Box::pin(async move {
             let (approved, reason) = self.decide(event)?;
@@ -179,8 +190,7 @@ impl RequestHandler for PyRequestHandler {
 
     fn on_vp_request<'life0, 'life1, 'life2, 'async_trait>(
         &'life0 self,
-        credential_types: &'life1 [String],
-        challenge: &'life2 str,
+        request: &'life1 VpRequest<'life2>,
     ) -> Pin<Box<dyn Future<Output = Result<VpResponse, CoreError>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
@@ -190,8 +200,12 @@ impl RequestHandler for PyRequestHandler {
     {
         let event = serde_json::json!({
             "type": "vp_request",
-            "credential_types": credential_types,
-            "challenge": challenge,
+            "holder": request.holder,
+            "challenge": request.challenge,
+            "domain": request.domain,
+            "credential_types": request.credential_types,
+            "credentials": request.credentials,
+            "disclosures": request.disclosures,
         });
         Box::pin(async move {
             let (approved, reason) = self.decide(event)?;
@@ -199,24 +213,22 @@ impl RequestHandler for PyRequestHandler {
         })
     }
 
-    fn on_authorization_request<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+    fn on_authorization_request<'life0, 'life1, 'life2, 'async_trait>(
         &'life0 self,
-        fields: &'life1 [String],
-        purpose: &'life2 str,
-        requestor: &'life3 str,
+        request: &'life1 AuthorizationRequest<'life2>,
     ) -> Pin<Box<dyn Future<Output = Result<AuthorizationResponse, CoreError>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
         'life1: 'async_trait,
         'life2: 'async_trait,
-        'life3: 'async_trait,
         Self: 'async_trait,
     {
         let event = serde_json::json!({
             "type": "authorization_request",
-            "fields": fields,
-            "purpose": purpose,
-            "requestor": requestor,
+            "fields": request.fields,
+            "purpose": request.purpose,
+            "requestor": request.requestor,
+            "values": request.values,
         });
         Box::pin(async move {
             let (approved, reason) = self.decide(event)?;
@@ -224,24 +236,23 @@ impl RequestHandler for PyRequestHandler {
         })
     }
 
-    fn on_vc_issue<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+    fn on_vc_issue<'life0, 'life1, 'life2, 'async_trait>(
         &'life0 self,
-        issuer: &'life1 str,
-        credential_types: &'life2 [String],
-        credential_subject: &'life3 serde_json::Value,
+        request: &'life1 VcIssueRequest<'life2>,
     ) -> Pin<Box<dyn Future<Output = Result<AuthorizationResponse, CoreError>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
         'life1: 'async_trait,
         'life2: 'async_trait,
-        'life3: 'async_trait,
         Self: 'async_trait,
     {
         let event = serde_json::json!({
             "type": "vc_issue",
-            "issuer": issuer,
-            "credential_types": credential_types,
-            "credential_subject": credential_subject,
+            "issuer": request.issuer,
+            "credential_types": request.credential_types,
+            "credential_subject": request.credential_subject,
+            "claims": request.claims,
+            "disclosures": request.disclosures,
         });
         Box::pin(async move {
             let (approved, reason) = self.decide(event)?;
@@ -350,7 +361,7 @@ impl DidSdk {
     }
 
     /// 用 active key 签名。
-    #[pyo3(signature = (message, *, purpose = "", payload_summary = "", requestor = None))]
+    #[pyo3(signature = (message, *, purpose = "sign", payload_summary = "", requestor = None))]
     fn sign_with_did_key<'py>(
         &self,
         py: Python<'py>,
@@ -377,7 +388,7 @@ impl DidSdk {
     }
 
     /// 用指定本地 DID 的 key 签名。
-    #[pyo3(signature = (did, message, *, purpose = "", payload_summary = "", requestor = None))]
+    #[pyo3(signature = (did, message, *, purpose = "sign", payload_summary = "", requestor = None))]
     fn sign_with_did<'py>(
         &self,
         py: Python<'py>,
@@ -436,6 +447,12 @@ impl DidSdk {
     fn resolve_did_peer(&self, py: Python<'_>, did: &str) -> PyResult<Py<PyAny>> {
         let document = self.inner.resolve_did_peer(did).map_err(to_pyerr)?;
         to_py_object(py, &document)
+    }
+
+    /// 注册本地保留的 did:peer:1 文档（例如重启后恢复）。
+    fn register_did_document(&self, document: &Bound<'_, PyAny>) -> PyResult<()> {
+        let document: DidDocument = from_py_object(document)?;
+        self.inner.register_did_document(document).map_err(to_pyerr)
     }
 
     /// 创建 did:key 记录。
@@ -898,6 +915,26 @@ fn _did_sdk(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
         py.get_type::<DecryptionFailedError>(),
     )?;
     module.add("KeystoreLockedError", py.get_type::<KeystoreLockedError>())?;
+    module.add(
+        "DisclosureHashMismatchError",
+        py.get_type::<DisclosureHashMismatchError>(),
+    )?;
+    module.add(
+        "DisclosureDuplicateError",
+        py.get_type::<DisclosureDuplicateError>(),
+    )?;
+    module.add(
+        "DisclosureAmbiguousError",
+        py.get_type::<DisclosureAmbiguousError>(),
+    )?;
+    module.add(
+        "DisclosureMissingError",
+        py.get_type::<DisclosureMissingError>(),
+    )?;
+    module.add(
+        "SdAlgUnsupportedError",
+        py.get_type::<SdAlgUnsupportedError>(),
+    )?;
     module.add(
         "InvalidArgumentError",
         py.get_type::<InvalidArgumentError>(),

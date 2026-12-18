@@ -11,7 +11,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use did_sdk::server_request::{
-    AuthorizationResponse, AutoConfirmHandler, RequestHandler, SignatureResponse, VpResponse,
+    AuthorizationRequest, AuthorizationResponse, AutoConfirmHandler, RequestHandler,
+    SignatureRequest, SignatureResponse, VcIssueRequest, VpRequest, VpResponse,
 };
 use did_sdk::{
     DelegationAuthorization, DidSdk, DidSdkConfig, DidSdkError, PeerNumalgo, build_did_sdk,
@@ -20,10 +21,12 @@ use secrecy::SecretString;
 use serde_json::json;
 
 const CHAIN_DID: &str = "did:web:identity.example.com:chain-owner";
-const CHAIN_OPERATOR: &str = "5GrwvaEF5zXb26Fz9rcQpDWSZ";
+const CHAIN_OPERATOR: &str = "5CDvHBym6RLoxTdX9MS1acpaDbNxaFagqM5LpBiFGjWT6o1n";
+const CHAIN_OPERATOR_ALT: &str = "5C4hrfjw9DjXZTzV3MwzrrAr9P1MJhSrvWGWqi1eSuyUpnhM";
 const TIMESTAMP: u64 = 1_700_000_000;
-const VC_HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-const VC_HASH_2: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+const VC_HASH: &str = "blake2b:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const VC_HASH_2: &str = "blake2b:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+const VC_HASH_RAW: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn config(dir: &Path) -> DidSdkConfig {
     let mut config = DidSdkConfig::default();
@@ -44,8 +47,7 @@ struct RejectingHandler;
 impl RequestHandler for RejectingHandler {
     async fn on_challenge(
         &self,
-        _challenge: &str,
-        _requestor: &str,
+        _request: &SignatureRequest<'_>,
     ) -> Result<SignatureResponse, DidSdkError> {
         Ok(SignatureResponse {
             approved: false,
@@ -53,11 +55,7 @@ impl RequestHandler for RejectingHandler {
         })
     }
 
-    async fn on_vp_request(
-        &self,
-        _credential_types: &[String],
-        _challenge: &str,
-    ) -> Result<VpResponse, DidSdkError> {
+    async fn on_vp_request(&self, _request: &VpRequest<'_>) -> Result<VpResponse, DidSdkError> {
         Ok(VpResponse {
             approved: false,
             reason: Some("rejected".into()),
@@ -66,9 +64,7 @@ impl RequestHandler for RejectingHandler {
 
     async fn on_authorization_request(
         &self,
-        _fields: &[String],
-        _purpose: &str,
-        _requestor: &str,
+        _request: &AuthorizationRequest<'_>,
     ) -> Result<AuthorizationResponse, DidSdkError> {
         Ok(AuthorizationResponse {
             approved: false,
@@ -78,9 +74,7 @@ impl RequestHandler for RejectingHandler {
 
     async fn on_vc_issue(
         &self,
-        _issuer: &str,
-        _credential_types: &[String],
-        _credential_subject: &serde_json::Value,
+        _request: &VcIssueRequest<'_>,
     ) -> Result<AuthorizationResponse, DidSdkError> {
         Ok(AuthorizationResponse {
             approved: false,
@@ -215,7 +209,7 @@ async fn tampered_fields_fail_verification() {
     assert!(tampered.verify().is_err());
 
     let mut tampered = authorization.clone();
-    tampered.delegate_operator = "5OtherOperator".into();
+    tampered.delegate_operator = CHAIN_OPERATOR_ALT.into();
     assert!(tampered.verify().is_err());
 
     let mut tampered = authorization.clone();
@@ -241,9 +235,14 @@ async fn invalid_arguments_are_rejected() {
     for (vc_hash, delegate_did, delegate_operator, timestamp) in [
         ("", CHAIN_DID, CHAIN_OPERATOR, TIMESTAMP),
         ("blake2b:abc", CHAIN_DID, CHAIN_OPERATOR, TIMESTAMP),
+        (VC_HASH_RAW, CHAIN_DID, CHAIN_OPERATOR, TIMESTAMP),
         (VC_HASH, "", CHAIN_OPERATOR, TIMESTAMP),
+        (VC_HASH, "did:", CHAIN_OPERATOR, TIMESTAMP),
+        (VC_HASH, "did:web:", CHAIN_OPERATOR, TIMESTAMP),
         (VC_HASH, "not-a-did", CHAIN_OPERATOR, TIMESTAMP),
         (VC_HASH, CHAIN_DID, "", TIMESTAMP),
+        (VC_HASH, CHAIN_DID, "not-an-ss58", TIMESTAMP),
+        (VC_HASH, CHAIN_DID, "5OtherOperator", TIMESTAMP),
         (VC_HASH, CHAIN_DID, CHAIN_OPERATOR, 0),
     ] {
         let error = sdk

@@ -20,13 +20,23 @@ export interface JsSigningContext {
 /** 请求处理器收到的事件。 */
 export interface JsRequestHandlerEvent {
   type: string
-  challenge?: string
-  requestor?: string
-  credentialTypes?: Array<string>
-  fields?: Array<string>
+  signerDid?: string
   purpose?: string
+  payloadSummary?: string
+  messageDigest?: string
+  messageLen?: number
+  requestor?: string
+  challenge?: string
+  domain?: string
+  holder?: string
+  credentialTypes?: Array<string>
+  credentials?: any
+  disclosures?: any
+  fields?: Array<string>
+  values?: any
   issuer?: string
   credentialSubject?: any
+  claims?: any
 }
 /** did-sdk Node/TypeScript 客户端。 */
 export declare class DidSdk {
@@ -44,6 +54,7 @@ export declare class DidSdk {
   verifyWithDid(did: string, message: Buffer, signature: Buffer): Promise<boolean>
   resolveDidKey(did: string): Buffer
   resolveDidPeer(did: string): any
+  registerDidDocument(document: any): void
   createDid(): Promise<any>
   resolveDid(did: string): any | null
   issueSelfAssertedVc(claims: any): Promise<any>

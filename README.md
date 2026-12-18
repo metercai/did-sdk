@@ -5,15 +5,19 @@
 `did-sdk` is the base DID, VC-wallet and selective-disclosure SDK for user-facing SDKs and
 clients: **DID methods + VC wallet + selective disclosure**.
 
-One `DidSdk` type covers local DIDs and keys, VC issuance and holding, selective disclosure,
-VC/VP verification, and Self Identity process bootstrap. Service-side capabilities (such as
-`did:web`, participant/issuer signing, service-side VC assembly and chain access) are provided
-by higher-level SDKs and are outside this repository.
+One `DidSdk` type covers local DIDs and keys, VC issuance and holding, selective disclosure and
+VC/VP verification. The Rust API also provides Self Identity process bootstrap through
+`SelfIdentityManager`. Service-side capabilities (such as `did:web`, participant/issuer signing,
+service-side VC assembly and chain access) are provided by higher-level SDKs and are outside this
+repository.
 
 ## Capabilities
 
 - **DIDs**: generate, resolve, sign and verify `did:key` / `did:peer`; non-native DIDs through
   the `DidResolver` extension.
+- **did:peer POC**: `did:peer` uses the SDK's simplified proof-of-concept encodings and makes no
+  DID Peer standard-compatibility claim. A retained `did:peer:1` document must be the canonical
+  single-key document and can be restored with `register_did_document`.
 - **Keys and local DIDs**: `keyvault-core` is an internal module exposed at
   `did_sdk::keyvault_core`; hosts inject a `KeyVault` (`FileKeystore` is POC only); one SDK with
   multiple DIDs, explicit signer and attaching existing keys.
@@ -24,9 +28,37 @@ by higher-level SDKs and are outside this repository.
 - **User confirmation**: signature, VP, authorization and VC issuance requests go through an
   installed `RequestHandler`; without one, operations fail closed.
 - **Self Identity**: process identity bootstrap with generate / load / rotate / activate / revoke /
-  history / backup / restore and persistent state.
+  history / backup / restore and revision-checked persistent state. This API is **Rust-only**;
+  the Python and Node bindings do not expose it.
 
-## API overview
+## Confirmation handler
+
+Rust `RequestHandler` callbacks take structured requests:
+
+- `on_challenge(&SignatureRequest)` — `signer_did`, `purpose`, `payload_summary` (an untrusted
+  caller-supplied display hint), `message_digest` (BLAKE2b-256 lowercase hex), `message_len` and
+  `requestor`.
+- `on_vp_request(&VpRequest)` — `holder`, `challenge`, `domain`, `credential_types`, the full
+  `credentials` and the selected `disclosures`.
+- `on_authorization_request(&AuthorizationRequest)` — `fields`, `purpose`, `requestor` and the
+  actual signed `values`.
+- `on_vc_issue(&VcIssueRequest)` — `issuer`, `credential_types`, the built `credential_subject`,
+  the original `claims` and the derived `disclosures`.
+
+Binding callbacks receive an event object with a `type` (`challenge`, `vp_request`,
+`authorization_request` or `vc_issue`) and the corresponding request fields. Python uses
+snake_case keys (`signer_did`, `payload_summary`, `message_digest`, `message_len`,
+`credential_types`, `credential_subject`); Node uses camelCase fields (`signerDid`,
+`payloadSummary`, `messageDigest`, `messageLen`, `credentialTypes`, `credentialSubject`).
+Node's `messageLen` is a JavaScript number; Python's `message_len` is an integer.
+Callbacks return `true`/`false` or `{approved, reason?}`. A valid denial is `UserRejected`, and a
+missing handler is `ConfirmationUnavailable`. Callback exceptions and malformed returns are not
+user denials: Node reports `SigningFailed` (the operation fails closed without aborting the
+process, and callbacks must be synchronous), while Python raises the generic `DidSdkError`. See the
+[contract](docs/DidSdk-Interface-Contract.md#25-user-request-handler) for every field and error
+rule.
+
+## Rust API overview
 
 ```rust
 let sdk = build_did_sdk(&cfg)?; // or build_did_sdk_with_vault(&cfg, host_vault)
@@ -54,7 +86,25 @@ let identity = manager.generate(Some("mail-service")).await?;
 ```
 
 `AutoConfirmHandler` is an explicit development/test policy. Production hosts should install a
-policy handler that implements `RequestHandler`, including `on_vc_issue`.
+policy handler that implements all four `RequestHandler` callbacks, including `on_vc_issue`.
+
+## Bindings and Rust-only surfaces
+
+The Python and Node bindings expose the DID, VC wallet, selective-disclosure, verification,
+authorization and `register_did_document` / `registerDidDocument` APIs, plus handler callbacks.
+`SelfIdentityManager`, `SelfIdentityStateStore` and Self Identity lifecycle operations are
+**Rust-only** and are not available through either binding. Custom host `KeyVault` and
+`DidResolver` injection is also a Rust-only extension subset; bindings use the built-in keystore
+selection and built-in DID resolution.
+
+Python installs a handler with `set_request_handler(callback)` and Node with
+`setRequestHandler(callback)`; Node callbacks must return synchronously, and an installed handler
+does not keep the Node process alive. The Node package entry point is `wrapper.js`; directly
+loading the native `index.js` bypasses handler and error normalization and is not supported.
+Unknown TOML fields, unknown Python constructor overrides and unknown Node constructor options
+are rejected. Node errors carry stable `err.code` values, including for constructor and
+static-helper failures, and Python exposes named exception subclasses. When no signing context is
+supplied, both bindings default the signing purpose to `"sign"`.
 
 ## Examples
 

@@ -84,4 +84,7 @@ pub enum DidSdkError {
     /// binding 验证无效。
     #[error("Self identity binding is invalid")]
     SelfIdentityBindingInvalid,
+    /// Self Identity 持久化版本冲突。
+    #[error("Self identity state revision conflict")]
+    SelfIdentityStateConflict,
 }

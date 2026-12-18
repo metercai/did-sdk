@@ -10,7 +10,7 @@ use crate::DidSdkError;
 
 /// KeyVault configuration for the built-in POC keystore.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct KeyVaultConfig {
     /// Scheme (`file-keystore` or `memory-keystore`).
     pub scheme: String,
@@ -42,7 +42,7 @@ impl Default for KeyVaultConfig {
 
 /// Target base SDK configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct DidSdkConfig {
     /// VC wallet storage directory.
     pub vc_storage_path: PathBuf,
@@ -66,6 +66,7 @@ impl DidSdkConfig {
     /// 从 `[did_sdk]` TOML 文本加载配置。
     pub fn from_toml_str(text: &str) -> Result<Self, DidSdkError> {
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct ConfigFile {
             did_sdk: DidSdkConfig,
         }

@@ -6,6 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use napi::Env;
 use napi::bindgen_prelude::{BigInt, Buffer};
 use napi::threadsafe_function::{ErrorStrategy, ThreadsafeFunction};
 use napi_derive::napi;
@@ -15,7 +16,10 @@ use secrecy::SecretString;
 use did_sdk::{
     DidSdkConfig, DidSdkError as CoreError, Disclosure, PeerNumalgo, SelectiveVpRequest,
     VerifiableCredential, build_did_sdk,
-    server_request::{AuthorizationResponse, RequestHandler, SignatureResponse, VpResponse},
+    server_request::{
+        AuthorizationRequest, AuthorizationResponse, RequestHandler, SignatureRequest,
+        SignatureResponse, VcIssueRequest, VpRequest, VpResponse,
+    },
 };
 
 type Sdk = did_sdk::DidSdk;
@@ -44,13 +48,23 @@ pub struct JsSigningContext {
 pub struct JsRequestHandlerEvent {
     #[napi(js_name = "type")]
     pub event_type: String,
-    pub challenge: Option<String>,
-    pub requestor: Option<String>,
-    pub credential_types: Option<Vec<String>>,
-    pub fields: Option<Vec<String>>,
+    pub signer_did: Option<String>,
     pub purpose: Option<String>,
+    pub payload_summary: Option<String>,
+    pub message_digest: Option<String>,
+    pub message_len: Option<f64>,
+    pub requestor: Option<String>,
+    pub challenge: Option<String>,
+    pub domain: Option<String>,
+    pub holder: Option<String>,
+    pub credential_types: Option<Vec<String>>,
+    pub credentials: Option<serde_json::Value>,
+    pub disclosures: Option<serde_json::Value>,
+    pub fields: Option<Vec<String>>,
+    pub values: Option<serde_json::Value>,
     pub issuer: Option<String>,
     pub credential_subject: Option<serde_json::Value>,
+    pub claims: Option<serde_json::Value>,
 }
 
 struct JsRequestHandler {
@@ -73,6 +87,22 @@ fn decision_from_json(value: serde_json::Value) -> Result<(bool, Option<String>)
     match value {
         serde_json::Value::Bool(approved) => Ok((approved, None)),
         serde_json::Value::Object(map) => {
+            // Marker emitted by wrapper.js when the host callback threw or
+            // returned anything other than a valid decision. This is an error,
+            // not a user rejection, and matches the Python bridge.
+            if map
+                .get("handler_error")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                let message = map
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("request handler failed");
+                return Err(CoreError::SigningFailed(format!(
+                    "request handler failed: {message}"
+                )));
+            }
             let approved = map
                 .get("approved")
                 .and_then(serde_json::Value::as_bool)
@@ -106,8 +136,7 @@ fn bigint_to_u64(value: &BigInt, field: &str) -> napi::Result<u64> {
 impl RequestHandler for JsRequestHandler {
     fn on_challenge<'life0, 'life1, 'life2, 'async_trait>(
         &'life0 self,
-        challenge: &'life1 str,
-        requestor: &'life2 str,
+        request: &'life1 SignatureRequest<'life2>,
     ) -> Pin<Box<dyn Future<Output = Result<SignatureResponse, CoreError>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
@@ -117,8 +146,12 @@ impl RequestHandler for JsRequestHandler {
     {
         let event = JsRequestHandlerEvent {
             event_type: "challenge".into(),
-            challenge: Some(challenge.to_string()),
-            requestor: Some(requestor.to_string()),
+            signer_did: Some(request.signer_did.to_string()),
+            purpose: Some(request.purpose.to_string()),
+            payload_summary: Some(request.payload_summary.to_string()),
+            message_digest: Some(request.message_digest.to_string()),
+            message_len: Some(request.message_len as f64),
+            requestor: request.requestor.map(str::to_owned),
             ..Default::default()
         };
         Box::pin(async move {
@@ -129,8 +162,7 @@ impl RequestHandler for JsRequestHandler {
 
     fn on_vp_request<'life0, 'life1, 'life2, 'async_trait>(
         &'life0 self,
-        credential_types: &'life1 [String],
-        challenge: &'life2 str,
+        request: &'life1 VpRequest<'life2>,
     ) -> Pin<Box<dyn Future<Output = Result<VpResponse, CoreError>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
@@ -140,8 +172,16 @@ impl RequestHandler for JsRequestHandler {
     {
         let event = JsRequestHandlerEvent {
             event_type: "vp_request".into(),
-            credential_types: Some(credential_types.to_vec()),
-            challenge: Some(challenge.to_string()),
+            holder: Some(request.holder.to_string()),
+            challenge: Some(request.challenge.to_string()),
+            domain: Some(request.domain.to_string()),
+            credential_types: Some(request.credential_types.to_vec()),
+            credentials: Some(
+                serde_json::to_value(request.credentials).unwrap_or(serde_json::Value::Null),
+            ),
+            disclosures: Some(
+                serde_json::to_value(request.disclosures).unwrap_or(serde_json::Value::Null),
+            ),
             ..Default::default()
         };
         Box::pin(async move {
@@ -150,24 +190,22 @@ impl RequestHandler for JsRequestHandler {
         })
     }
 
-    fn on_authorization_request<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+    fn on_authorization_request<'life0, 'life1, 'life2, 'async_trait>(
         &'life0 self,
-        fields: &'life1 [String],
-        purpose: &'life2 str,
-        requestor: &'life3 str,
+        request: &'life1 AuthorizationRequest<'life2>,
     ) -> Pin<Box<dyn Future<Output = Result<AuthorizationResponse, CoreError>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
         'life1: 'async_trait,
         'life2: 'async_trait,
-        'life3: 'async_trait,
         Self: 'async_trait,
     {
         let event = JsRequestHandlerEvent {
             event_type: "authorization_request".into(),
-            fields: Some(fields.to_vec()),
-            purpose: Some(purpose.to_string()),
-            requestor: Some(requestor.to_string()),
+            fields: Some(request.fields.to_vec()),
+            purpose: Some(request.purpose.to_string()),
+            requestor: Some(request.requestor.to_string()),
+            values: Some(request.values.clone()),
             ..Default::default()
         };
         Box::pin(async move {
@@ -176,24 +214,25 @@ impl RequestHandler for JsRequestHandler {
         })
     }
 
-    fn on_vc_issue<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+    fn on_vc_issue<'life0, 'life1, 'life2, 'async_trait>(
         &'life0 self,
-        issuer: &'life1 str,
-        credential_types: &'life2 [String],
-        credential_subject: &'life3 serde_json::Value,
+        request: &'life1 VcIssueRequest<'life2>,
     ) -> Pin<Box<dyn Future<Output = Result<AuthorizationResponse, CoreError>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
         'life1: 'async_trait,
         'life2: 'async_trait,
-        'life3: 'async_trait,
         Self: 'async_trait,
     {
         let event = JsRequestHandlerEvent {
             event_type: "vc_issue".into(),
-            issuer: Some(issuer.to_string()),
-            credential_types: Some(credential_types.to_vec()),
-            credential_subject: Some(credential_subject.clone()),
+            issuer: Some(request.issuer.to_string()),
+            credential_types: Some(request.credential_types.to_vec()),
+            credential_subject: Some(request.credential_subject.clone()),
+            claims: Some(request.claims.clone()),
+            disclosures: Some(
+                serde_json::to_value(request.disclosures).unwrap_or(serde_json::Value::Null),
+            ),
             ..Default::default()
         };
         Box::pin(async move {
@@ -229,6 +268,7 @@ fn to_config(overrides: Option<JsConfigOverrides>) -> DidSdkConfig {
 fn to_napi_err(error: CoreError) -> napi::Error {
     let code = match &error {
         CoreError::UserRejected => "UserRejected",
+        CoreError::SigningFailed(_) => "SigningFailed",
         CoreError::ConfirmationUnavailable => "ConfirmationUnavailable",
         CoreError::InvalidPassword => "InvalidPassword",
         CoreError::InvalidKeyFormat(_) => "InvalidKeyFormat",
@@ -324,11 +364,13 @@ impl DidSdk {
     #[napi]
     pub fn set_request_handler(
         &self,
+        env: Env,
         #[napi(
             ts_arg_type = "(event: JsRequestHandlerEvent) => boolean | { approved: boolean; reason?: string }"
         )]
-        callback: ThreadsafeFunction<JsRequestHandlerEvent, ErrorStrategy::Fatal>,
+        mut callback: ThreadsafeFunction<JsRequestHandlerEvent, ErrorStrategy::Fatal>,
     ) -> napi::Result<()> {
+        callback.unref(&env)?;
         self.inner
             .set_request_handler(Arc::new(JsRequestHandler { callback }));
         Ok(())
@@ -425,6 +467,15 @@ impl DidSdk {
     pub fn resolve_did_peer(&self, did: String) -> napi::Result<serde_json::Value> {
         let document = self.inner.resolve_did_peer(&did).map_err(to_napi_err)?;
         to_json(&document)
+    }
+
+    #[napi]
+    pub fn register_did_document(&self, document: serde_json::Value) -> napi::Result<()> {
+        let document: did_sdk::DidDocument = serde_json::from_value(document)
+            .map_err(|error| napi::Error::from_reason(format!("InvalidArgument: {error}")))?;
+        self.inner
+            .register_did_document(document)
+            .map_err(to_napi_err)
     }
 
     #[napi]

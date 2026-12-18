@@ -81,6 +81,71 @@ fn fixed_seed_signature() {
 }
 
 #[test]
+fn vp_sd_v1_hashes_come_from_real_source_material() {
+    let json = vectors();
+    for case in json["vp_sd_v1"].as_array().expect("array") {
+        let source = &case["source"];
+        let disclosures: Vec<did_sdk::Disclosure> =
+            serde_json::from_value(source["disclosures"].clone()).unwrap();
+        let credentials: Vec<did_sdk::VerifiableCredential> =
+            serde_json::from_value(source["credentials"].clone()).unwrap();
+        let hashes = credentials
+            .iter()
+            .map(did_sdk::vc_hash)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            serde_json::Value::Array(
+                hashes
+                    .iter()
+                    .cloned()
+                    .map(serde_json::Value::String)
+                    .collect()
+            ),
+            case["input"]["vc_hashes"]
+        );
+        assert_eq!(
+            did_sdk::sd::disclosures_hash(&disclosures).unwrap(),
+            case["input"]["disclosures_hash"].as_str().unwrap()
+        );
+        let signing_input = did_sdk::keyvault_core::signing_input::vp_sd_v1(
+            case["input"]["holder"].as_str().unwrap(),
+            case["input"]["challenge"].as_str().unwrap(),
+            case["input"]["domain"].as_str().unwrap(),
+            case["input"]["disclosures_hash"].as_str().unwrap(),
+            &hashes,
+        );
+        assert_eq!(
+            String::from_utf8(signing_input).unwrap(),
+            case["expected_bytes_utf8"].as_str().unwrap()
+        );
+    }
+}
+
+#[test]
+fn fixed_sd_disclosure_v2_digests() {
+    let json = vectors();
+    for case in json["sd_disclosure_v2"].as_array().expect("array") {
+        let salt = hex_decode(case["salt_hex"].as_str().unwrap());
+        let name = case["name"].as_str().unwrap();
+        let value = &case["value"];
+        assert_eq!(
+            did_sdk::keyvault_core::sd::base64url_encode(&salt),
+            case["salt_b64u"].as_str().unwrap()
+        );
+        let digest = did_sdk::keyvault_core::sd::disclosure_hash(&salt, name, value).unwrap();
+        assert_eq!(
+            hex::encode(digest),
+            case["expected_hash_hex"].as_str().unwrap()
+        );
+        assert_eq!(
+            did_sdk::keyvault_core::sd::disclosure_hash_string(&salt, name, value).unwrap(),
+            case["expected_hash_b64u"].as_str().unwrap()
+        );
+    }
+}
+
+#[test]
 fn governance_signing_inputs() {
     let json = vectors();
     for case in json["participant_registration_v1"]

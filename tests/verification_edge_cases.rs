@@ -238,3 +238,45 @@ async fn vp_domain_is_signed_and_bound_to_the_holder_proof() {
         Some(VerificationReason::VerificationMethodInvalid)
     );
 }
+
+#[tokio::test]
+async fn proof_created_is_documented_as_advisory_and_not_covered_by_the_signature() {
+    // Contract note: IssuedVc-v1/VP-v1 sign the VC/VP body and holder fields, not
+    // `Proof.created`. This test locks the current behavior: mutating `created`
+    // must not change the verification result. If proof options are ever bound
+    // into a new signing object, this test must change together with the contract.
+    let dir = tempfile::tempdir().unwrap();
+    let sdk = build_did_sdk(&config(dir.path())).unwrap();
+    sdk.set_request_handler(Arc::new(AutoConfirmHandler));
+    sdk.generate_did_key().await.unwrap();
+    let vc = sdk
+        .issue_self_asserted_vc(json!({"type": "TestCredential", "name": "Alice"}))
+        .await
+        .unwrap();
+
+    let mut mutated_vc = vc.clone();
+    mutated_vc.proof.as_mut().unwrap().created = 0;
+    assert!(
+        sdk.verify_vc(&mutated_vc).await.unwrap().verified,
+        "Proof.created is currently outside the signed issuer proof"
+    );
+    mutated_vc.proof.as_mut().unwrap().created = u64::MAX;
+    assert!(
+        sdk.verify_vc(&mutated_vc).await.unwrap().verified,
+        "Proof.created is currently outside the signed issuer proof"
+    );
+
+    let vp = sdk
+        .build_vp(vec![vc], "challenge", "example.com")
+        .await
+        .unwrap();
+    let mut mutated_vp = vp.clone();
+    mutated_vp.proof.as_mut().unwrap().created = 0;
+    assert!(
+        sdk.verify_vp(&mutated_vp, "challenge")
+            .await
+            .unwrap()
+            .verified,
+        "Proof.created is currently outside the signed holder proof"
+    );
+}

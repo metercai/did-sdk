@@ -40,7 +40,7 @@
 
 | ID | 修复方案 | 主要影响 | 回归测试 |
 |---|---|---|---|
-| H-01 | 按 D-01 引入 SD v2 规范化哈希。哈希输入直接实施为域分隔 `did-sdk/sd/v2\0` + 长度前缀 + JSON 类型标签，数组/对象使用键排序紧凑 JSON；`salt` 是 16 字节原始盐的规范 base64url，校验强制恰好 16 字节、无 padding。同步更新 `keyvault_core::sd`、`Disclosure::hash_string`、`verify_disclosures`、`docs/selective-disclosure-interop.md` 和 chain-sdk。 | `src/keyvault_core/sd.rs`、`src/types.rs`、`src/sd.rs`、`src/lib.rs`、interop 契约、chain-sdk、金向量 | `tests/sd_canonical.rs`：字段边界移动、Unicode、字符串/布尔/数字类型保持、盐长度 0/15/17、非法 base64url、旧 `_sd_alg` 拒绝；跨语言 SD 向量 |
+| H-01 | 按 D-01 引入 SD v2 规范化哈希。哈希输入直接实施为域分隔 `did-sdk/sd/v2\0` + 长度前缀 + JSON 类型标签，数组/对象使用键排序紧凑 JSON；`salt` 是 16 字节原始盐的规范 base64url，校验强制恰好 16 字节、无 padding。同步更新 `keyvault_core::sd`、`Disclosure::hash_string`、`verify_disclosures`、`docs/selective-disclosure-interop.md` 和 chain-sdk。 | `src/keyvault_core/sd.rs`、`src/types.rs`、`src/sd.rs`、`src/lib.rs`、interop 契约、chain-sdk、金向量 | `tests/sd_canonical.rs`：字段边界移动、Unicode、字符串/布尔/数字类型保持、盐长度 0/15/17、非法 base64url、旧 `_sd_alg` 拒绝；SD v2 固定 digest 向量（Rust）与跨语言 VP-SD 向量 |
 | H-02 | 无 handler 返回 `ConfirmationUnavailable`。新增 `DidSdkError::ConfirmationUnavailable` 并映射到绑定；`AutoConfirmHandler` 只能显式安装；Python/Node 增加 handler 回调桥接（同步/异步回调或策略对象，返回值统一为 `{approved, reason}`）。 | `src/core.rs`、`src/error.rs`、`src/server_request.rs`、文档 §2.5/§4.3、bindings | `tests/consent.rs`：默认实例签名/VP/授权全部失败；显式 AutoConfirm 成功；拒绝 handler 返回 `UserRejected`；Python/Node 回调批准/拒绝 |
 | H-03 | `RequestHandler` 新增 `on_vc_issue`；`issue_vc_local`（及绑定）在 issuer proof 签名前调用；建议默认实现直接拒绝，或设为必实现方法。同步修改契约的 "Every signature path" 说明。 | `src/server_request.rs`、`src/core.rs`、`src/lib.rs`、bindings、文档 | `tests/consent.rs`：拒绝 handler 阻止 self-asserted/selective VC 签发；批准后签发成功；绑定回调用例 |
 | H-04 | 抽出 `split_peer_numalgo(did) -> Result<(u8, &str), DidSdkError>`：先 `strip_prefix("did:peer:")`，再 `as_bytes().first()`/`chars().next()` 验证 ASCII 数字，长度不足/多字节/未知 numalgo 全部返回 `DidResolutionFailed`/`UnsupportedDidMethod`；替换 `resolve_peer` 和 `public_key_from_did` 的裸 `split_at(1)`。 | `src/did.rs` | `tests/did_parsing.rs`：`did:peer:`、`did:peer:é`、`did:peer:9`、空串；属性测试保证所有输入不 panic |
@@ -93,6 +93,8 @@
 
 ### 4.1 新增/扩展测试文件
 
+> **Round-2 status:** 下表是首轮整改时的计划清单。当前树没有独立的 `tests/host_vault_async.rs`、`tests/keyvault_failures.rs`、`tests/verification_contract.rs`、`tests/fuzz_did_parse.rs`、`tests/fuzz_vc_vp.rs`；相应覆盖已分布到 `tests/base_factories.rs`、`tests/local_dids.rs`、`tests/keyvault_core.rs`、`tests/base_verification.rs`、`tests/verification_edge_cases.rs`、`tests/did_parsing.rs`、`tests/did_methods.rs`、`tests/vp_limits.rs` 等现有文件。`tests/vectors` 覆盖 VP-SD 真实 source 与 SD v2 固定 digest；DID Peer 覆盖位于 `tests/did_methods.rs`。不得把本表当作当前文件清单。
+
 | 测试文件/位置 | 覆盖 ID | 重点 |
 |---|---|---|
 | `tests/consent.rs` | H-02, H-03, L-13 | 默认失败、显式 AutoConfirm、拒绝路径、VC 签发确认、绑定回调 |
@@ -144,7 +146,7 @@ bash scripts/check-release-version.sh v0.5.0
 ### Batch 1：核心安全与验证正确性
 
 - H-01、H-02、H-03、H-04；M-01、M-02、M-03、M-04、M-05、M-06、M-14、M-15、M-16。
-- 验收：新增负向测试全部通过；SD 跨语言金向量通过；无 panic/畸形输入测试通过；契约和文档同步。
+- 验收：新增负向测试全部通过；SD v2 固定 digest 向量与跨语言 VP-SD 向量通过；无 panic/畸形输入测试通过；契约和文档同步。
 
 ### Batch 2：Self Identity
 
@@ -191,3 +193,11 @@ bash scripts/check-release-version.sh v0.5.0
 - Python：`maturin build --release --locked`、wheel 安装后 `pytest bindings/python/tests` 全通过（含 handler、verify、delegation、异常层次、u64 时间戳）。
 - Node：`npm ci`、`npx napi build --platform --release --cargo-flags=--locked`、`npm test` 全通过。
 - 跨语言：`bash scripts/cross-lang-vectors.sh` 通过。
+
+## 9. 第二轮审计整改状态
+
+[Code-Audit-Report-Round2.md](Code-Audit-Report-Round2.md) 记录了前次整改后的二次审计发现。当前代码与契约更新已处理的部分包括：结构化确认请求（签名摘要/长度、完整 VP、授权 values、原始 claims 与 disclosures）；Node handler 安全同步包装、`unref`、`SigningFailed` 映射与 Python 具名异常；`did:peer:1` 规范单 key 文档校验；DID、哈希形式与 SS58 校验；TOML/Node 未知字段拒绝；`store_vc` 保留 disclosures 及明文/披露名冲突拒绝；FileKeystore OS 锁、跨实例索引重载、缓存失效与空密码拒绝；VC 钱包 `create_new` 初始化、缺失元数据失败关闭、私密文件策略与 CSPRNG 错误；VP 大小/数量上限及构建器/验证器共享披露分组；`proof.created` 的 advisory 说明；Self Identity revision CAS、store 重载、File store OS 锁、5 秒读刷新 TTL 与 `refresh()`、撤销不可恢复、lineage 校验、显式导入的错误传播/去重及失败 key 清理；绑定层 `registerDidDocument`/`register_did_document`、稳定错误码和 Rust-only 范围声明；跨语言 VP-SD 固定向量已使用真实 VC hash/disclosures source，并新增 SD v2 固定 digest 向量。`ci.yml` 的 Rust job 也执行 `scripts/cross-lang-vectors.sh`，绑定测试由独立 `cross-lang` workflow 与 CI 共同覆盖。
+
+以下项仍按 POC 或设计限制记录，不应视为已修复：FileKeystore 与 VC 钱包在 async 路径中同步执行 Argon2id、文件 I/O 和锁等待，FileKeystore 每次操作重载/重写 O(N) 索引，Self Identity 在 TTL 到期或变更时仍需全量 reconcile；Self Identity 状态与备份仍为未加密、未认证的 JSON；Node 回调必须同步，Python 回调在 GIL 下同步执行；Self Identity 及自定义 host `KeyVault`/`DidResolver` 注入仍为 Rust-only；第三方互操作认证、外部安全审计、真实链/HSM 联调以及发布 tag/下游 pin 不在本轮文档范围内。二次审计报告仍是上述剩余项的权威清单；本计划先前的完成表述不代表第二轮报告的全部发现均已闭环。
+
+补充：Node 开发依赖（升级到 `vitest@3.2.7` 后仍存在的 `vitest`/`tinypool` 等告警）仅影响本地构建/测试工具链，`npm audit --omit=dev` 的生产依赖集为 0；发布包不携带 `node_modules`。

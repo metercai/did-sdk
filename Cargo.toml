@@ -24,7 +24,6 @@ repository = "https://github.com/metercai/did-sdk"
 [workspace.dependencies]
 async-trait = "0.1.91"
 async-lock = "3"
-futures = "0.3"
 
 ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
 schnorrkel = "0.11"
@@ -47,17 +46,14 @@ serde_json = "1"
 toml = "0.8"
 
 thiserror = "2"
-anyhow = "1"
 tracing = "0.1"
 
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "fs", "time"] }
 # 关键：musl 静态下必须用 rustls（纯 Rust TLS），不能拉 OpenSSL/native-tls。
 dirs = "6"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 tempfile = "3"
 proptest = "1"
-serial_test = "3"
 
 pyo3 = { version = "0.23", features = ["extension-module"] }
 pyo3-async-runtimes = { version = "0.23", features = ["tokio-runtime"] }
@@ -67,7 +63,6 @@ napi-derive = "2"
 [dependencies]
 async-trait = { workspace = true }
 async-lock = { workspace = true }
-futures = { workspace = true }
 argon2 = { workspace = true }
 chacha20poly1305 = { workspace = true }
 getrandom = { workspace = true }
@@ -89,10 +84,14 @@ tokio = { workspace = true }
 dirs = { workspace = true }
 hex = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# Safe wrapper over libc flock (workspace forbids unsafe code). Used for
+# cross-process FileKeystore index and Self Identity state locking.
+rustix = { version = "1.1", features = ["fs", "use-libc"] }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 proptest = { workspace = true }
-serial_test = { workspace = true }
 temp-env = "0.3"
 tokio = { workspace = true, features = ["full"] }
 

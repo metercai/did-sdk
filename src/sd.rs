@@ -157,6 +157,9 @@ pub fn verify_disclosures(
     disclosures: &[Disclosure],
 ) -> Result<usize, DidSdkError> {
     let hashes = sd_hashes(vc)?;
+    let subject = vc.credential_subject.as_object().ok_or_else(|| {
+        DidSdkError::InvalidArgument("credentialSubject must be an object".into())
+    })?;
     if !disclosures.is_empty() && hashes.is_empty() {
         return Err(DidSdkError::DisclosureHashMismatch(
             "VC has no _sd array".into(),
@@ -167,12 +170,62 @@ pub fn verify_disclosures(
         if !names.insert(disclosure.name.as_str()) {
             return Err(DidSdkError::DisclosureDuplicate(disclosure.name.clone()));
         }
+        if subject.contains_key(&disclosure.name) {
+            return Err(DidSdkError::InvalidArgument(format!(
+                "disclosure name is also present in plaintext credentialSubject: {}",
+                disclosure.name
+            )));
+        }
         let hash = disclosure.hash_string()?;
         if !hashes.contains(&hash) {
             return Err(DidSdkError::DisclosureHashMismatch(disclosure.name.clone()));
         }
     }
     Ok(disclosures.len())
+}
+
+/// 把一组 disclosure 归属到具体 VC；拒绝无法匹配、重复或匹配到多个 VC 的披露。
+///
+/// 构建器（`build_vp_selective`）和验证器（`verify_vp`）共用这一分组规则，
+/// 保证构建器不会签发随后必然被验证器拒绝的 VP。
+pub fn group_disclosures(
+    credentials: &[VerifiableCredential],
+    disclosures: &[Disclosure],
+) -> Result<Vec<Vec<Disclosure>>, DidSdkError> {
+    let mut by_hash: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, credential) in credentials.iter().enumerate() {
+        for hash in sd_hashes(credential)? {
+            by_hash.entry(hash).or_default().push(index);
+        }
+    }
+    let mut grouped = vec![Vec::new(); credentials.len()];
+    let mut names_per_credential = vec![std::collections::HashSet::new(); credentials.len()];
+    for disclosure in disclosures {
+        let hash = disclosure.hash_string()?;
+        let matches = by_hash.get(&hash).map(Vec::as_slice).unwrap_or(&[]);
+        match matches {
+            [] => return Err(DidSdkError::DisclosureHashMismatch(disclosure.name.clone())),
+            [index] => {
+                if !names_per_credential[*index].insert(disclosure.name.clone()) {
+                    return Err(DidSdkError::DisclosureDuplicate(disclosure.name.clone()));
+                }
+                if credentials[*index]
+                    .credential_subject
+                    .as_object()
+                    .is_some_and(|subject| subject.contains_key(&disclosure.name))
+                {
+                    return Err(DidSdkError::InvalidArgument(format!(
+                        "disclosure name is also present in plaintext credentialSubject: {}",
+                        disclosure.name
+                    )));
+                }
+                grouped[*index].push(disclosure.clone());
+            }
+            _ => return Err(DidSdkError::DisclosureAmbiguous(disclosure.name.clone())),
+        }
+    }
+    Ok(grouped)
 }
 
 #[cfg(test)]
@@ -196,7 +249,7 @@ mod tests {
             2
         );
         assert!(claims["credentialSubject"].get("name").is_none());
-        let vc = crate::vc::build_vc("did:key:zIssuer", claims, None);
+        let vc = crate::vc::build_vc("did:key:zIssuer", claims, None).unwrap();
         assert_eq!(verify_disclosures(&vc, &disclosures).unwrap(), 2);
         assert!(matches!(
             verify_disclosures(

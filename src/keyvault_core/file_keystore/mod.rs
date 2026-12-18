@@ -19,7 +19,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::keyvault_core::crypto::blake2::blake2b256;
 use crate::keyvault_core::crypto::{account_id_to_ss58, encode_did_key, ss58_to_account_id};
-use crate::keyvault_core::fsutil::{acquire_lock, atomic_write, now_unix};
+use crate::keyvault_core::fsutil::{LockMode, acquire_lock, atomic_write, now_unix};
 use crate::keyvault_core::{
     DerivedSecret, KeyAlgorithm, KeyId, KeyNamespace, KeyVault, KeyVaultError, Keypair, PublicKey,
     Signature,
@@ -45,11 +45,10 @@ pub struct FileKeystore {
     pub(crate) path: PathBuf,
     pub(crate) password: SecretString,
     pub(crate) unlocked: RwLock<HashMap<KeyId, UnlockedEntry>>,
-    pub(crate) index: RwLock<index::KeyIndex>,
 }
 
 impl FileKeystore {
-    /// 构造密钥库：创建 namespace 子目录并加载索引；密码在首次使用时校验。
+    /// 构造密钥库：创建 namespace 子目录并加载索引；空密码直接拒绝，其余密码在首次使用时校验。
     pub fn new(path: PathBuf, password: SecretString) -> Result<Self, KeyVaultError> {
         for namespace in [
             KeyNamespace::ChainAccount,
@@ -61,12 +60,16 @@ impl FileKeystore {
         ] {
             std::fs::create_dir_all(path.join(namespace.dir_name()))?;
         }
-        let key_index = index::load(&path.join("index.json"))?;
+        let lock = acquire_lock(&path.join(".index.lock"), LockMode::Shared)?;
+        index::load(&path.join("index.json"))?;
+        drop(lock);
+        if password.expose_secret().is_empty() {
+            return Err(KeyVaultError::InvalidPassword);
+        }
         Ok(Self {
             path,
             password,
             unlocked: RwLock::new(HashMap::new()),
-            index: RwLock::new(key_index),
         })
     }
 
@@ -260,15 +263,10 @@ impl FileKeystore {
         }
     }
 
-    async fn unlock(&self, key_id: &KeyId) -> Result<UnlockedEntry, KeyVaultError> {
+    fn validate_entry(key_id: &KeyId, entry: &KeyEntry) -> Result<KeyNamespace, KeyVaultError> {
         let actual_namespace = key_id.namespace().ok_or_else(|| {
             KeyVaultError::InvalidKeyFormat(format!("missing namespace prefix: {}", key_id.0))
         })?;
-        let index = self.index.read().await;
-        let entry = index
-            .find(&key_id.0)
-            .ok_or_else(|| KeyVaultError::KeyNotFound(key_id.0.clone()))?
-            .clone();
         if entry.namespace != actual_namespace {
             return Err(KeyVaultError::NamespaceViolation {
                 key: key_id.0.clone(),
@@ -283,7 +281,15 @@ impl FileKeystore {
                 expected: actual_namespace.allowed_algorithm(),
             });
         }
-        drop(index);
+        Ok(actual_namespace)
+    }
+
+    fn unlock_entry(
+        &self,
+        key_id: &KeyId,
+        entry: &KeyEntry,
+    ) -> Result<UnlockedEntry, KeyVaultError> {
+        Self::validate_entry(key_id, entry)?;
         let raw = std::fs::read(self.key_path(entry.namespace, &entry.file))?;
         let decoded = format::decode(&raw)?;
         if decoded.namespace != entry.namespace {
@@ -322,18 +328,22 @@ impl FileKeystore {
         Ok((entry.namespace, entry.algorithm, keypair))
     }
 
-    async fn ensure_unlocked(&self, key_id: &KeyId) -> Result<(), KeyVaultError> {
+    async fn ensure_cached(&self, key_id: &KeyId) -> Result<(), KeyVaultError> {
         if self.unlocked.read().await.contains_key(key_id) {
             return Ok(());
         }
         // 解密/Argon2/文件 IO 都在锁外完成，避免阻塞其他密钥操作。
-        let entry = self.unlock(key_id).await?;
+        let entry = {
+            let lock = acquire_lock(&self.lock_path(), LockMode::Shared)?;
+            let index = index::load(&self.index_path())?;
+            let entry = index.find(&key_id.0).cloned();
+            drop(index);
+            drop(lock);
+            entry.ok_or_else(|| KeyVaultError::KeyNotFound(key_id.0.clone()))?
+        };
+        let unlocked = self.unlock_entry(key_id, &entry)?;
         let mut guard = self.unlocked.write().await;
-        // 解锁期间可能被并发 delete；确认索引中仍存在后再放入缓存。
-        if self.index.read().await.find(&key_id.0).is_none() {
-            return Err(KeyVaultError::KeyNotFound(key_id.0.clone()));
-        }
-        guard.entry(key_id.clone()).or_insert(entry);
+        guard.entry(key_id.clone()).or_insert(unlocked);
         Ok(())
     }
 }
@@ -363,12 +373,10 @@ impl KeyVault for FileKeystore {
         let file_bytes = self.encrypt_plaintext(namespace, algorithm, &seed[..])?;
         drop(seed);
 
-        let mut index_guard = self.index.write().await;
-        let lock = acquire_lock(&self.lock_path())?;
+        let lock = acquire_lock(&self.lock_path(), LockMode::Exclusive)?;
         // 重新从磁盘加载，避免覆盖其他进程的索引更新。
         let mut disk_index = index::load(&self.index_path())?;
         if disk_index.find(&key_id.0).is_some() {
-            *index_guard = disk_index;
             return Err(KeyVaultError::KeyAlreadyExists(key_id.0));
         }
         atomic_write(&path, &file_bytes)?;
@@ -384,9 +392,7 @@ impl KeyVault for FileKeystore {
             let _ = std::fs::remove_file(&path);
             return Err(error);
         }
-        *index_guard = disk_index;
         drop(lock);
-        drop(index_guard);
 
         self.unlocked
             .write()
@@ -396,41 +402,73 @@ impl KeyVault for FileKeystore {
     }
 
     async fn load(&self, key_id: &KeyId) -> Result<(), KeyVaultError> {
-        self.ensure_unlocked(key_id).await
+        self.ensure_cached(key_id).await?;
+        let lock = acquire_lock(&self.lock_path(), LockMode::Shared)?;
+        let index = index::load(&self.index_path())?;
+        let entry = index.find(&key_id.0).cloned();
+        drop(index);
+        match entry {
+            Some(entry) => {
+                Self::validate_entry(key_id, &entry)?;
+                Ok(())
+            }
+            None => {
+                drop(lock);
+                self.unlocked.write().await.remove(key_id);
+                Err(KeyVaultError::KeyNotFound(key_id.0.clone()))
+            }
+        }
     }
 
     async fn sign(&self, key_id: &KeyId, payload: &[u8]) -> Result<Signature, KeyVaultError> {
-        self.ensure_unlocked(key_id).await?;
+        self.ensure_cached(key_id).await?;
+        let lock = acquire_lock(&self.lock_path(), LockMode::Shared)?;
+        let index = index::load(&self.index_path())?;
+        let entry = index.find(&key_id.0).cloned();
+        drop(index);
+        let Some(entry) = entry else {
+            drop(lock);
+            self.unlocked.write().await.remove(key_id);
+            return Err(KeyVaultError::KeyNotFound(key_id.0.clone()));
+        };
+        Self::validate_entry(key_id, &entry)?;
         let guard = self.unlocked.read().await;
-        let (namespace, algorithm, keypair) = guard
-            .get(key_id)
-            .ok_or_else(|| KeyVaultError::KeyNotFound(key_id.0.clone()))?;
-        let actual_namespace = key_id.namespace().ok_or_else(|| {
-            KeyVaultError::InvalidKeyFormat(format!("missing namespace prefix: {}", key_id.0))
-        })?;
-        if *namespace != actual_namespace {
-            return Err(KeyVaultError::NamespaceViolation {
-                key: key_id.0.clone(),
-                actual: *namespace,
-                expected: actual_namespace,
-            });
-        }
-        if *algorithm != actual_namespace.allowed_algorithm() {
-            return Err(KeyVaultError::AlgorithmMismatch {
-                key: key_id.0.clone(),
-                actual: *algorithm,
-                expected: actual_namespace.allowed_algorithm(),
-            });
+        let Some((namespace, algorithm, keypair)) = guard.get(key_id) else {
+            drop(guard);
+            drop(lock);
+            return Err(KeyVaultError::KeyNotFound(key_id.0.clone()));
+        };
+        if *namespace != entry.namespace || *algorithm != entry.algorithm {
+            return Err(KeyVaultError::InvalidKeyFormat(
+                "cached key does not match on-disk index".into(),
+            ));
         }
         sign_with(keypair, *algorithm, payload)
     }
 
     async fn public_key(&self, key_id: &KeyId) -> Result<PublicKey, KeyVaultError> {
-        self.ensure_unlocked(key_id).await?;
+        self.ensure_cached(key_id).await?;
+        let lock = acquire_lock(&self.lock_path(), LockMode::Shared)?;
+        let index = index::load(&self.index_path())?;
+        let entry = index.find(&key_id.0).cloned();
+        drop(index);
+        let Some(entry) = entry else {
+            drop(lock);
+            self.unlocked.write().await.remove(key_id);
+            return Err(KeyVaultError::KeyNotFound(key_id.0.clone()));
+        };
+        Self::validate_entry(key_id, &entry)?;
         let guard = self.unlocked.read().await;
-        let (_, _, keypair) = guard
-            .get(key_id)
-            .ok_or_else(|| KeyVaultError::KeyNotFound(key_id.0.clone()))?;
+        let Some((namespace, algorithm, keypair)) = guard.get(key_id) else {
+            drop(guard);
+            drop(lock);
+            return Err(KeyVaultError::KeyNotFound(key_id.0.clone()));
+        };
+        if *namespace != entry.namespace || *algorithm != entry.algorithm {
+            return Err(KeyVaultError::InvalidKeyFormat(
+                "cached key does not match on-disk index".into(),
+            ));
+        }
         match keypair {
             Keypair::Ed25519(signing_key) => {
                 Ok(PublicKey::Ed25519(signing_key.verifying_key().to_bytes()))
@@ -445,7 +483,8 @@ impl KeyVault for FileKeystore {
         &self,
         namespace: Option<KeyNamespace>,
     ) -> Result<Vec<KeyId>, KeyVaultError> {
-        let index = self.index.read().await;
+        let lock = acquire_lock(&self.lock_path(), LockMode::Shared)?;
+        let index = index::load(&self.index_path())?;
         let mut keys: Vec<KeyId> = index
             .keys
             .iter()
@@ -453,19 +492,22 @@ impl KeyVault for FileKeystore {
             .map(|entry| KeyId(entry.key_id.clone()))
             .collect();
         keys.sort_by(|a, b| a.0.cmp(&b.0));
+        // 主动丢弃磁盘索引已不存在的已解锁缓存项。
+        let mut cache = self.unlocked.write().await;
+        cache.retain(|key_id, _| index.find(&key_id.0).is_some());
+        drop(cache);
+        drop(lock);
         Ok(keys)
     }
 
     async fn delete(&self, key_id: &KeyId) -> Result<(), KeyVaultError> {
         let index_path = self.index_path();
-        let mut index_guard = self.index.write().await;
-        let lock = acquire_lock(&self.lock_path())?;
+        let lock = acquire_lock(&self.lock_path(), LockMode::Exclusive)?;
         let mut disk_index = index::load(&index_path)?;
         if let Some(entry) = disk_index.find(&key_id.0).cloned() {
             let path = self.key_path(entry.namespace, &entry.file);
             disk_index.remove(&key_id.0);
             index::save(&index_path, &disk_index)?;
-            *index_guard = disk_index.clone();
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -478,15 +520,11 @@ impl KeyVault for FileKeystore {
                             "failed to remove key file: {error}; failed to restore index: {rollback_error}"
                         )));
                     }
-                    *index_guard = rollback;
                     return Err(KeyVaultError::IoError(error.to_string()));
                 }
             }
-        } else {
-            *index_guard = disk_index;
         }
         drop(lock);
-        drop(index_guard);
         self.unlocked.write().await.remove(key_id);
         Ok(())
     }
@@ -515,20 +553,24 @@ impl KeyVault for FileKeystore {
                 expected: expected_algorithm,
             });
         }
-        let algorithm = {
-            let index = self.index.read().await;
-            index
-                .find(&key_id.0)
-                .ok_or_else(|| KeyVaultError::KeyNotFound(key_id.0.clone()))?
-                .algorithm
+        let lock = acquire_lock(&self.lock_path(), LockMode::Shared)?;
+        let index = index::load(&self.index_path())?;
+        let entry = index.find(&key_id.0).cloned();
+        drop(index);
+        let Some(entry) = entry else {
+            drop(lock);
+            self.unlocked.write().await.remove(key_id);
+            return Err(KeyVaultError::KeyNotFound(key_id.0.clone()));
         };
-        if algorithm != expected_algorithm {
+        Self::validate_entry(key_id, &entry)?;
+        if entry.algorithm != expected_algorithm {
             return Err(KeyVaultError::AlgorithmMismatch {
                 key: key_id.0.clone(),
-                actual: algorithm,
+                actual: entry.algorithm,
                 expected: expected_algorithm,
             });
         }
+        drop(lock);
         self.sign(key_id, payload).await
     }
 
@@ -557,11 +599,28 @@ impl KeyVault for FileKeystore {
                 "invalid derived length {length}"
             )));
         }
-        self.ensure_unlocked(key_id).await?;
+        self.ensure_cached(key_id).await?;
+        let lock = acquire_lock(&self.lock_path(), LockMode::Shared)?;
+        let index = index::load(&self.index_path())?;
+        let entry = index.find(&key_id.0).cloned();
+        drop(index);
+        let Some(entry) = entry else {
+            drop(lock);
+            self.unlocked.write().await.remove(key_id);
+            return Err(KeyVaultError::KeyNotFound(key_id.0.clone()));
+        };
+        Self::validate_entry(key_id, &entry)?;
         let guard = self.unlocked.read().await;
-        let (_, algorithm, keypair) = guard
-            .get(key_id)
-            .ok_or_else(|| KeyVaultError::KeyNotFound(key_id.0.clone()))?;
+        let Some((namespace, algorithm, keypair)) = guard.get(key_id) else {
+            drop(guard);
+            drop(lock);
+            return Err(KeyVaultError::KeyNotFound(key_id.0.clone()));
+        };
+        if *namespace != entry.namespace || *algorithm != entry.algorithm {
+            return Err(KeyVaultError::InvalidKeyFormat(
+                "cached key does not match on-disk index".into(),
+            ));
+        }
         if *algorithm != KeyAlgorithm::Ed25519 {
             return Err(KeyVaultError::AlgorithmMismatch {
                 key: key_id.0.clone(),

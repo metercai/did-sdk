@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_lock::Mutex as AsyncMutex;
 use async_trait::async_trait;
@@ -15,6 +15,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::core::map_vault_err;
 use crate::error::DidSdkError;
 use crate::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault, KeyVaultError, PublicKey};
+
+const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// 本地自我身份状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,8 +145,13 @@ pub trait SelfIdentityBindingProvider: Send + Sync {
 pub trait SelfIdentityStateStore: Send + Sync {
     /// 读取状态；`None` 表示尚未保存过状态。
     async fn load(&self) -> Result<Option<Vec<u8>>, DidSdkError>;
-    /// 原子保存状态。
-    async fn save(&self, state: &[u8]) -> Result<(), DidSdkError>;
+    /// 原子保存状态，并比较当前存储的 revision。
+    ///
+    /// 尚无状态时 `expected_revision` 为 `0`。`state` 必须是包含顶层
+    /// `revision = expected_revision + 1` 的 JSON；如果当前持久化版本不等于
+    /// `expected_revision`，必须返回 [`DidSdkError::SelfIdentityStateConflict`]
+    /// 且不写入。
+    async fn save(&self, expected_revision: u64, state: &[u8]) -> Result<(), DidSdkError>;
 }
 
 /// 进程内状态存储，仅用于测试和显式内存模式。
@@ -170,11 +177,24 @@ impl SelfIdentityStateStore for MemorySelfIdentityStateStore {
             .clone())
     }
 
-    async fn save(&self, state: &[u8]) -> Result<(), DidSdkError> {
-        *self
+    async fn save(&self, expected_revision: u64, state: &[u8]) -> Result<(), DidSdkError> {
+        let mut guard = self
             .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(state.to_vec());
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = match guard.as_deref() {
+            Some(bytes) => state_revision(bytes)?,
+            None => 0,
+        };
+        if current != expected_revision {
+            return Err(DidSdkError::SelfIdentityStateConflict);
+        }
+        if state_revision(state)? != expected_revision + 1 {
+            return Err(DidSdkError::InvalidArgument(
+                "self identity state revision must increment by one".into(),
+            ));
+        }
+        *guard = Some(state.to_vec());
         Ok(())
     }
 }
@@ -182,12 +202,16 @@ impl SelfIdentityStateStore for MemorySelfIdentityStateStore {
 /// 文件状态存储；写入使用 0600 原子写。
 pub struct FileSelfIdentityStateStore {
     path: PathBuf,
+    lock: StdMutex<()>,
 }
 
 impl FileSelfIdentityStateStore {
     /// 在指定路径创建状态文件存储。
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            lock: StdMutex::new(()),
+        }
     }
 
     /// 返回状态文件路径。
@@ -209,7 +233,43 @@ impl SelfIdentityStateStore for FileSelfIdentityStateStore {
         }
     }
 
-    async fn save(&self, state: &[u8]) -> Result<(), DidSdkError> {
+    async fn save(&self, expected_revision: u64, state: &[u8]) -> Result<(), DidSdkError> {
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lock_path = self.path.with_file_name(format!(
+            "{}.lock",
+            self.path.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        let _os_lock = crate::keyvault_core::fsutil::acquire_lock(
+            &lock_path,
+            crate::keyvault_core::fsutil::LockMode::Exclusive,
+        )
+        .map_err(|error| {
+            DidSdkError::BackendUnavailable(format!(
+                "lock self identity state {}: {error}",
+                self.path.display()
+            ))
+        })?;
+        let current = match std::fs::read(&self.path) {
+            Ok(bytes) => state_revision(&bytes)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => {
+                return Err(DidSdkError::BackendUnavailable(format!(
+                    "read self identity state {}: {error}",
+                    self.path.display()
+                )));
+            }
+        };
+        if current != expected_revision {
+            return Err(DidSdkError::SelfIdentityStateConflict);
+        }
+        if state_revision(state)? != expected_revision + 1 {
+            return Err(DidSdkError::InvalidArgument(
+                "self identity state revision must increment by one".into(),
+            ));
+        }
         crate::storage::atomic_write(&self.path, state).map_err(|error| {
             DidSdkError::BackendUnavailable(format!(
                 "write self identity state {}: {error}",
@@ -225,6 +285,8 @@ struct ManagerState {
     history: HashMap<String, Vec<SelfIdentity>>,
     #[serde(default)]
     lineages: HashMap<String, String>,
+    #[serde(default)]
+    revision: u64,
 }
 
 /// 本地自我身份生命周期管理器。
@@ -236,6 +298,7 @@ pub struct SelfIdentityManager {
     provider: Option<Arc<dyn SelfIdentityBindingProvider>>,
     store: Arc<dyn SelfIdentityStateStore>,
     state: StdRwLock<ManagerState>,
+    last_refresh: StdRwLock<Option<Instant>>,
     mutations: AsyncMutex<()>,
 }
 
@@ -253,6 +316,7 @@ impl SelfIdentityManager {
             provider,
             store,
             state: StdRwLock::new(ManagerState::default()),
+            last_refresh: StdRwLock::new(None),
             mutations: AsyncMutex::new(()),
         };
         if let Some(bytes) = manager.store.load().await? {
@@ -264,7 +328,7 @@ impl SelfIdentityManager {
                 .state
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
-            manager.refresh_from_vault().await?;
+            manager.refresh_from_vault_always().await?;
         }
         Ok(manager)
     }
@@ -283,7 +347,14 @@ impl SelfIdentityManager {
             .generate(self.namespace, KeyAlgorithm::Ed25519)
             .await
             .map_err(map_vault_err)?;
-        let did = self.did_for_key(&key_id).await?;
+        let cleanup_key = key_id.clone();
+        let did = match self.did_for_key(&key_id).await {
+            Ok(did) => did,
+            Err(error) => {
+                let _ = self.vault.delete(&cleanup_key).await;
+                return Err(error);
+            }
+        };
         let now = now_unix();
         let identity = SelfIdentity {
             self_id: did.clone(),
@@ -300,7 +371,10 @@ impl SelfIdentityManager {
         state
             .identities
             .insert(identity.self_id.clone(), identity.clone());
-        self.commit_state(state).await?;
+        if let Err(error) = self.commit_state(state).await {
+            let _ = self.vault.delete(&cleanup_key).await;
+            return Err(error);
+        }
         Ok(identity)
     }
 
@@ -356,7 +430,14 @@ impl SelfIdentityManager {
             .generate(self.namespace, KeyAlgorithm::Ed25519)
             .await
             .map_err(map_vault_err)?;
-        let did = self.did_for_key(&key_id).await?;
+        let cleanup_key = key_id.clone();
+        let did = match self.did_for_key(&key_id).await {
+            Ok(did) => did,
+            Err(error) => {
+                let _ = self.vault.delete(&cleanup_key).await;
+                return Err(error);
+            }
+        };
         let now = now_unix();
         let mut previous = previous;
         previous.state = SelfIdentityState::Inactive;
@@ -368,7 +449,7 @@ impl SelfIdentityManager {
             key_id,
             label: previous.label.clone(),
             state: SelfIdentityState::Active,
-            created_at: previous.created_at,
+            created_at: now,
             updated_at: now,
         };
 
@@ -381,7 +462,10 @@ impl SelfIdentityManager {
         state.lineages.insert(did.clone(), lineage.clone());
         state.lineages.insert(self_id.to_string(), lineage);
         state.identities.insert(did.clone(), next.clone());
-        self.commit_state(state).await?;
+        if let Err(error) = self.commit_state(state).await {
+            let _ = self.vault.delete(&cleanup_key).await;
+            return Err(error);
+        }
         Ok(next)
     }
 
@@ -477,7 +561,7 @@ impl SelfIdentityManager {
     pub async fn import_existing_keys(&self) -> Result<Vec<SelfIdentity>, DidSdkError> {
         let _guard = self.mutations.lock().await;
         let mut state = self.reconciled_state_locked().await?;
-        let known: HashSet<String> = state
+        let mut known: HashSet<String> = state
             .identities
             .values()
             .map(|identity| identity.key_id.0.clone())
@@ -488,7 +572,7 @@ impl SelfIdentityManager {
                     .flat_map(|history| history.iter().map(|entry| entry.key_id.0.clone())),
             )
             .collect();
-        let known_dids: HashSet<String> = state
+        let mut known_dids: HashSet<String> = state
             .identities
             .values()
             .map(|identity| identity.active_did.clone())
@@ -511,7 +595,8 @@ impl SelfIdentityManager {
             }
             let did = match self.did_for_key(&key_id).await {
                 Ok(did) => did,
-                Err(_) => continue,
+                Err(DidSdkError::UnsupportedDidMethod(_)) => continue,
+                Err(error) => return Err(error),
             };
             if known_dids.contains(&did) {
                 continue;
@@ -532,6 +617,8 @@ impl SelfIdentityManager {
             state
                 .identities
                 .insert(identity.self_id.clone(), identity.clone());
+            known.insert(identity.key_id.0.clone());
+            known_dids.insert(identity.active_did.clone());
             imported.push(identity);
         }
         if !imported.is_empty() {
@@ -553,12 +640,37 @@ impl SelfIdentityManager {
 
     /// 恢复 manager 的本地状态；恢复前逐条校验 KeyVault 绑定。
     pub async fn restore(&self, backup: &[u8]) -> Result<(), DidSdkError> {
+        let _guard = self.mutations.lock().await;
+        self.reloaded_state_locked().await?;
         let state: ManagerState = serde_json::from_slice(backup)
             .map_err(|error| DidSdkError::InvalidArgument(format!("backup decode: {error}")))?;
         self.validate_state_structure(&state)?;
         self.validate_state_bindings(&state).await?;
-        let _guard = self.mutations.lock().await;
-        self.commit_state(state).await
+        let current = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        for identity in current
+            .identities
+            .values()
+            .chain(current.history.values().flatten())
+            .filter(|identity| identity.state == SelfIdentityState::Revoked)
+        {
+            let revoked_in_backup = find_identity(&state, &identity.self_id)
+                .is_some_and(|restored| restored.state == SelfIdentityState::Revoked);
+            if !revoked_in_backup {
+                return Err(DidSdkError::InvalidArgument(
+                    "backup would revive a revoked self identity".into(),
+                ));
+            }
+        }
+        self.commit_state(state).await?;
+        *self
+            .last_refresh
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
+        Ok(())
     }
 
     /// 用 provider 获取 binding 视图。
@@ -597,21 +709,79 @@ impl SelfIdentityManager {
         }
     }
 
+    /// 强制重新校验 KeyVault 与所有已记录身份；不受读 TTL 影响。
+    pub async fn refresh(&self) -> Result<(), DidSdkError> {
+        self.refresh_from_vault_always().await
+    }
+
+    fn refresh_is_fresh(&self) -> bool {
+        self.last_refresh
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some_and(|last| last.elapsed() < REFRESH_INTERVAL)
+    }
+
     async fn refresh_from_vault(&self) -> Result<(), DidSdkError> {
+        if self.refresh_is_fresh() {
+            return Ok(());
+        }
+        self.refresh_from_vault_always().await
+    }
+
+    async fn refresh_from_vault_always(&self) -> Result<(), DidSdkError> {
         let _guard = self.mutations.lock().await;
         self.reconciled_state_locked().await.map(|_| ())
     }
 
-    async fn reconciled_state_locked(&self) -> Result<ManagerState, DidSdkError> {
-        let current = self
+    async fn reloaded_state_locked(&self) -> Result<ManagerState, DidSdkError> {
+        let in_memory = self
             .state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        match self.store.load().await? {
+            Some(bytes) => {
+                let stored: ManagerState = serde_json::from_slice(&bytes).map_err(|error| {
+                    DidSdkError::InvalidArgument(format!("decode self identity state: {error}"))
+                })?;
+                if stored.revision < in_memory.revision {
+                    return Err(DidSdkError::SelfIdentityStateConflict);
+                }
+                if stored.revision > in_memory.revision {
+                    self.validate_state_structure(&stored)?;
+                    *self
+                        .state
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = stored.clone();
+                    Ok(stored)
+                } else {
+                    Ok(in_memory)
+                }
+            }
+            None => {
+                if !in_memory.identities.is_empty()
+                    || !in_memory.history.is_empty()
+                    || !in_memory.lineages.is_empty()
+                {
+                    return Err(DidSdkError::BackendUnavailable(
+                        "self identity state file disappeared".into(),
+                    ));
+                }
+                Ok(in_memory)
+            }
+        }
+    }
+
+    async fn reconciled_state_locked(&self) -> Result<ManagerState, DidSdkError> {
+        let current = self.reloaded_state_locked().await?;
         let next = self.reconcile_state(current.clone()).await?;
         if next != current {
             self.commit_state(next.clone()).await?;
         }
+        *self
+            .last_refresh
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
         Ok(next)
     }
 
@@ -775,6 +945,30 @@ impl SelfIdentityManager {
                     ));
                 }
             }
+            if !current_lineages.contains(lineage) {
+                return Err(DidSdkError::InvalidArgument(
+                    "history lineage has no current identity".into(),
+                ));
+            }
+        }
+        for self_id in &seen {
+            let Some(lineage) = state.lineages.get(self_id) else {
+                return Err(DidSdkError::InvalidArgument(
+                    "missing lineage mapping".into(),
+                ));
+            };
+            if state.lineages.get(lineage) != Some(lineage) || !seen.contains(lineage) {
+                return Err(DidSdkError::InvalidArgument(
+                    "lineage mapping must be rooted at a recorded self identity".into(),
+                ));
+            }
+        }
+        for self_id in state.lineages.keys() {
+            if !seen.contains(self_id) {
+                return Err(DidSdkError::InvalidArgument(
+                    "lineage mapping references an unreachable self identity".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -807,10 +1001,16 @@ impl SelfIdentityManager {
         Ok(())
     }
 
-    async fn commit_state(&self, state: ManagerState) -> Result<(), DidSdkError> {
+    async fn commit_state(&self, mut state: ManagerState) -> Result<(), DidSdkError> {
+        let expected_revision = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .revision;
+        state.revision = expected_revision + 1;
         let bytes = serde_json::to_vec(&state)
             .map_err(|error| DidSdkError::InvalidArgument(format!("encode state: {error}")))?;
-        self.store.save(&bytes).await?;
+        self.store.save(expected_revision, &bytes).await?;
         *self
             .state
             .write()
@@ -834,9 +1034,31 @@ fn current_for_lineage<'a>(state: &'a ManagerState, lineage: &str) -> Option<&'a
         .find(|identity| lineage_for(state, &identity.self_id) == lineage)
 }
 
+fn find_identity<'a>(state: &'a ManagerState, self_id: &str) -> Option<&'a SelfIdentity> {
+    state.identities.get(self_id).or_else(|| {
+        state
+            .history
+            .values()
+            .flatten()
+            .find(|identity| identity.self_id == self_id)
+    })
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
+}
+
+fn state_revision(bytes: &[u8]) -> Result<u64, DidSdkError> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| {
+        DidSdkError::InvalidArgument(format!("decode self identity state revision: {error}"))
+    })?;
+    match value.get("revision") {
+        Some(revision) => revision.as_u64().ok_or_else(|| {
+            DidSdkError::InvalidArgument("self identity state revision must be a u64".into())
+        }),
+        None => Ok(0),
+    }
 }

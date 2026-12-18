@@ -5,7 +5,10 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use crate::keyvault_core::KeyVaultError;
 
 use crate::DidSdkError;
-use crate::server_request::{RequestHandler, approve_authorization, approve_signature, approve_vp};
+use crate::server_request::{
+    AuthorizationRequest, RequestHandler, SignatureRequest, VcIssueRequest, VpRequest,
+    approve_authorization, approve_signature, approve_vp,
+};
 use crate::vc::VcStore;
 
 pub(crate) struct SdkCore {
@@ -41,54 +44,39 @@ impl SdkCore {
 
     pub(crate) async fn confirm_challenge(
         &self,
-        challenge: &str,
-        requestor: &str,
+        request: &SignatureRequest<'_>,
     ) -> Result<(), DidSdkError> {
         match self.current_handler() {
-            Some(handler) => approve_signature(handler.on_challenge(challenge, requestor).await?),
+            Some(handler) => approve_signature(handler.on_challenge(request).await?),
             None => Err(DidSdkError::ConfirmationUnavailable),
         }
     }
 
-    pub(crate) async fn confirm_vp(
-        &self,
-        credential_types: &[String],
-        challenge: &str,
-    ) -> Result<(), DidSdkError> {
+    pub(crate) async fn confirm_vp(&self, request: &VpRequest<'_>) -> Result<(), DidSdkError> {
         match self.current_handler() {
-            Some(handler) => approve_vp(handler.on_vp_request(credential_types, challenge).await?),
+            Some(handler) => approve_vp(handler.on_vp_request(request).await?),
             None => Err(DidSdkError::ConfirmationUnavailable),
         }
     }
 
     pub(crate) async fn confirm_authorization(
         &self,
-        fields: &[String],
-        purpose: &str,
-        requestor: &str,
+        request: &AuthorizationRequest<'_>,
     ) -> Result<(), DidSdkError> {
         match self.current_handler() {
-            Some(handler) => approve_authorization(
-                handler
-                    .on_authorization_request(fields, purpose, requestor)
-                    .await?,
-            ),
+            Some(handler) => {
+                approve_authorization(handler.on_authorization_request(request).await?)
+            }
             None => Err(DidSdkError::ConfirmationUnavailable),
         }
     }
 
     pub(crate) async fn confirm_vc_issue(
         &self,
-        issuer: &str,
-        credential_types: &[String],
-        credential_subject: &serde_json::Value,
+        request: &VcIssueRequest<'_>,
     ) -> Result<(), DidSdkError> {
         match self.current_handler() {
-            Some(handler) => approve_authorization(
-                handler
-                    .on_vc_issue(issuer, credential_types, credential_subject)
-                    .await?,
-            ),
+            Some(handler) => approve_authorization(handler.on_vc_issue(request).await?),
             None => Err(DidSdkError::ConfirmationUnavailable),
         }
     }

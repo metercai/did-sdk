@@ -100,13 +100,36 @@ fn validate_peer1_document(did: &str, document: &DidDocument) -> Result<(), DidS
     if numalgo != 1 {
         return Ok(());
     }
-    let multibase = document
-        .verification_method
-        .first()
-        .and_then(|method| method.public_key_multibase.as_deref())
-        .ok_or_else(|| {
-            DidSdkError::DidResolutionFailed("did:peer:1 document has no public key".into())
-        })?;
+    let method_id = format!("{did}#key-1");
+    if document.id != did
+        || !document.also_known_as.is_empty()
+        || !document.service.is_empty()
+        || document.verification_method.len() != 1
+        || document.authentication.len() != 1
+        || document.authentication[0] != method_id
+        || document.assertion_method.len() != 1
+        || document.assertion_method[0] != method_id
+    {
+        return Err(DidSdkError::DidResolutionFailed(
+            "did:peer:1 retained document must be the canonical single-key document".into(),
+        ));
+    }
+    let method = &document.verification_method[0];
+    if method.id != method_id
+        || method.controller != did
+        || !matches!(
+            method.type_.as_str(),
+            "Ed25519VerificationKey2020" | "Ed25519VerificationKey2018"
+        )
+        || method.public_key_jwk.is_some()
+    {
+        return Err(DidSdkError::DidResolutionFailed(
+            "did:peer:1 retained document has an invalid verification method".into(),
+        ));
+    }
+    let multibase = method.public_key_multibase.as_deref().ok_or_else(|| {
+        DidSdkError::DidResolutionFailed("did:peer:1 document has no public key".into())
+    })?;
     let expected = multibase::encode(Base::Base58Btc, blake2b256(&peer1_generator(multibase)));
     if expected != encoded {
         return Err(DidSdkError::DidResolutionFailed(

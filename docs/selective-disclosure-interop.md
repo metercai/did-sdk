@@ -121,7 +121,12 @@ it through `did_sdk::keyvault_core`.
 
 ---
 
-## 5. Verification Order
+## 5. Verification Order and Shared Grouping
+
+Before proof or disclosure processing, `verify_vp` rejects a VP with more than 256 credentials,
+more than 8,192 disclosures, or a serialized JSON size above 16 MiB (16,777,216 bytes), and returns
+`InvalidArgument`. These bounds are enforced by verification; the VP builders do not apply them.
+The holder and each presented VC must still verify within those bounds.
 
 1. `challenge` equals the expected value;
 2. the holder DID resolves and the holder proof verifies over `vp_sd_v1` (or `vp_v1` when
@@ -129,13 +134,31 @@ it through `did_sdk::keyvault_core`.
 3. each VC verifies, including its issuer proof, dates, and selective-disclosure structure: an
    `_sd` array requires `_sd_alg = "sha-256-v2"`, and an unsupported or missing `_sd_alg` is
    rejected (`sd_alg_unsupported`);
-4. every disclosure hash matches the `_sd` set of exactly one presented VC;
+4. every disclosure hash must match the `_sd` set of exactly one presented VC under the grouping
+   rule below;
 5. a disclosure hash matching no VC is `disclosure_hash_mismatch`, and one matching more than one
    VC is `disclosure_ambiguous`;
 6. a duplicate name within the matched VC is rejected (`disclosure_duplicate`), while the same
    attribute name may be disclosed from different VCs when its hash resolves to each VC
    independently;
-7. anchor / revocation checks are performed by `chain-sdk` separately; `did-sdk` performs none.
+7. a disclosure name that also appears as a top-level plaintext property of the matched VC's
+   `credentialSubject` is rejected with `InvalidArgument`; this is not a `disclosure_*` code;
+8. anchor / revocation checks are performed by `chain-sdk` separately; `did-sdk` performs none.
+
+**Shared grouping rule.** `build_vp_selective` and `verify_vp` invoke the same grouping routine.
+The builder runs it before requesting confirmation and signing, so it does not produce a VP that
+the verifier rejects for disclosure attribution. For each disclosure:
+
+- its recomputed hash must appear in exactly one presented VC's `_sd` set (matching more than one
+  is `disclosure_ambiguous`, matching none is `disclosure_hash_mismatch`);
+- a repeated name within that VC is `disclosure_duplicate`;
+- a disclosure name present in plaintext at the top level of that VC's `credentialSubject` is
+  rejected with `InvalidArgument`.
+
+The same name may be disclosed from different VCs when each disclosure's hash resolves to its own
+VC. Repeating the same stored VC in a selective request can make identical `_sd` hashes match
+multiple credential slots and is therefore rejected as ambiguous when a disclosure is being
+attributed.
 
 `did-sdk` returns matched disclosures per VC in `credential_disclosures`, aligned with the
 `credentials` result array. A disclosure hash that matches no VC is `disclosure_hash_mismatch`; a
@@ -156,6 +179,10 @@ acceptance.
 | `disclosure_ambiguous` | recomputed hash matches more than one presented VC |
 | `disclosure_missing` | requested/required disclosure is absent |
 | `sd_alg_unsupported` | `_sd_alg` is missing or not `sha-256-v2` |
+
+Plaintext/disclosure name overlap is rejected by the shared grouping rule as `InvalidArgument`
+rather than a disclosure-named code. A missing or unsupported `_sd_alg` is reported as
+`sd_alg_unsupported`.
 
 ---
 

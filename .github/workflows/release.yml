@@ -12,27 +12,30 @@ on:
         default: "v0.5.0"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   verify:
     name: release preflight
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
-      - uses: dtolnay/rust-toolchain@1.88.0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b0370f15e7a32973a9170f1a645263f87c5f1d19
         with:
           components: rustfmt, clippy
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22
       - name: Check tag and package versions
-        run: bash scripts/check-release-version.sh "${{ github.event.inputs.tag || github.ref_name }}"
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: bash scripts/check-release-version.sh "$RELEASE_TAG"
       - name: Rust tests and lint
         run: |
           cargo test --locked --workspace --exclude did-sdk-python --exclude did-sdk-node
@@ -50,31 +53,32 @@ jobs:
         target:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
-            maturin_args: --release --out dist -i python3.12
+            maturin_args: --release --locked --out dist -i python3.12
           - target: aarch64-unknown-linux-musl
             os: ubuntu-latest
-            maturin_args: --release --out dist -i python3.12
+            maturin_args: --release --locked --out dist -i python3.12
           - target: aarch64-apple-darwin
             os: macos-15
-            maturin_args: --release --out dist
+            maturin_args: --release --locked --out dist
           - target: x86_64-pc-windows-msvc
             os: windows-latest
-            maturin_args: --release --out dist
+            maturin_args: --release --locked --out dist
     runs-on: ${{ matrix.target.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
-      - uses: actions/setup-python@v5
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: "3.12"
-      - uses: messense/maturin-action@v1
+      - uses: messense/maturin-action@423a6347767a8b16e65c2a7a7042e4a921528da8
         with:
           target: ${{ matrix.target.target }}
           working-directory: bindings/python
           args: ${{ matrix.target.maturin_args }}
           manylinux: auto
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: py-${{ matrix.target.target }}
           path: bindings/python/dist/*.whl
@@ -95,15 +99,16 @@ jobs:
             os: windows-latest
     runs-on: ${{ matrix.target.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
-      - uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22
       - name: Install zig (musl cross)
         if: contains(matrix.target.target, 'musl')
-        uses: goto-bus-stop/setup-zig@v2
+        uses: goto-bus-stop/setup-zig@abea47f85e598557f500fa1fd2ab7464fcb39406
         with:
           version: 0.13.0
       - run: cd bindings/node && npm ci
@@ -115,7 +120,7 @@ jobs:
           else
             cd bindings/node && npx napi build --platform --release --cargo-flags=--locked --target ${{ matrix.target.target }}
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: node-${{ matrix.target.target }}
           path: bindings/node/*.node
@@ -136,18 +141,19 @@ jobs:
             os: windows-latest
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
-      - uses: dtolnay/rust-toolchain@1.88.0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b0370f15e7a32973a9170f1a645263f87c5f1d19
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a
         with:
           key: release-${{ matrix.target }}
       - name: Install zig
         if: contains(matrix.target, 'musl')
-        uses: goto-bus-stop/setup-zig@v2
+        uses: goto-bus-stop/setup-zig@abea47f85e598557f500fa1fd2ab7464fcb39406
         with:
           version: 0.13.0
       - name: Install zigbuild
@@ -177,7 +183,7 @@ jobs:
           file "$BIN"
           file "$BIN" | grep -qE 'statically linked|static-pie linked'
           ldd "$BIN" 2>&1 | grep -E 'not a dynamic executable|not found' || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: rust-${{ matrix.target }}
           path: release-bin/*
@@ -186,24 +192,27 @@ jobs:
     name: GitHub Release
     needs: [verify, python, node, rust]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
-      - uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: py-*
           merge-multiple: true
           path: release/python
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: node-*
           merge-multiple: true
           path: release/node
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: rust-*
           merge-multiple: true
@@ -245,7 +254,7 @@ jobs:
           test "$(find release/rust -type f | wc -l)" -eq 4
           ls release/python release/npm release/rust
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
         with:
           name: did-sdk ${{ github.event.inputs.tag || github.ref_name }}
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}

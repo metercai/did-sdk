@@ -4,7 +4,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
@@ -13,8 +13,6 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// 密码文件最大允许长度，避免读取任意大小的文件。
 const MAX_PASSWORD_FILE_BYTES: u64 = 64 * 1024;
-/// 索引锁的 stale 判定时间；锁只在重载/保存索引期间短暂持有。
-const LOCK_STALE_AFTER: Duration = Duration::from_secs(10);
 /// 等待索引锁的总超时。
 const LOCK_TIMEOUT: Duration = Duration::from_secs(15);
 /// 索引锁重试间隔。
@@ -93,103 +91,120 @@ pub(crate) fn create_private_file(path: &Path, bytes: &[u8]) -> io::Result<bool>
     }
 }
 
-/// 进程间索引锁。使用 `create_new` 原子创建锁文件，配合 stale 超时清理。
-///
-/// 锁文件内容包含创建者 token；Drop 时只有内容仍匹配才删除，避免误删
-/// 已被其他进程判定为 stale 并重新创建的锁。
-pub(crate) struct FileLock {
-    path: PathBuf,
-    token: String,
+/// 锁模式。Unix 下映射到 `flock` 的共享/排他锁；Windows 下
+/// `share_mode(0)` 只有排他语义，因此 Shared 在 Windows 也会独占。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LockMode {
+    /// 读锁：允许其他读者并发，阻止写者。
+    Shared,
+    /// 写锁：阻止其他读者和写者。
+    Exclusive,
 }
 
+/// 进程间索引锁。锁由 OS 内核持有，进程退出或文件句柄关闭时自动释放。
+pub(crate) struct FileLock {
+    _file: File,
+    #[cfg(not(any(unix, windows)))]
+    _path: std::path::PathBuf,
+}
+
+#[cfg(not(any(unix, windows)))]
 impl Drop for FileLock {
     fn drop(&mut self) {
-        if let Ok(contents) = fs::read_to_string(&self.path) {
-            if contents == self.token {
-                let _ = fs::remove_file(&self.path);
-            }
-        }
+        let _ = fs::remove_file(&self._path);
     }
 }
 
-/// 获取 `path` 对应的锁文件。
-pub(crate) fn acquire_lock(path: &Path) -> io::Result<FileLock> {
+/// 获取 `path` 对应的 OS advisory lock，超时后返回 `TimedOut`。
+pub(crate) fn acquire_lock(path: &Path, mode: LockMode) -> io::Result<FileLock> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let token = format!(
-        "{}:{}:{}",
-        std::process::id(),
-        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
-        now_unix()
-    );
     let deadline = Instant::now() + LOCK_TIMEOUT;
     loop {
-        match open_private(path, true) {
-            Ok(mut file) => {
-                if let Err(error) = file.write_all(token.as_bytes()) {
-                    drop(file);
-                    let _ = fs::remove_file(path);
-                    return Err(error);
-                }
-                if let Err(error) = file.sync_all() {
-                    drop(file);
-                    let _ = fs::remove_file(path);
-                    return Err(error);
-                }
-                return Ok(FileLock {
-                    path: path.to_path_buf(),
-                    token,
-                });
+        if let Some(lock) = try_acquire(path, mode)? {
+            return Ok(lock);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for keystore index lock",
+            ));
+        }
+        std::thread::sleep(LOCK_RETRY_INTERVAL);
+    }
+}
+
+#[cfg(unix)]
+fn open_lock_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(unix)]
+fn try_acquire(path: &Path, mode: LockMode) -> io::Result<Option<FileLock>> {
+    let file = open_lock_file(path)?;
+    let operation = match mode {
+        LockMode::Shared => rustix::fs::FlockOperation::NonBlockingLockShared,
+        LockMode::Exclusive => rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    };
+    match rustix::fs::flock(&file, operation) {
+        Ok(()) => Ok(Some(FileLock { _file: file })),
+        Err(error) => {
+            let error: io::Error = error.into();
+            if error.kind() == io::ErrorKind::WouldBlock {
+                Ok(None)
+            } else {
+                Err(error)
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if remove_stale_lock(path) {
-                    continue;
-                }
-                if Instant::now() >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "timed out waiting for keystore index lock",
-                    ));
-                }
-                std::thread::sleep(LOCK_RETRY_INTERVAL);
-            }
-            Err(error) => return Err(error),
         }
     }
 }
 
-fn remove_stale_lock(path: &Path) -> bool {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(_) => return false,
-    };
-    let modified = match metadata.modified() {
-        Ok(modified) => modified,
-        Err(_) => return false,
-    };
-    let Ok(age) = SystemTime::now().duration_since(modified) else {
-        return false;
-    };
-    if age < LOCK_STALE_AFTER {
-        return false;
-    }
-    // 删除前再次确认仍是同一个 stale 文件，尽量缩小误删竞争窗口。
-    let before = fs::read(path).ok();
-    let still_stale = fs::symlink_metadata(path)
-        .ok()
-        .and_then(|metadata| metadata.modified().ok())
-        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-        .is_some_and(|age| age >= LOCK_STALE_AFTER);
-    if !still_stale {
-        return false;
-    }
-    if let Some(before) = before {
-        if fs::read(path).ok().as_ref() != Some(&before) {
-            return false;
+#[cfg(windows)]
+fn try_acquire(path: &Path, _mode: LockMode) -> io::Result<Option<FileLock>> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0);
+    match options.open(path) {
+        Ok(file) => Ok(Some(FileLock { _file: file })),
+        Err(error)
+            if error.raw_os_error() == Some(32)
+                || matches!(
+                    error.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::WouldBlock
+                ) =>
+        {
+            Ok(None)
         }
+        Err(error) => Err(error),
     }
-    fs::remove_file(path).is_ok()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn try_acquire(path: &Path, _mode: LockMode) -> io::Result<Option<FileLock>> {
+    // 其他平台没有 std 级 OS 文件锁；退化为 create_new 锁文件（不抢占）。
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(file) => Ok(Some(FileLock {
+            _file: file,
+            _path: path.to_path_buf(),
+        })),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// 读取文本文件并去掉行尾的 `\r` / `\n`。

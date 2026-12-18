@@ -15,7 +15,8 @@ use did_sdk::keyvault_core::{
     Signature,
 };
 use did_sdk::server_request::{
-    AuthorizationResponse, AutoConfirmHandler, RequestHandler, SignatureResponse, VpResponse,
+    AuthorizationRequest, AuthorizationResponse, AutoConfirmHandler, RequestHandler,
+    SignatureRequest, SignatureResponse, VcIssueRequest, VpRequest, VpResponse,
 };
 use did_sdk::{DidSdkConfig, DidSdkError, SigningContext, build_did_sdk, build_did_sdk_with_vault};
 use secrecy::SecretString;
@@ -90,8 +91,7 @@ struct RejectingHandler;
 impl RequestHandler for RejectingHandler {
     async fn on_challenge(
         &self,
-        _challenge: &str,
-        _requestor: &str,
+        _request: &SignatureRequest<'_>,
     ) -> Result<SignatureResponse, DidSdkError> {
         Ok(SignatureResponse {
             approved: false,
@@ -99,11 +99,7 @@ impl RequestHandler for RejectingHandler {
         })
     }
 
-    async fn on_vp_request(
-        &self,
-        _credential_types: &[String],
-        _challenge: &str,
-    ) -> Result<VpResponse, DidSdkError> {
+    async fn on_vp_request(&self, _request: &VpRequest<'_>) -> Result<VpResponse, DidSdkError> {
         Ok(VpResponse {
             approved: false,
             reason: Some("rejected".into()),
@@ -112,9 +108,7 @@ impl RequestHandler for RejectingHandler {
 
     async fn on_authorization_request(
         &self,
-        _fields: &[String],
-        _purpose: &str,
-        _requestor: &str,
+        _request: &AuthorizationRequest<'_>,
     ) -> Result<AuthorizationResponse, DidSdkError> {
         Ok(AuthorizationResponse {
             approved: false,
@@ -124,9 +118,7 @@ impl RequestHandler for RejectingHandler {
 
     async fn on_vc_issue(
         &self,
-        _issuer: &str,
-        _credential_types: &[String],
-        _credential_subject: &serde_json::Value,
+        _request: &VcIssueRequest<'_>,
     ) -> Result<AuthorizationResponse, DidSdkError> {
         Ok(AuthorizationResponse {
             approved: false,

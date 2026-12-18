@@ -681,7 +681,7 @@ async fn concurrent_file_keystore_generations_all_persist() {
 }
 
 #[tokio::test]
-async fn stale_index_lock_is_recovered() {
+async fn orphan_index_lock_file_does_not_block() {
     use std::io::Write as _;
 
     let dir = tempfile::tempdir().unwrap();
@@ -699,9 +699,206 @@ async fn stale_index_lock_is_recovered() {
         .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
         .await
         .unwrap();
-    assert!(!lock_path.exists());
     let reopened = FileKeystore::new(path, password).unwrap();
     assert_eq!(reopened.list_keys(None).await.unwrap(), vec![key]);
+}
+
+#[tokio::test]
+async fn cross_instance_generate_is_visible_to_other_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys");
+    let password = SecretString::from("password".to_string());
+    let reader = FileKeystore::new(path.clone(), password.clone()).unwrap();
+    let writer = FileKeystore::new(path, password).unwrap();
+
+    let client_key = writer
+        .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    assert_eq!(
+        reader.list_keys(None).await.unwrap(),
+        vec![client_key.clone()]
+    );
+    reader.load(&client_key).await.unwrap();
+    assert!(
+        !reader
+            .sign(&client_key, b"payload")
+            .await
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    assert!(matches!(
+        reader.public_key(&client_key).await.unwrap(),
+        did_sdk::keyvault_core::PublicKey::Ed25519(_)
+    ));
+    reader
+        .sign_checked(
+            &client_key,
+            b"checked",
+            KeyNamespace::ClientDid,
+            KeyAlgorithm::Ed25519,
+        )
+        .await
+        .unwrap();
+
+    let service_key = writer
+        .generate(KeyNamespace::ServiceDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    assert_eq!(
+        reader
+            .derive_key(
+                &service_key,
+                KeyNamespace::ServiceDid,
+                b"AIMail:advanced:db:v1",
+                32
+            )
+            .await
+            .unwrap()
+            .len(),
+        32
+    );
+}
+
+#[tokio::test]
+async fn cross_instance_delete_invalidates_cached_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys");
+    let password = SecretString::from("password".to_string());
+    let reader = FileKeystore::new(path.clone(), password.clone()).unwrap();
+    let writer = FileKeystore::new(path, password).unwrap();
+
+    let client_key = reader
+        .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    reader.sign(&client_key, b"warm cache").await.unwrap();
+    writer.delete(&client_key).await.unwrap();
+    assert!(matches!(
+        reader.sign(&client_key, b"after delete").await,
+        Err(KeyVaultError::KeyNotFound(_))
+    ));
+    assert!(matches!(
+        reader.public_key(&client_key).await,
+        Err(KeyVaultError::KeyNotFound(_))
+    ));
+    assert!(matches!(
+        reader.load(&client_key).await,
+        Err(KeyVaultError::KeyNotFound(_))
+    ));
+    assert!(reader.list_keys(None).await.unwrap().is_empty());
+
+    let service_key = reader
+        .generate(KeyNamespace::ServiceDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    reader
+        .derive_key(
+            &service_key,
+            KeyNamespace::ServiceDid,
+            b"AIMail:advanced:db:v1",
+            32,
+        )
+        .await
+        .unwrap();
+    writer.delete(&service_key).await.unwrap();
+    assert!(matches!(
+        reader
+            .derive_key(
+                &service_key,
+                KeyNamespace::ServiceDid,
+                b"AIMail:advanced:db:v1",
+                32
+            )
+            .await,
+        Err(KeyVaultError::KeyNotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn same_instance_delete_invalidates_cached_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys");
+    let password = SecretString::from("password".to_string());
+    let vault = FileKeystore::new(path, password).unwrap();
+    let key = vault
+        .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    vault.sign(&key, b"warm cache").await.unwrap();
+    vault.delete(&key).await.unwrap();
+    assert!(matches!(
+        vault.sign(&key, b"after delete").await,
+        Err(KeyVaultError::KeyNotFound(_))
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn os_lock_blocks_mutation_until_released() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys");
+    let password = SecretString::from("password".to_string());
+    let vault = FileKeystore::new(path.clone(), password.clone()).unwrap();
+    let lock_path = path.join(".index.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .unwrap();
+    rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::LockExclusive).unwrap();
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let result =
+            runtime.block_on(vault.generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519));
+        sender.send(result).unwrap();
+    });
+    assert!(
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .is_err(),
+        "generate must wait while another process holds the OS lock"
+    );
+    rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::Unlock).unwrap();
+    let key = receiver
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    handle.join().unwrap();
+    let reopened = FileKeystore::new(path, password).unwrap();
+    assert_eq!(reopened.list_keys(None).await.unwrap(), vec![key]);
+}
+
+#[test]
+fn file_keystore_rejects_empty_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys");
+    assert!(matches!(
+        FileKeystore::new(path, SecretString::from(String::new())),
+        Err(KeyVaultError::InvalidPassword)
+    ));
+}
+
+#[test]
+fn file_keystore_keeps_index_format_error_with_empty_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys");
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(path.join("index.json"), b"{ not json").unwrap();
+    assert!(matches!(
+        FileKeystore::new(path, SecretString::from(String::new())),
+        Err(KeyVaultError::InvalidKeyFormat(_))
+    ));
 }
 
 #[cfg(unix)]

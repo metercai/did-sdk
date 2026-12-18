@@ -4,13 +4,15 @@
 
 面向 SDK / client 的 DID 基础 SDK：**DID methods + VC wallet + selective disclosure**。
 
-一个 `DidSdk` 类型，覆盖本地 DID/密钥、VC 签发与持有、选择性披露、VC/VP 校验，以及 Self
-Identity 进程身份自举。服务侧能力（如 `did:web`、参与方/发行方签名、服务侧 VC 组装、链访问）
-由上层 SDK 提供，不在本仓库范围内。
+一个 `DidSdk` 类型，覆盖本地 DID/密钥、VC 签发与持有、选择性披露和 VC/VP 校验；Rust API 还通过
+`SelfIdentityManager` 提供 Self Identity 进程身份自举。服务侧能力（如 `did:web`、参与方/发行方
+签名、服务侧 VC 组装、链访问）由上层 SDK 提供，不在本仓库范围内。
 
 ## 能力
 
 - **DID**：`did:key` / `did:peer` 生成、解析、签名、验签；非原生 DID 通过 `DidResolver` 扩展。
+- **did:peer POC**：`did:peer` 使用 SDK 的简化 POC 编码，不宣称兼容 DID Peer 标准；保留的
+  `did:peer:1` 文档必须是规范的单 key 文档，可通过 `register_did_document` 恢复。
 - **密钥与本地 DID**：`keyvault-core` 是内部模块，公开路径为 `did_sdk::keyvault_core`；宿主
   注入 `KeyVault`（内置 `FileKeystore` 仅 POC）；一 SDK 多 DID、显式 signer、已有 key 挂接。
 - **VC wallet**：自断言/选择性 VC 签发、加密存储、查询、移除、VP 构建。
@@ -18,9 +20,34 @@ Identity 进程身份自举。服务侧能力（如 `did:web`、参与方/发行
 - **Verification**：VC/VP 签名、过期时间、challenge、disclosure 校验。
 - **用户确认**：签名、VP、授权和 VC 签发请求都经过已安装的 `RequestHandler`；未安装时失败关闭。
 - **Self Identity**：进程身份自举，支持 generate / load / rotate / activate / revoke / history /
-  backup / restore 与持久化状态。
+  backup / restore 与带 revision 校验的持久化状态。该 API 仅在 **Rust** 中提供；Python 与 Node
+  绑定不暴露。
 
-## API 概览
+## 确认处理器
+
+Rust `RequestHandler` 回调接收结构化请求：
+
+- `on_challenge(&SignatureRequest)`：`signer_did`、`purpose`、`payload_summary`（由调用方提供、
+  不可信的展示摘要）、`message_digest`（BLAKE2b-256 小写十六进制）、`message_len`、`requestor`。
+- `on_vp_request(&VpRequest)`：`holder`、`challenge`、`domain`、`credential_types`、完整
+  `credentials` 与选中的 `disclosures`。
+- `on_authorization_request(&AuthorizationRequest)`：`fields`、`purpose`、`requestor` 与实际参与
+  签名的 `values`。
+- `on_vc_issue(&VcIssueRequest)`：`issuer`、`credential_types`、构建后的
+  `credential_subject`、原始 `claims` 与派生 `disclosures`。
+
+绑定回调接收带 `type`（`challenge`、`vp_request`、`authorization_request` 或 `vc_issue`）及对应
+请求字段的事件对象。Python 使用 snake_case 键（`signer_did`、`payload_summary`、
+`message_digest`、`message_len`、`credential_types`、`credential_subject`）；Node 使用
+camelCase 字段（`signerDid`、`payloadSummary`、`messageDigest`、`messageLen`、
+`credentialTypes`、`credentialSubject`）；Node 的 `messageLen` 是 JavaScript number，Python 的
+`message_len` 是整数。回调返回 `true`/`false` 或 `{approved, reason?}`。
+有效拒绝对应 `UserRejected`，未安装处理器对应 `ConfirmationUnavailable`。回调异常和非法返回值
+不是用户拒绝：Node 报 `SigningFailed`（操作失败关闭且不会终止进程，回调必须同步执行），Python
+抛出通用 `DidSdkError`。
+完整字段与错误规则见[契约](docs/DidSdk-Interface-Contract.md#25-user-request-handler)。
+
+## Rust API 概览
 
 ```rust
 let sdk = build_did_sdk(&cfg)?; // 或 build_did_sdk_with_vault(&cfg, host_vault)
@@ -47,8 +74,23 @@ let manager = SelfIdentityManager::open(
 let identity = manager.generate(Some("mail-service")).await?;
 ```
 
-`AutoConfirmHandler` 是显式的开发/测试策略；生产宿主应安装实现 `RequestHandler` 的策略 handler，
-并实现 `on_vc_issue`。
+`AutoConfirmHandler` 是显式的开发/测试策略；生产宿主应安装实现全部四个 `RequestHandler` 回调
+（包括 `on_vc_issue`）的策略 handler。
+
+## 绑定与 Rust-only 范围
+
+Python 与 Node 绑定暴露 DID、VC wallet、选择性披露、校验、授权与
+`register_did_document` / `registerDidDocument` API，以及 handler 回调。`SelfIdentityManager`、
+`SelfIdentityStateStore` 与 Self Identity 生命周期操作仅在 **Rust** 中提供，两个绑定均不可用。
+自定义宿主 `KeyVault` 与 `DidResolver` 注入同样是 Rust-only 的有限扩展子集；绑定使用内置
+keystore 选择和内置 DID 解析。
+
+Python 通过 `set_request_handler(callback)`、Node 通过 `setRequestHandler(callback)` 安装
+handler；Node 回调必须同步返回，安装 handler 不会阻止 Node 进程退出。Node 包的入口是
+`wrapper.js`；直接加载原生 `index.js` 会绕过 handler 与错误规范化，不属于受支持用法。未知的
+TOML 字段、未知 Python 构造参数覆盖和未知 Node 构造参数会被拒绝。Node 错误带稳定的
+`err.code`（包括构造器与静态辅助函数失败），Python 暴露具名异常子类。未提供签名上下文时，两个
+绑定都把签名 `purpose` 默认为 `"sign"`。
 
 ## 示例
 

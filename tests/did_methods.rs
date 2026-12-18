@@ -10,7 +10,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use did_sdk::keyvault_core::{KeyVault, MemoryKeystore};
-use did_sdk::{DidMethod, DidSdkConfig, PeerNumalgo, build_did_sdk, build_did_sdk_with_vault};
+use did_sdk::{
+    DidMethod, DidSdkConfig, DidSdkError, PeerNumalgo, Service, build_did_sdk,
+    build_did_sdk_with_vault,
+};
 use secrecy::SecretString;
 
 fn client_config(dir: &Path) -> DidSdkConfig {
@@ -114,4 +117,75 @@ async fn did_peer_one_generated_hash_validates() {
         did_sdk::did::resolve_peer(&did, &docs).is_err(),
         "did:peer:1 document hash must be validated on resolution"
     );
+}
+
+#[tokio::test]
+async fn did_peer_one_retained_document_must_be_the_canonical_single_key_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault: Arc<dyn KeyVault> = Arc::new(MemoryKeystore::new());
+    let sdk = build_did_sdk_with_vault(&client_config(dir.path()), vault.clone()).unwrap();
+    let did = sdk.generate_did_peer(PeerNumalgo::One).await.unwrap();
+    let document = sdk.resolve_did_peer(&did).unwrap();
+
+    // A fresh process can restore the untouched canonical document.
+    let reopened = build_did_sdk_with_vault(&client_config(dir.path()), vault).unwrap();
+    reopened.register_did_document(document.clone()).unwrap();
+    assert_eq!(reopened.resolve_did_peer(&did).unwrap(), document);
+
+    let mut extra_method = document.clone();
+    let mut extra = extra_method.verification_method[0].clone();
+    extra.id = format!("{did}#key-2");
+    extra_method.verification_method.push(extra);
+    assert!(matches!(
+        reopened.register_did_document(extra_method),
+        Err(DidSdkError::DidResolutionFailed(_))
+    ));
+
+    let mut with_alias = document.clone();
+    with_alias
+        .also_known_as
+        .push("https://example.com/alias".into());
+    assert!(matches!(
+        reopened.register_did_document(with_alias),
+        Err(DidSdkError::DidResolutionFailed(_))
+    ));
+
+    let mut with_service = document.clone();
+    with_service.service.push(Service {
+        id: format!("{did}#service-1"),
+        type_: "TestService".into(),
+        service_endpoint: serde_json::json!("https://example.com"),
+    });
+    assert!(matches!(
+        reopened.register_did_document(with_service),
+        Err(DidSdkError::DidResolutionFailed(_))
+    ));
+
+    let mut wrong_controller = document.clone();
+    wrong_controller.verification_method[0].controller = "did:key:z6MkSomeOtherController".into();
+    assert!(matches!(
+        reopened.register_did_document(wrong_controller),
+        Err(DidSdkError::DidResolutionFailed(_))
+    ));
+
+    let mut extra_assertion = document.clone();
+    extra_assertion
+        .assertion_method
+        .push(format!("{did}#key-2"));
+    assert!(matches!(
+        reopened.register_did_document(extra_assertion),
+        Err(DidSdkError::DidResolutionFailed(_))
+    ));
+
+    let mut extra_authentication = document.clone();
+    extra_authentication
+        .authentication
+        .push(format!("{did}#key-2"));
+    assert!(matches!(
+        reopened.register_did_document(extra_authentication),
+        Err(DidSdkError::DidResolutionFailed(_))
+    ));
+
+    // The rejected registrations did not disturb the cached canonical document.
+    assert_eq!(reopened.resolve_did_peer(&did).unwrap(), document);
 }

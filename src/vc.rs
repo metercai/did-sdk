@@ -1,13 +1,16 @@
 //! VC / VP 构造、哈希与加密文件存储。
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use crate::keyvault_core::crypto::blake2::blake2b256;
 use crate::keyvault_core::signing_input::{issued_vc_v1, vp_v1};
+use crate::keyvault_core::{KeyVaultError, PasswordSource, resolve_password};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
+use serde::Serialize;
 use zeroize::Zeroize;
 
 use crate::storage::atomic_write;
@@ -23,7 +26,10 @@ const ARGON2_M_COST: u32 = 65536;
 const ARGON2_T_COST: u32 = 3;
 const ARGON2_P_COST: u32 = 1;
 const VC_PASSWORD_ENV: &str = "DID_SDK_VC_STORAGE_PASSWORD";
-static VC_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Bound startup retries while a concurrent initializer finishes writing its
+/// create-new password/salt file.
+const INIT_RETRIES: u32 = 50;
+const INIT_RETRY_DELAY: Duration = Duration::from_millis(2);
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct StoredVc {
@@ -59,6 +65,11 @@ impl VcStore {
             Some(password) => secrecy::ExposeSecret::expose_secret(&password).to_string(),
             None => resolve_vc_password(&root)?,
         };
+        if password.is_empty() {
+            return Err(DidSdkError::ConfigError(
+                "VC storage password must not be empty".into(),
+            ));
+        }
         let salt = load_or_create_salt(&root)?;
         let params = Params::new(ARGON2_M_COST, ARGON2_T_COST, ARGON2_P_COST, Some(32))
             .map_err(|error| DidSdkError::ConfigError(format!("invalid Argon2 params: {error}")))?;
@@ -163,6 +174,19 @@ impl VcStore {
     }
 
     pub(crate) fn put(&self, vc: &VerifiableCredential) -> Result<(), DidSdkError> {
+        if let Some(anchor_id) = vc.anchor_id.as_deref() {
+            if let Some(existing) = self.get_bundle(anchor_id)? {
+                if existing.vc == *vc {
+                    return self.put_bundle(vc, &existing.disclosures);
+                }
+                if !existing.disclosures.is_empty() {
+                    return Err(DidSdkError::InvalidArgument(
+                        "VC already stored with disclosures; re-store it with store_vc_with_disclosures or remove it first"
+                            .into(),
+                    ));
+                }
+            }
+        }
         self.put_bundle(vc, &[])
     }
 
@@ -253,56 +277,194 @@ fn parse_bundle(bytes: &[u8], path: &Path) -> Result<StoredVc, DidSdkError> {
     })
 }
 
+fn has_existing_vc_files(root: &Path) -> Result<bool, DidSdkError> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(DidSdkError::ConfigError(format!(
+                "read VC wallet directory {}: {error}",
+                root.display()
+            )));
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            DidSdkError::ConfigError(format!(
+                "read VC wallet directory {}: {error}",
+                root.display()
+            ))
+        })?;
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Read a KeyVault-managed VC password. Reuses the KeyVault file policy
+/// (0600 / 64 KiB cap / trimmed) and retries briefly while a concurrent
+/// initializer is still writing a freshly created file.
+fn read_vc_password_file(path: &Path) -> Result<String, DidSdkError> {
+    let mut last_error = None;
+    for attempt in 0..INIT_RETRIES {
+        match resolve_password(&PasswordSource::File(path.to_path_buf())) {
+            Ok(password) => {
+                return Ok(secrecy::ExposeSecret::expose_secret(&password).to_string());
+            }
+            Err(KeyVaultError::InvalidPassword) if attempt + 1 < INIT_RETRIES => {
+                last_error = Some("VC password file is empty or incomplete".to_string());
+            }
+            Err(error) => {
+                return Err(DidSdkError::ConfigError(format!(
+                    "read VC password file {}: {error}",
+                    path.display()
+                )));
+            }
+        }
+        std::thread::sleep(INIT_RETRY_DELAY);
+    }
+    Err(DidSdkError::ConfigError(format!(
+        "read VC password file {}: {}",
+        path.display(),
+        last_error.unwrap_or_else(|| "invalid VC password file".into())
+    )))
+}
+
+/// Create a file with `create_new` (never overwrite) and force 0600 on Unix.
+/// Returns `Ok(false)` when another process already won the race.
+fn create_new_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Ok(mut file) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            #[cfg(unix)]
+            if let Some(parent) = path.parent() {
+                // Best effort: persist the new directory entry.
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn resolve_vc_password(root: &Path) -> Result<String, DidSdkError> {
-    if let Ok(value) = std::env::var(VC_PASSWORD_ENV) {
-        if !value.is_empty() {
-            return Ok(value);
+    match std::env::var(VC_PASSWORD_ENV) {
+        Ok(value) if !value.is_empty() => return Ok(value),
+        Ok(_) => {}
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(DidSdkError::ConfigError(format!(
+                "environment variable {VC_PASSWORD_ENV} is not valid Unicode"
+            )));
         }
     }
     let path = root.join(".vc_password");
-    if path.exists() {
-        let value = std::fs::read_to_string(&path)
-            .map_err(|error| DidSdkError::ConfigError(format!("read VC password file: {error}")))?;
-        let value = value.trim_end_matches(['\r', '\n']).to_string();
-        if value.is_empty() {
-            return Err(DidSdkError::ConfigError("VC password file is empty".into()));
+    match std::fs::metadata(&path) {
+        Ok(_) => read_vc_password_file(&path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if has_existing_vc_files(root)? {
+                return Err(DidSdkError::ConfigError(format!(
+                    "VC wallet at {} contains VC files but {} is missing; refusing to generate a new password (set {VC_PASSWORD_ENV} or restore the file)",
+                    root.display(),
+                    path.display()
+                )));
+            }
+            let mut random = [0u8; 32];
+            getrandom::fill(&mut random)
+                .map_err(|error| DidSdkError::ConfigError(format!("entropy: {error}")))?;
+            let password = bs58::encode(random).into_string();
+            random.zeroize();
+            let created = create_new_private_file(&path, password.as_bytes()).map_err(|error| {
+                DidSdkError::ConfigError(format!(
+                    "create VC password file {}: {error}",
+                    path.display()
+                ))
+            })?;
+            if created {
+                Ok(password)
+            } else {
+                // Another process won the create_new race; use its password.
+                read_vc_password_file(&path)
+            }
         }
-        return Ok(value);
+        Err(error) => Err(DidSdkError::ConfigError(format!(
+            "read VC password file {}: {error}",
+            path.display()
+        ))),
     }
-    let mut random = [0u8; 32];
-    getrandom::fill(&mut random)
-        .map_err(|error| DidSdkError::ConfigError(format!("entropy: {error}")))?;
-    let password = bs58::encode(random).into_string();
-    random.zeroize();
-    atomic_write(&path, password.as_bytes())
-        .map_err(|error| DidSdkError::ConfigError(format!("write VC password: {error}")))?;
-    #[cfg(unix)]
+}
+
+fn parse_vc_salt(bytes: &[u8]) -> Result<[u8; SALT_LEN], DidSdkError> {
+    if bytes.len() != 4 + 1 + SALT_LEN
+        || &bytes[..4] != VC_META_MAGIC
+        || bytes[4] != VC_STORE_VERSION
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&path)
-            .map_err(|error| DidSdkError::ConfigError(error.to_string()))?
-            .permissions();
-        perms.set_mode(0o600);
-        std::fs::set_permissions(&path, perms)
-            .map_err(|error| DidSdkError::ConfigError(error.to_string()))?;
+        return Err(DidSdkError::ConfigError("invalid VC meta file".into()));
     }
-    Ok(password)
+    let mut salt = [0u8; SALT_LEN];
+    salt.copy_from_slice(&bytes[5..]);
+    Ok(salt)
+}
+
+fn read_vc_salt_file(path: &Path) -> Result<[u8; SALT_LEN], DidSdkError> {
+    let mut last_error = None;
+    for attempt in 0..INIT_RETRIES {
+        match std::fs::read(path) {
+            Ok(bytes) => match parse_vc_salt(&bytes) {
+                Ok(salt) => return Ok(salt),
+                Err(error) if attempt + 1 < INIT_RETRIES => {
+                    last_error = Some(error);
+                }
+                Err(error) => return Err(error),
+            },
+            Err(error) => {
+                return Err(DidSdkError::ConfigError(format!(
+                    "read VC meta {}: {error}",
+                    path.display()
+                )));
+            }
+        }
+        std::thread::sleep(INIT_RETRY_DELAY);
+    }
+    Err(last_error.unwrap_or_else(|| DidSdkError::ConfigError("invalid VC meta file".into())))
 }
 
 fn load_or_create_salt(root: &Path) -> Result<[u8; SALT_LEN], DidSdkError> {
     let path = root.join(".vc_meta");
-    if path.exists() {
-        let bytes = std::fs::read(&path)
-            .map_err(|error| DidSdkError::ConfigError(format!("read VC meta: {error}")))?;
-        if bytes.len() != 4 + 1 + SALT_LEN
-            || &bytes[..4] != VC_META_MAGIC
-            || bytes[4] != VC_STORE_VERSION
-        {
-            return Err(DidSdkError::ConfigError("invalid VC meta file".into()));
+    match std::fs::read(&path) {
+        Ok(_) => return read_vc_salt_file(&path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(DidSdkError::ConfigError(format!(
+                "read VC meta {}: {error}",
+                path.display()
+            )));
         }
-        let mut salt = [0u8; SALT_LEN];
-        salt.copy_from_slice(&bytes[5..]);
-        return Ok(salt);
+    }
+    if has_existing_vc_files(root)? {
+        return Err(DidSdkError::ConfigError(format!(
+            "VC wallet at {} contains VC files but {} is missing; refusing to create a new salt (restore .vc_meta instead)",
+            root.display(),
+            path.display()
+        )));
     }
     let mut salt = [0u8; SALT_LEN];
     getrandom::fill(&mut salt)
@@ -311,9 +473,15 @@ fn load_or_create_salt(root: &Path) -> Result<[u8; SALT_LEN], DidSdkError> {
     bytes.extend_from_slice(VC_META_MAGIC);
     bytes.push(VC_STORE_VERSION);
     bytes.extend_from_slice(&salt);
-    atomic_write(&path, &bytes)
-        .map_err(|error| DidSdkError::ConfigError(format!("write VC meta: {error}")))?;
-    Ok(salt)
+    let created = create_new_private_file(&path, &bytes).map_err(|error| {
+        DidSdkError::ConfigError(format!("create VC meta {}: {error}", path.display()))
+    })?;
+    if created {
+        Ok(salt)
+    } else {
+        // Another process won the create_new race; use its salt.
+        read_vc_salt_file(&path)
+    }
 }
 
 /// Unix 秒 → RFC3339 UTC。
@@ -482,7 +650,7 @@ pub(crate) fn build_vc(
     issuer: &str,
     claims: serde_json::Value,
     proof: Option<Proof>,
-) -> VerifiableCredential {
+) -> Result<VerifiableCredential, DidSdkError> {
     let now = now_ts();
     let subject = claims
         .get("credentialSubject")
@@ -504,11 +672,8 @@ pub(crate) fn build_vc(
         types.push("SelfAssertedCredential".into());
     }
     let mut nonce = [0u8; 16];
-    if getrandom::fill(&mut nonce).is_err() {
-        let counter = VC_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-        nonce[..8].copy_from_slice(&counter.to_le_bytes());
-        nonce[8..].copy_from_slice(&now.to_le_bytes());
-    }
+    getrandom::fill(&mut nonce)
+        .map_err(|error| DidSdkError::SigningFailed(format!("entropy unavailable: {error}")))?;
     let id_seed = format!(
         "{issuer}:{now}:{}:{}",
         hex::encode(nonce),
@@ -519,7 +684,7 @@ pub(crate) fn build_vc(
         hex::encode(blake2b256(id_seed.as_bytes()))
     );
     let anchor_id = hex::encode(blake2b256(id.as_bytes()));
-    VerifiableCredential {
+    Ok(VerifiableCredential {
         context: vec!["https://www.w3.org/ns/credentials/v2".into()],
         id,
         types,
@@ -529,7 +694,7 @@ pub(crate) fn build_vc(
         credential_subject: subject,
         proof,
         anchor_id: Some(anchor_id),
-    }
+    })
 }
 
 /// 组装 VC（proof 外部注入）。
@@ -538,10 +703,7 @@ pub(crate) fn build_vc(
 /// 用途：`IssuedVc-v1` 签名输入、VC 签发哈希。与 `chain-sdk`
 /// `sd::vc_signing_input` 的哈希部分逐字节一致。
 pub fn vc_hash_without_proof(vc: &VerifiableCredential) -> Result<String, DidSdkError> {
-    let mut copy = vc.clone();
-    copy.proof = None;
-    let bytes = serde_json::to_vec(&copy)
-        .map_err(|error| DidSdkError::InvalidArgument(format!("serialize VC: {error}")))?;
+    let bytes = serialize_vc_without_proof(vc, true)?;
     Ok(hex::encode(blake2b256(&bytes)))
 }
 
@@ -563,12 +725,48 @@ pub fn vc_hash(vc: &VerifiableCredential) -> Result<String, DidSdkError> {
 /// [`VerifiableCredential`] 的 `proof = None, anchor_id = None` 副本调用
 /// `serde_json::to_vec`，再做 BLAKE2b-256 并加 `blake2b:` 前缀。
 pub fn anchor_payload_hash(vc: &VerifiableCredential) -> Result<String, DidSdkError> {
-    let mut copy = vc.clone();
-    copy.proof = None;
-    copy.anchor_id = None;
-    let bytes = serde_json::to_vec(&copy)
-        .map_err(|error| DidSdkError::InvalidArgument(format!("serialize VC: {error}")))?;
+    let bytes = serialize_vc_without_proof(vc, false)?;
     Ok(format!("blake2b:{}", hex::encode(blake2b256(&bytes))))
+}
+
+#[derive(Serialize)]
+struct VcWithoutProof<'a> {
+    #[serde(rename = "@context")]
+    context: &'a [String],
+    id: &'a str,
+    #[serde(rename = "type")]
+    types: &'a [String],
+    issuer: &'a str,
+    #[serde(rename = "issuanceDate")]
+    issuance_date: &'a str,
+    #[serde(rename = "expirationDate", skip_serializing_if = "Option::is_none")]
+    expiration_date: Option<&'a str>,
+    #[serde(rename = "credentialSubject")]
+    credential_subject: &'a serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anchor_id: Option<&'a str>,
+}
+
+fn serialize_vc_without_proof(
+    vc: &VerifiableCredential,
+    include_anchor_id: bool,
+) -> Result<Vec<u8>, DidSdkError> {
+    let view = VcWithoutProof {
+        context: &vc.context,
+        id: &vc.id,
+        types: &vc.types,
+        issuer: &vc.issuer,
+        issuance_date: &vc.issuance_date,
+        expiration_date: vc.expiration_date.as_deref(),
+        credential_subject: &vc.credential_subject,
+        anchor_id: if include_anchor_id {
+            vc.anchor_id.as_deref()
+        } else {
+            None
+        },
+    };
+    serde_json::to_vec(&view)
+        .map_err(|error| DidSdkError::InvalidArgument(format!("serialize VC: {error}")))
 }
 
 /// VC 的签发待签名字节。

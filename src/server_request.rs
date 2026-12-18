@@ -2,7 +2,72 @@
 
 use async_trait::async_trait;
 
-use crate::DidSdkError;
+use crate::{DidSdkError, Disclosure, VerifiableCredential};
+
+/// 签名确认请求。
+///
+/// `message_digest` 是待签名字节的 BLAKE2b-256 小写 hex；`payload_summary`
+/// 由调用方提供，仅用于展示，不能作为安全决策的唯一依据。
+#[derive(Debug, Clone)]
+pub struct SignatureRequest<'a> {
+    /// 实际使用的签名 DID。
+    pub signer_did: &'a str,
+    /// 签名目的。
+    pub purpose: &'a str,
+    /// 调用方提供的载荷摘要（不可信，仅用于展示）。
+    pub payload_summary: &'a str,
+    /// 待签名字节的 BLAKE2b-256（小写 hex）。
+    pub message_digest: &'a str,
+    /// 待签名字节长度。
+    pub message_len: usize,
+    /// 请求方。
+    pub requestor: Option<&'a str>,
+}
+
+/// VP 出示确认请求。
+#[derive(Debug, Clone)]
+pub struct VpRequest<'a> {
+    /// holder DID。
+    pub holder: &'a str,
+    /// VP challenge。
+    pub challenge: &'a str,
+    /// VP domain。
+    pub domain: &'a str,
+    /// VC 类型集合（排序去重）。
+    pub credential_types: &'a [String],
+    /// 将要出示的完整 VC。
+    pub credentials: &'a [VerifiableCredential],
+    /// 将要披露的属性。
+    pub disclosures: &'a [Disclosure],
+}
+
+/// 授权/委托签名确认请求。
+#[derive(Debug, Clone)]
+pub struct AuthorizationRequest<'a> {
+    /// 被签名字段名。
+    pub fields: &'a [String],
+    /// 签名用途。
+    pub purpose: &'a str,
+    /// 请求方。
+    pub requestor: &'a str,
+    /// 实际参与签名的字段值。
+    pub values: &'a serde_json::Value,
+}
+
+/// VC 签发确认请求。
+#[derive(Debug, Clone)]
+pub struct VcIssueRequest<'a> {
+    /// issuer DID。
+    pub issuer: &'a str,
+    /// VC 类型。
+    pub credential_types: &'a [String],
+    /// 构建后的 credentialSubject。
+    pub credential_subject: &'a serde_json::Value,
+    /// 调用方传入的原始 claims。
+    pub claims: &'a serde_json::Value,
+    /// 由选择性声明派生出的 Disclosures。
+    pub disclosures: &'a [Disclosure],
+}
 
 /// 签名确认响应。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,31 +111,22 @@ pub trait RequestHandler: Send + Sync {
     /// 确认挑战签名。
     async fn on_challenge(
         &self,
-        challenge: &str,
-        requestor: &str,
+        request: &SignatureRequest<'_>,
     ) -> Result<SignatureResponse, DidSdkError>;
 
     /// 确认 VP 出示。
-    async fn on_vp_request(
-        &self,
-        credential_types: &[String],
-        challenge: &str,
-    ) -> Result<VpResponse, DidSdkError>;
+    async fn on_vp_request(&self, request: &VpRequest<'_>) -> Result<VpResponse, DidSdkError>;
 
     /// 确认授权签名。
     async fn on_authorization_request(
         &self,
-        fields: &[String],
-        purpose: &str,
-        requestor: &str,
+        request: &AuthorizationRequest<'_>,
     ) -> Result<AuthorizationResponse, DidSdkError>;
 
     /// 确认签发 VC 及其 issuer proof。
     async fn on_vc_issue(
         &self,
-        issuer: &str,
-        credential_types: &[String],
-        credential_subject: &serde_json::Value,
+        request: &VcIssueRequest<'_>,
     ) -> Result<AuthorizationResponse, DidSdkError>;
 }
 
@@ -82,8 +138,7 @@ pub struct AutoConfirmHandler;
 impl RequestHandler for AutoConfirmHandler {
     async fn on_challenge(
         &self,
-        _challenge: &str,
-        _requestor: &str,
+        _request: &SignatureRequest<'_>,
     ) -> Result<SignatureResponse, DidSdkError> {
         Ok(SignatureResponse {
             approved: true,
@@ -91,11 +146,7 @@ impl RequestHandler for AutoConfirmHandler {
         })
     }
 
-    async fn on_vp_request(
-        &self,
-        _credential_types: &[String],
-        _challenge: &str,
-    ) -> Result<VpResponse, DidSdkError> {
+    async fn on_vp_request(&self, _request: &VpRequest<'_>) -> Result<VpResponse, DidSdkError> {
         Ok(VpResponse {
             approved: true,
             reason: None,
@@ -104,9 +155,7 @@ impl RequestHandler for AutoConfirmHandler {
 
     async fn on_authorization_request(
         &self,
-        _fields: &[String],
-        _purpose: &str,
-        _requestor: &str,
+        _request: &AuthorizationRequest<'_>,
     ) -> Result<AuthorizationResponse, DidSdkError> {
         Ok(AuthorizationResponse {
             approved: true,
@@ -116,9 +165,7 @@ impl RequestHandler for AutoConfirmHandler {
 
     async fn on_vc_issue(
         &self,
-        _issuer: &str,
-        _credential_types: &[String],
-        _credential_subject: &serde_json::Value,
+        _request: &VcIssueRequest<'_>,
     ) -> Result<AuthorizationResponse, DidSdkError> {
         Ok(AuthorizationResponse {
             approved: true,
