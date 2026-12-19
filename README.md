@@ -3,10 +3,11 @@
 # did-sdk
 
 `did-sdk` is the base DID, VC-wallet and selective-disclosure SDK for user-facing SDKs and
-clients: **DID methods + VC wallet + selective disclosure**.
+clients: **DID methods + VC wallet + selective disclosure + anchor evidence verification**.
 
-> Current pre-release: **`0.5.0-rc.1`**. `did-sdk` is a client-side library; host-profile
-> credentials confirm the anchor intent before creating an anchor.
+> Current pre-release: **`0.5.0-rc.2`**. `did-sdk` is a client-side library; host-profile
+> credentials confirm the anchor intent before creating an anchor, and the base exposes the
+> shared anchor evidence verification layer.
 
 One `DidSdk` type covers local DIDs and keys, VC issuance and holding, selective disclosure and
 VC/VP verification. The Rust API also provides Self Identity host-process bootstrap through
@@ -28,6 +29,9 @@ repository.
   construction.
 - **Selective disclosure**: salted-hash attributes, selective presentation and verification.
 - **Verification**: VC/VP signatures, expiry, challenge and disclosure checks.
+- **Anchor evidence**: verify host-supplied anchored records, G8 proof, lifecycle and VC-to-anchor
+  binding with a source-bound multi-root trust store; no fetching, production or storage. This
+  API is **Rust-only** in this pre-release.
 - **User confirmation**: signature, VP, authorization and VC issuance requests go through an
   installed `RequestHandler`; without one, operations fail closed.
 - **Self Identity**: process identity bootstrap with generate / load / rotate / activate / revoke /

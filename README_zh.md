@@ -2,10 +2,10 @@
 
 # did-sdk
 
-面向 SDK / client 的 DID 基础 SDK：**DID methods + VC wallet + selective disclosure**。
+面向 SDK / client 的 DID 基础 SDK：**DID methods + VC wallet + selective disclosure + anchor 证据验证**。
 
-> 当前 pre-release：**`0.5.0-rc.1`**。`did-sdk` 是 client 侧库；宿主 profile 的 VC 签发会
-> 在写入 anchor 前确认 anchor intent。
+> 当前 pre-release：**`0.5.0-rc.2`**。`did-sdk` 是 client 侧库；宿主 profile 的 VC 签发会
+> 在写入 anchor 前确认 anchor intent，基础库也提供共享的 anchor 证据验证层。
 
 一个 `DidSdk` 类型，覆盖本地 DID/密钥、VC 签发与持有、选择性披露和 VC/VP 校验；Rust API 还通过
 `SelfIdentityManager` 提供 Self Identity 宿主进程身份自举。宿主提供的能力（如 `did:web`、参与方/发行方
@@ -21,6 +21,8 @@
 - **VC wallet**：自断言/选择性 VC 签发、加密存储、查询、移除、VP 构建。
 - **Selective disclosure**：加盐哈希属性、按需披露、校验。
 - **Verification**：VC/VP 签名、过期时间、challenge、disclosure 校验。
+- **Anchor 证据**：验证宿主提供的 anchor 记录、G8 证明、生命周期和 VC-anchor 绑定，支持按
+  source 绑定的多 root trust store；不负责抓取、生产或存储。该 API 在当前预发布中仅提供 **Rust**。
 - **用户确认**：签名、VP、授权和 VC 签发请求都经过已安装的 `RequestHandler`；未安装时失败关闭。
 - **Self Identity**：进程身份自举，支持 generate / load / rotate / activate / revoke / history /
   backup / restore 与带 revision 校验的持久化状态。该 API 仅在 **Rust** 中提供；Python 与 Node

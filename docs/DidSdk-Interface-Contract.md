@@ -1,7 +1,7 @@
 # DidSdk Interface Contract
 
 > `did-sdk` is the base client-side library for DID, VC-wallet, selective-disclosure and
-> credential-profile extensions.
+> credential-profile extensions, and host-supplied anchor evidence verification.
 
 | Item | Value |
 |---|---|
@@ -13,9 +13,9 @@
 | Companion contracts | [Selective Disclosure Interoperability Contract](selective-disclosure-interop.md) |
 
 **Layer rule.** `did-sdk` is a library, not an external service, server, chain node or network
-daemon. It knows only its internal `keyvault-core` module and host-supplied extension points;
-it does not define or reference higher-layer SDKs or services. Chain access, registry data,
-governance, anchor storage and deployment-specific persistence are host responsibilities.
+daemon. It knows only its internal modules and host-supplied extension points; it does not
+define or reference higher-layer SDKs or services. Chain access, anchor acquisition, registry
+data, governance, anchor storage and deployment-specific persistence are host responsibilities.
 
 **Host extension points.**
 
@@ -27,10 +27,11 @@ governance, anchor storage and deployment-specific persistence are host responsi
 | `CredentialIssuer` / `CredentialAnchorProvider` / `CredentialStatusResolver` | Host-profile credential issuance, anchor intent/creation and status resolution. |
 | `RequestHandler` | User/policy confirmation for signature, VP, authorization and VC issuance operations. |
 | `SelfIdentityStateStore` / `SelfIdentityBindingProvider` | Host-process identity metadata and optional binding extension. |
+| Host-supplied anchor evidence | Acquisition of raw attested anchor records, selection of trusted sources, and fresh nonces. |
 
-`did-sdk` never invokes chain, anchor, registry or governance APIs directly. A host may supply
-those semantics through the extension points above, but the library remains a local client
-library.
+`did-sdk` never fetches anchors, queries chain services or invokes registry/governance APIs. It
+can verify anchor attestations supplied by the host through the host evidence path. The library
+remains a local client library.
 
 ---
 
@@ -63,6 +64,10 @@ through the `CredentialIssuer` / `CredentialAnchorProvider` extension. The host 
 authority, credential meaning and any anchor/status semantics; `did-sdk` owns the credential
 body, proof, wallet and verification machinery. No host semantics are built into the library.
 
+Anchor evidence is handled by a separate explicit verification path. The host supplies the
+attested anchor record, selects the trusted source or signer, and provides the fresh nonce;
+`did-sdk` performs proof, lifecycle and VC-binding verification without network access.
+
 ### 1.2 Responsibilities and boundaries
 
 `did-sdk` owns:
@@ -75,6 +80,9 @@ body, proof, wallet and verification machinery. No host semantics are built into
   presentation and disclosure verification.
 - **Verification**: VC and VP verification for the DID methods the SDK can resolve, including
   proof, expiration, challenge and disclosure checks.
+- **Anchor evidence verification**: verification of host-supplied attested anchor records,
+  anchor lifecycle checks, VC-to-anchor binding, and source-bound multi-root trust configuration.
+  The SDK does not fetch or store anchors.
 - **Authorization signatures**: user-side issuance authorization and delegated-anchoring
   declarations computed over the canonical signing inputs.
 - **Host-process identity bootstrap**: the Self Identity lifecycle as a local extension of the
@@ -82,7 +90,7 @@ body, proof, wallet and verification machinery. No host semantics are built into
 - **Credential storage port**: a `CredentialStore` extension point analogous to `KeyVault`,
   with a local encrypted file implementation in the base and no chain/database implementation.
 - **Credential status references**: preserve W3C `credentialStatus` and host-supplied
-  credential profiles; the base does not resolve anchors or credential status by itself.
+  credential profiles; the base does not fetch or resolve credential status by itself.
 - **Credential profiles and SD issuance**: W3C VC construction, selective disclosure, SD hashing
   and issuer proof mechanics for self-asserted, selective and host-profile credentials.
   Issuer authority and issuer-key custody are supplied by the host.
@@ -93,12 +101,12 @@ body, proof, wallet and verification machinery. No host semantics are built into
   is a local encrypted file store whose supported production boundary is a single host under
   local-file trust; it is not an HSM, a multi-host store or a database. Hosts requiring HA/KMS
   inject a host `KeyVault`.
-- **Chain or network access**: no chain queries, anchor records, registries, governance,
+- **Chain or network access**: no chain queries, anchor acquisition, registries, governance,
   network services or built-in remote DID fetch. Host-selected key namespaces may be used for
   host identity/signing extensions, but the library performs no chain operation.
-- **Anchor/credential-status resolution**: no chain lookup, anchor-record resolution, revocation
-  lookup or issuer-authority policy. These are host/provider responsibilities supplied through
-  the credential extension points.
+- **Anchor/credential-status retrieval**: no chain lookup, network anchor acquisition,
+  revocation lookup or issuer-authority policy. The base verifies anchor evidence only when
+  supplied by the host; acquisition and issuer policy remain host responsibilities.
 - **Registry or authority semantics**: no registry, role model, delegation authority or
   registry/credential policy. Such semantics belong to the host or layer that supplies them
   through extension points.
@@ -122,9 +130,10 @@ body, proof, wallet and verification machinery. No host semantics are built into
 | **User consent** | Signing, VC issuance, VP presentation and authorization requests pass through the installed `RequestHandler` with structured requests containing the actual signed or approved data. Rejection is always `DidSdkError::UserRejected`. If no handler is installed, the operation fails closed with `DidSdkError::ConfirmationUnavailable`; approval is never assumed. |
 | **Complete wallet** | A VC can be issued, held encrypted, listed, presented and verified by the base SDK; selective credentials carry their disclosures in the same encrypted envelope. |
 | **Credential-storage extension** | The VC wallet is backed by a `CredentialStore` port. The base provides only a local encrypted file store suitable for clients/SDKs; a host may inject another store without changing credential semantics. |
-| **Credential status separation** | The credential body, its storage identity and its anchor/status reference are distinct. The base preserves `credentialStatus` but never treats an anchor reference as proof that a VC exists or is valid; if a host checks status, it uses a host-supplied resolver. The base itself performs no anchor or status lookup. |
+| **Credential status separation** | The credential body, its storage identity and its anchor/status reference are distinct. The base preserves `credentialStatus` but never treats an anchor reference as proof that a VC exists or is valid; if a host checks status, it uses a host-supplied resolver. The base itself performs no anchor or status retrieval; anchor evidence verification is an explicit separate operation (§6.3). |
+| **Anchor evidence** | Host-supplied attested anchor evidence can be verified against an explicitly selected or source-bound trust root. The base verifies proof, lifecycle and VC binding but never fetches anchors, verifies issuer authorization, or treats unverified evidence as valid. |
 | **Minimum disclosure** | Only the disclosures requested for a presentation are revealed. Salted hashes bind every revealed claim to the credential. |
-| **Verification semantics** | Verification returns a structured result with a stable `VerificationReason` and, for VPs, per-credential disclosure attribution. The base performs no network fetch, chain query or anchor lookup. |
+| **Verification semantics** | VC/VP verification returns structured results with a stable `VerificationReason` and, for VPs, per-credential disclosure attribution. The base performs no network fetch or chain query; anchor evidence is verified only on an explicit anchor-verification call. |
 | **Stable formats** | Wire, proof and storage formats are normative. Signing inputs and selective-disclosure primitives have one implementation shared with the companion contracts. |
 | **Host-process bootstrap** | Self Identity is a local extension of the base contract. A host process can create or load its local identity from the host `KeyVault`, then use it through the same DID/signing spine. |
 
@@ -241,6 +250,73 @@ impl DidSdk {
 }
 ```
 
+**Anchor evidence verification.** The base exposes a pure verification layer for host-supplied
+anchor evidence:
+
+```rust
+pub fn verify_attested_anchor(
+    attested: &AttestedAnchor,
+    expected_anchor_id: &str,
+    expected_nonce: &str,
+    expected_signer: &str,
+) -> Result<AnchorRecord, AnchorVerificationError>;
+
+pub fn verify_anchor_active(
+    anchor: &AnchorRecord,
+    now: u64,
+) -> Result<(), AnchorVerificationError>;
+
+pub fn verify_vc_anchor_binding(
+    vc: &VerifiableCredential,
+    anchor: &AnchorRecord,
+) -> Result<(), AnchorVerificationError>;
+
+pub fn verify_attested_vc_anchor(
+    attested: &AttestedAnchor,
+    vc: &VerifiableCredential,
+    expected_nonce: &str,
+    expected_signer: &str,
+    now: u64,
+) -> Result<AnchorRecord, AnchorVerificationError>;
+
+pub struct TrustAnchorStore { /* source_id -> trusted signer DIDs */ }
+
+impl TrustAnchorStore {
+    pub fn insert_signer(
+        &mut self,
+        source_id: &str,
+        signer_did: &str,
+    ) -> Result<(), AnchorVerificationError>;
+    pub fn remove_signer(&mut self, source_id: &str, signer_did: &str) -> bool;
+    pub fn signers(&self, source_id: &str) -> Option<&BTreeSet<String>>;
+    pub fn verify_attested_anchor(
+        &self,
+        source_id: &str,
+        attested: &AttestedAnchor,
+        expected_anchor_id: &str,
+        expected_nonce: &str,
+    ) -> Result<AnchorRecord, AnchorVerificationError>;
+    pub fn verify_attested_anchor_with_signer(
+        &self,
+        source_id: &str,
+        expected_signer: &str,
+        attested: &AttestedAnchor,
+        expected_anchor_id: &str,
+        expected_nonce: &str,
+    ) -> Result<AnchorRecord, AnchorVerificationError>;
+    pub fn verify_attested_vc_anchor(
+        &self,
+        source_id: &str,
+        attested: &AttestedAnchor,
+        vc: &VerifiableCredential,
+        expected_nonce: &str,
+        now: u64,
+    ) -> Result<AnchorRecord, AnchorVerificationError>;
+}
+```
+
+None of these functions performs I/O. `verify_vc` and `verify_vp` do not implicitly invoke them.
+
 Contract notes:
 
 - `generate_did_key`, `generate_did_key_with_label`, `generate_did_peer`, `create_did` and
@@ -315,6 +391,13 @@ compatibility shims for the following surfaces:
 | `CredentialIssuer` | Host issuer for host-profile VCs: `issuer_did()`, `verification_method()` (default `<issuer>#key-1`), `sign_credential(signing_input)`. |
 | `CredentialAnchorProvider` | Host anchor policy for host-profile VCs: side-effect-free `anchor_intent()` returns `AnchorIntent`, and `create_anchor(intent, payload_hash)` returns the anchor id after confirmation. |
 | `AnchorIntent` | Host-defined anchor metadata: `anchor_type: Value`, `valid_until`, optional `subject`, `public_payload`, `service_id`, `idempotency_key`. Opaque to did-sdk. |
+| `AnchorType` | `EmailBinding`, `DomainControl`, `DidDocument`, `Warrant`, `Delegation`, `OrgMembership`, `IssuedVc`, `GatewayAccess`, `KeyEncryption`, `Custom(String)`; JSON `{"kind":"..."}` or `{"kind":"Custom","name":"..."}`. |
+| `AnchorSubject` | `Email(String)` or `Domain(String)`; JSON `{"kind":"Email","value":"..."}` / `{"kind":"Domain","value":"..."}`. |
+| `AnchorProof` | `version`, `nonce`, `attested_at`, `signer`, `signature`. |
+| `AttestedAnchor` | `anchor_json` (exact signed UTF-8 anchor JSON) and `proof: AnchorProof`. |
+| `AnchorRecord` | `anchor_id`, `anchor_type`, `submitter_id`, `issuer_did`, `delegated_by_did`, `payload_hash`, `revoked`, `created_at`, `valid_until`, optional `subject`, `public_payload`, `service_id`. |
+| `TrustAnchorStore` | Source-bound map of trusted attestation signer `did:key` values; multiple signers per source; no built-in production roots. |
+| `AnchorVerificationError` | Stable error enum for proof, nonce, signer, anchor-id, lifecycle, VC-binding, credential and trust-store failures. |
 | `CredentialStatus` | Host status result: `Valid`, `Revoked`, `Unknown`. |
 | `CredentialStatusResolver` | Host async extension `resolve(&VerifiableCredential) -> Result<CredentialStatus, DidSdkError>`; never invoked by base proof verification. |
 | `ServiceCredentialRequest` | `credential_type`, `credential_subject`, `disclosable: Vec<String>`, `expiration_date`, `credential_status`. |
@@ -335,6 +418,7 @@ compatibility shims for the following surfaces:
 | KeyVault access | `InvalidPassword`, `InvalidKeyFormat`, `DecryptionFailed`, `KeystoreLocked` |
 | VC / DID | `VcNotFound`, `UnsupportedDidMethod`, `DidResolutionFailed`, `VcVerificationFailed` |
 | Selective disclosure | `DisclosureHashMismatch`, `DisclosureDuplicate`, `DisclosureAmbiguous`, `DisclosureMissing`, `SdAlgUnsupported` |
+| Anchor evidence | `AnchorVerificationError` (`UnsupportedVersion`, `NonceMismatch`, `SignerMismatch`, `UntrustedSigner`, `InvalidProof`, `InvalidAnchorJson`, `AnchorIdMismatch`, `AnchorRevoked`, `AnchorExpired`, `AnchorTypeMismatch`, `IssuerMismatch`, `CredentialAnchorMissing`, `PayloadHashMismatch`, `InvalidTrustAnchor`, `NoTrustedSigner`, `InvalidCredential`) |
 | Input / availability | `BackendUnavailable`, `InvalidArgument`, `Unsupported`, `ConfigError` |
 | Self Identity | `SelfIdentityNotFound`, `SelfIdentityRevoked`, `SelfIdentityBindingUnavailable`, `SelfIdentityBindingInvalid`, `SelfIdentityStateConflict` |
 
@@ -1254,7 +1338,8 @@ semantics remain host-defined.
 Unresolved issuers, invalid proof method/type/encoding/signature and invalid or out-of-range dates
 are reported through `reason`; structural SD errors are returned as `DidSdkError`. In the base
 SDK, `issuer_registered` reflects successful issuer resolution; no registry lookup is performed.
-Verification does not fetch anchors, query a chain or consult revocation data.
+Verification does not fetch anchors, query a chain or consult revocation data. Explicit
+host-supplied anchor verification is defined in §6.3 and is not implicit in `verify_vc`.
 
 `Proof.created` is advisory metadata and is not validated by `verify_vc` or `verify_vp`. The
 issuer's `IssuedVc-v1` signature does not cover VC proof fields, including `created`, so changing
@@ -1312,8 +1397,71 @@ Structural disclosure violations (`DisclosureDuplicate`, `DisclosureHashMismatch
 `DisclosureAmbiguous`, `SdAlgUnsupported`), plaintext/disclosure overlap (`InvalidArgument`) and
 related input errors are returned as `DidSdkError`.
 
-Anchor, revocation and chain-registry checks are outside this contract: `verify_vp` performs none
-of them. A host that needs those checks applies them separately to the verified result.
+Anchor, revocation and chain-registry checks are not part of `verify_vp`. A host that needs them
+applies the explicit anchor verification in §6.3 separately to the verified result.
+
+### 6.3 Anchor evidence verification
+
+The anchor verification layer is pure and host-fed. It is exported from `did_sdk` and
+`did_sdk::anchor`.
+
+**`verify_attested_anchor`.** Given an `AttestedAnchor`, the expected anchor id, the expected
+nonce and an explicitly selected attestation signer, it:
+
+1. requires proof version 1;
+2. requires the proof nonce to equal the expected nonce;
+3. requires the proof signer to equal the selected `did:key`;
+4. parses `anchor_json` as `AnchorRecord`;
+5. requires the record's `anchor_id` to equal the expected anchor id;
+6. verifies the Ed25519 signature over:
+
+   ```text
+   AnchorAttestation-v1\n{nonce}\n{attested_at}\n{anchor_json}
+   ```
+
+   where `{anchor_json}` is the exact signed JSON text.
+
+The signed JSON is not re-serialized before verification. Malformed JSON, unsupported version,
+nonce/signer/anchor-id mismatch, invalid trust anchor and signature failure return
+`AnchorVerificationError`; the function performs no I/O.
+
+**`verify_anchor_active`.** Rejects a revoked anchor and an anchor whose non-zero `valid_until`
+is at or before the supplied `now`; `valid_until == 0` is permanent.
+
+**`verify_vc_anchor_binding`.** Requires an `IssuedVc` anchor, checks that the VC's top-level
+`anchor_id` equals the anchor id, checks that the anchor issuer equals the VC issuer, recomputes
+`anchor_payload_hash(vc)`, and compares it with the signed anchor payload hash.
+
+**`verify_attested_vc_anchor`.** Composes proof verification, lifecycle check and VC binding for
+an `AttestedAnchor` and VC at a caller-supplied Unix time. It does not verify the VC proof,
+issuer-participant authorization, service authorization or `credentialStatus`.
+
+Callers must verify VC proof and any issuer/service policy separately. A successful anchor
+verification means only that the host-supplied anchor evidence is authentic and bound to the VC;
+it is not by itself a complete VC acceptance decision.
+
+### 6.4 Trust anchor store
+
+`TrustAnchorStore` provides source-bound, multi-root trust configuration:
+
+- the map key is a host-defined `source_id`; the host selects the source from local trusted
+  configuration, never from untrusted evidence;
+- each source may contain multiple Ed25519 `did:key` attestation signers, allowing rotation and
+  multiple accepted signers;
+- signer insertion validates the Ed25519 `did:key` and rejects an empty source id;
+- an unknown source, an empty store and an untrusted signer fail closed;
+- `signers()` exposes the trusted signer set for a source;
+- `verify_attested_anchor` accepts any trusted signer for the selected source;
+- `verify_attested_anchor_with_signer` additionally pins one signer for the selected source,
+  enabling explicit root selection;
+- `verify_attested_vc_anchor` performs proof, lifecycle and VC-binding checks for a source.
+
+The store contains no built-in production roots. Production roots are injected by the trusted
+host or deployment (and test fixtures are test-only). A source is a host-defined trust-domain
+label; the store does not discover it from network responses. The current profile verifies the
+G8/`AnchorAttestation-v1` attestation scheme;
+different trust proof schemes (for example future distributed-ledger proofs) require a separate
+verifier behind the same anchor-record/VC-binding boundary.
 
 ---
 
@@ -1535,6 +1683,9 @@ exposed by either binding:
   `set_credential_status_resolver` and `check_credential_status`. Bindings expose self-asserted,
   selective and verification APIs, but host-profile issuance and host status resolution are
   Rust-only.
+- anchor verification (`AnchorRecord`, `AttestedAnchor`, `TrustAnchorStore`, VC-to-anchor
+  binding and the anchor verification functions). These are Rust-only in this
+  pre-release; bindings do not expose host-supplied anchor evidence verification yet.
 - host `CredentialStore` injection. Bindings use the built-in local file credential store; only
   the Rust API exposes store injection.
 
@@ -1636,7 +1787,9 @@ local FileCredentialStore are supported single-host local-file components under 
 | Wallet initialization | First-run `.vc_password`/`.vc_meta` creation is create-new, private and race-safe; missing `.vc_meta`, or required `.vc_password` when no other password source exists, fails closed with existing VC files. |
 | Entropy | CSPRNG failure is an error; VC IDs, salts, nonces, passwords and keys never fall back to predictable values. |
 | No hidden network | Built-in DID resolution, VC verification and VP verification perform no network or chain access. |
-| No chain client | The SDK queries no anchors, submits no extrinsics, hosts no endpoint and provides no chain or network service; key namespaces are host-selected. |
+| No chain client | The SDK fetches no anchors, submits no extrinsics, hosts no endpoint and provides no chain or network service; it may verify host-supplied anchor evidence. Key namespaces are host-selected. |
+| Anchor evidence | An `AttestedAnchor` is accepted only after proof, nonce, signer, anchor-id and anchored-JSON verification; lifecycle and VC binding are separate explicit checks; no network fetch or implicit execution is involved. |
+| Anchor trust roots | The `TrustAnchorStore` is source-bound, multi-signer and empty by default; production roots are host-injected and neither the proof nor a network response can select its own trusted root. |
 | VC confidentiality | VC and disclosures are held in the same `DVCS` encryption envelope. |
 | SD proof binding | `vp_sd_v1` covers the holder, challenge, domain, disclosures hash and every VC hash. |
 | Delegation binding | `DelegationAuthorization-v1` covers `vc_hash`, `delegate_did`, `delegate_operator` and `timestamp`. |

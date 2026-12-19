@@ -3,6 +3,7 @@
 //! - 单一 `DidSdk`：本地密钥、显式 DID 签名、VC 钱包与校验；
 //! - 非原生 DID 通过 `DidResolver` 注入。
 
+pub mod anchor;
 pub mod config;
 pub mod error;
 pub mod keyvault_core;
@@ -24,6 +25,11 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use crate::core::{SdkCore, map_vault_err};
 use crate::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault};
 
+pub use anchor::{
+    AnchorProof, AnchorRecord, AnchorSubject, AnchorType, AnchorVerificationError, AttestedAnchor,
+    TrustAnchorStore, verify_anchor_active, verify_attested_anchor, verify_attested_vc_anchor,
+    verify_vc_anchor_binding,
+};
 pub use config::{
     DidSdkConfig, KeyVaultConfig, build_did_sdk, build_did_sdk_with_vault,
     build_did_sdk_with_vault_and_credential_store, build_did_sdk_with_vault_and_resolver,
