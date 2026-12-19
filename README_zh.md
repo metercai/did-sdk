@@ -4,8 +4,16 @@
 
 面向 SDK / client 的 DID 基础 SDK：**DID methods + VC wallet + selective disclosure + anchor 证据验证**。
 
-> 当前 pre-release：**`0.5.0-rc.2`**。`did-sdk` 是 client 侧库；宿主 profile 的 VC 签发会
+> 当前版本：**`0.5.0`**。`did-sdk` 是 client 侧库；宿主 profile 的 VC 签发会
 > 在写入 anchor 前确认 anchor intent，基础库也提供共享的 anchor 证据验证层。
+>
+> **0.5.0 破坏性变更：** 每个签名、VP、授权和 VC 签发操作都必须安装
+> RequestHandler（未安装返回 `ConfirmationUnavailable`，不会隐式自动确认）；
+> `SelfIdentityManager` 必须通过显式、带 revision 校验的 `SelfIdentityStateStore` 打开，
+> 且不会隐式导入已有密钥；VC 存储以内容哈希（`vc_hash`）为键，`store_vc` 返回该键；
+> 宿主 profile 的 VC 签发会在创建 anchor 前确认 `AnchorIntent`/payload hash。
+> 旧 v0.4 Self Identity state 与 VC 存储不会自动迁移。完整 API 见
+> [接口契约](docs/DidSdk-Interface-Contract.md)。
 
 一个 `DidSdk` 类型，覆盖本地 DID/密钥、VC 签发与持有、选择性披露和 VC/VP 校验；Rust API 还通过
 `SelfIdentityManager` 提供 Self Identity 宿主进程身份自举。宿主提供的能力（如 `did:web`、参与方/发行方

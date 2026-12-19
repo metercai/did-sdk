@@ -1684,8 +1684,8 @@ exposed by either binding:
   selective and verification APIs, but host-profile issuance and host status resolution are
   Rust-only.
 - anchor verification (`AnchorRecord`, `AttestedAnchor`, `TrustAnchorStore`, VC-to-anchor
-  binding and the anchor verification functions). These are Rust-only in this
-  pre-release; bindings do not expose host-supplied anchor evidence verification yet.
+  binding and the anchor verification functions). These are Rust-only; bindings do not
+  expose host-supplied anchor evidence verification yet.
 - host `CredentialStore` injection. Bindings use the built-in local file credential store; only
   the Rust API exposes store injection.
 
