@@ -98,6 +98,9 @@ describe("request handler and verification APIs", () => {
     expect(events[0].credentialSubject.claims.name).toBe("Alice");
     expect(events[0].claims.name).toBe("Alice");
     expect(events[0].disclosures).toEqual([]);
+    expect(events[0].anchorId).toBeUndefined();
+    expect(events[0].anchorIntent).toBeUndefined();
+    expect(events[0].anchorPayloadHash).toBeUndefined();
     expect(events[1].challenge).toBeUndefined();
     expect(events[1].signerDid).toBe(did);
     expect(events[1].purpose).toBe("challenge-demo");

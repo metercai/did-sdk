@@ -10,6 +10,7 @@
 /.venv-vectors/
 /bindings/python/dist/
 /bindings/python/.venv/
+/bindings/python/python/did_sdk/_did_sdk*.so
 /bindings/node/node_modules/
 /bindings/node/npm/
 /bindings/node/*.node

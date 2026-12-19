@@ -38,7 +38,8 @@ export interface JsRequestHandlerEvent {
   credentialSubject?: any
   claims?: any
   credentialStatus?: any
-  anchorId?: string
+  anchorIntent?: any
+  anchorPayloadHash?: string
 }
 /** did-sdk Node/TypeScript 客户端。 */
 export declare class DidSdk {

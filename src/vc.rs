@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 use secrecy::SecretString;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 use zeroize::Zeroize;
 
@@ -98,12 +98,45 @@ pub trait CredentialIssuer: Send + Sync {
     async fn sign_credential(&self, signing_input: &[u8]) -> Result<Signature, DidSdkError>;
 }
 
+/// Anchor metadata declared by the host before confirmation.
+///
+/// did-sdk treats the JSON values and idempotency key as opaque; only the
+/// side-effect-free provider and the host define their meaning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorIntent {
+    /// Host-defined anchor type (for chain-sdk, the canonical `AnchorType` JSON).
+    pub anchor_type: serde_json::Value,
+    /// 0 means permanent. The host owns the time base.
+    pub valid_until: u64,
+    /// Host-defined anchor subject (for example Email or Domain).
+    pub subject: Option<serde_json::Value>,
+    /// Public anchor payload, if any (for example a KeyEncryption public key).
+    pub public_payload: Option<serde_json::Value>,
+    /// Optional service identifier.
+    pub service_id: Option<String>,
+    /// Optional stable idempotency key; opaque to did-sdk.
+    pub idempotency_key: Option<String>,
+}
+
 /// Host credential-anchor provider used by service issuance.
+///
+/// The provider is asked for a side-effect-free [`AnchorIntent`] before the
+/// host confirmation callback. Only after confirmation is `create_anchor`
+/// invoked, with the same intent that the host approved.
 #[async_trait]
 pub trait CredentialAnchorProvider: Send + Sync {
+    /// Describe the anchor that would be created. Must be pure (no network,
+    /// writes, or key-vault operations). Called once per issuance.
+    fn anchor_intent(&self) -> AnchorIntent;
+
     /// Create an anchor for the supplied `blake2b:` payload hash and return its
-    /// anchor id. Host policy owns the anchor type and validity.
-    async fn create_anchor(&self, payload_hash: &str) -> Result<String, DidSdkError>;
+    /// anchor id. Called only after host confirmation approves `intent`.
+    /// Host policy owns the anchor type, validity, idempotency and retries.
+    async fn create_anchor(
+        &self,
+        intent: &AnchorIntent,
+        payload_hash: &str,
+    ) -> Result<String, DidSdkError>;
 }
 
 /// Host-resolved credential status. The base never performs anchor/status

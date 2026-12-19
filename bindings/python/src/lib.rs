@@ -254,7 +254,8 @@ impl RequestHandler for PyRequestHandler {
             "claims": request.claims,
             "disclosures": request.disclosures,
             "credential_status": request.credential_status,
-            "anchor_id": request.anchor_id,
+            "anchor_intent": request.anchor_intent,
+            "anchor_payload_hash": request.anchor_payload_hash,
         });
         Box::pin(async move {
             let (approved, reason) = self.decide(event)?;

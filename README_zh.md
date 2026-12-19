@@ -4,6 +4,9 @@
 
 面向 SDK / client 的 DID 基础 SDK：**DID methods + VC wallet + selective disclosure**。
 
+> 当前 pre-release：**`0.5.0-rc.1`**。服务签发 VC 会在写入 anchor 前确认 anchor intent；
+> 最终 `0.5.0` tag 等待跨仓库闭环。
+
 一个 `DidSdk` 类型，覆盖本地 DID/密钥、VC 签发与持有、选择性披露和 VC/VP 校验；Rust API 还通过
 `SelfIdentityManager` 提供 Self Identity 进程身份自举。服务侧能力（如 `did:web`、参与方/发行方
 签名、服务侧 VC 组装、链访问）由上层 SDK 提供，不在本仓库范围内。
@@ -34,13 +37,15 @@ Rust `RequestHandler` 回调接收结构化请求：
 - `on_authorization_request(&AuthorizationRequest)`：`fields`、`purpose`、`requestor` 与实际参与
   签名的 `values`。
 - `on_vc_issue(&VcIssueRequest)`：`issuer`、`credential_types`、构建后的
-  `credential_subject`、原始 `claims` 与派生 `disclosures`。
+  `credential_subject`、原始 `claims`、派生 `disclosures`，以及批准后才会提交的
+  `anchor_intent` / `anchor_payload_hash`；确认时不再提供 `anchor_id`。
 
 绑定回调接收带 `type`（`challenge`、`vp_request`、`authorization_request` 或 `vc_issue`）及对应
 请求字段的事件对象。Python 使用 snake_case 键（`signer_did`、`payload_summary`、
 `message_digest`、`message_len`、`credential_types`、`credential_subject`）；Node 使用
 camelCase 字段（`signerDid`、`payloadSummary`、`messageDigest`、`messageLen`、
-`credentialTypes`、`credentialSubject`）；Node 的 `messageLen` 是 JavaScript number，Python 的
+`credentialTypes`、`credentialSubject`、`anchorIntent`、`anchorPayloadHash`）；Node 的
+`messageLen` 是 JavaScript number，Python 的
 `message_len` 是整数。回调返回 `true`/`false` 或 `{approved, reason?}`。
 有效拒绝对应 `UserRejected`，未安装处理器对应 `ConfirmationUnavailable`。回调异常和非法返回值
 不是用户拒绝：Node 报 `SigningFailed`（操作失败关闭且不会终止进程，回调必须同步执行），Python

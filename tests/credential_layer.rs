@@ -18,9 +18,9 @@ use did_sdk::server_request::{
     SignatureRequest, SignatureResponse, VcIssueRequest, VpRequest, VpResponse,
 };
 use did_sdk::{
-    CredentialAnchorProvider, CredentialIssuer, CredentialStatus, CredentialStatusResolver,
-    CredentialStore, DidSdk, DidSdkConfig, DidSdkError, SelectiveVpRequest,
-    ServiceCredentialRequest, Signature, SigningContext, StoredCredential,
+    AnchorIntent, CredentialAnchorProvider, CredentialIssuer, CredentialStatus,
+    CredentialStatusResolver, CredentialStore, DidSdk, DidSdkConfig, DidSdkError,
+    SelectiveVpRequest, ServiceCredentialRequest, Signature, SigningContext, StoredCredential,
     build_did_sdk_with_vault, build_did_sdk_with_vault_and_credential_store,
 };
 use secrecy::SecretString;
@@ -77,15 +77,64 @@ impl CredentialIssuer for LocalIssuer {
     }
 }
 
-#[derive(Default)]
 struct MockAnchorProvider {
-    calls: Mutex<Vec<String>>,
+    intent: AnchorIntent,
+    fail: bool,
+    calls: Mutex<Vec<(AnchorIntent, String)>>,
+}
+
+impl Default for MockAnchorProvider {
+    fn default() -> Self {
+        Self {
+            intent: AnchorIntent {
+                anchor_type: json!({"kind": "IssuedVc"}),
+                valid_until: 0,
+                subject: None,
+                public_payload: None,
+                service_id: None,
+                idempotency_key: None,
+            },
+            fail: false,
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl MockAnchorProvider {
+    fn with_intent(intent: AnchorIntent) -> Self {
+        Self {
+            intent,
+            fail: false,
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn failing(mut self) -> Self {
+        self.fail = true;
+        self
+    }
 }
 
 #[async_trait]
 impl CredentialAnchorProvider for MockAnchorProvider {
-    async fn create_anchor(&self, payload_hash: &str) -> Result<String, DidSdkError> {
-        self.calls.lock().unwrap().push(payload_hash.to_string());
+    fn anchor_intent(&self) -> AnchorIntent {
+        self.intent.clone()
+    }
+
+    async fn create_anchor(
+        &self,
+        intent: &AnchorIntent,
+        payload_hash: &str,
+    ) -> Result<String, DidSdkError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((intent.clone(), payload_hash.to_string()));
+        if self.fail {
+            return Err(DidSdkError::InvalidArgument(
+                "anchor provider failure".into(),
+            ));
+        }
         Ok("anchor-test-1".into())
     }
 }
@@ -102,9 +151,34 @@ impl CredentialStatusResolver for StaticStatusResolver {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone)]
+struct CapturedIssue {
+    credential_status: Option<serde_json::Value>,
+    anchor_intent: Option<AnchorIntent>,
+    anchor_payload_hash: Option<String>,
+}
+
 struct IssueCapture {
-    records: Mutex<Vec<(Option<serde_json::Value>, Option<String>)>>,
+    approve: bool,
+    records: Mutex<Vec<CapturedIssue>>,
+}
+
+impl Default for IssueCapture {
+    fn default() -> Self {
+        Self {
+            approve: true,
+            records: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl IssueCapture {
+    fn deny() -> Self {
+        Self {
+            approve: false,
+            records: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 #[async_trait]
@@ -140,12 +214,13 @@ impl RequestHandler for IssueCapture {
         &self,
         request: &VcIssueRequest<'_>,
     ) -> Result<AuthorizationResponse, DidSdkError> {
-        self.records.lock().unwrap().push((
-            request.credential_status.cloned(),
-            request.anchor_id.map(str::to_owned),
-        ));
+        self.records.lock().unwrap().push(CapturedIssue {
+            credential_status: request.credential_status.cloned(),
+            anchor_intent: request.anchor_intent.cloned(),
+            anchor_payload_hash: request.anchor_payload_hash.map(str::to_owned),
+        });
         Ok(AuthorizationResponse {
-            approved: true,
+            approved: self.approve,
             reason: None,
         })
     }
@@ -228,8 +303,12 @@ async fn email_binding_vc_is_content_addressed_and_credential_status_is_signed()
     assert!(issued.credential.proof.is_some());
     let records = capture.records.lock().unwrap().clone();
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0].0, issued.credential.credential_status);
-    assert_eq!(records[0].1, None);
+    assert_eq!(
+        records[0].credential_status,
+        issued.credential.credential_status
+    );
+    assert_eq!(records[0].anchor_intent, None);
+    assert_eq!(records[0].anchor_payload_hash, None);
 
     let vc_hash = did_sdk::vc_hash(&issued.credential).unwrap();
     let stored_key = issuer_host
@@ -292,7 +371,15 @@ async fn service_issued_sd_vc_uses_anchor_provider_and_sd_v2() {
     let holder_dir = tempfile::tempdir().unwrap();
     let (holder, holder_did) = holder_sdk(holder_dir.path()).await;
 
-    let provider = Arc::new(MockAnchorProvider::default());
+    let provider_intent = AnchorIntent {
+        anchor_type: json!({"kind": "IssuedVc"}),
+        valid_until: 1_900_000_000,
+        subject: Some(json!({"kind": "Email", "value": "alice@example.com"})),
+        public_payload: Some(json!({"enc_pub_b64": "AAAA"})),
+        service_id: Some("service:base".into()),
+        idempotency_key: Some("idempotency-test-1".into()),
+    };
+    let provider = Arc::new(MockAnchorProvider::with_intent(provider_intent.clone()));
     let request = ServiceCredentialRequest {
         credential_type: "MembershipVC".into(),
         credential_subject: json!({
@@ -330,12 +417,14 @@ async fn service_issued_sd_vc_uses_anchor_provider_and_sd_v2() {
     );
     let calls = provider.calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0], issued.anchor_payload_hash.unwrap());
+    assert_eq!(calls[0].0, provider_intent);
+    assert_eq!(Some(calls[0].1.clone()), issued.anchor_payload_hash.clone());
     assert_eq!(issued.disclosures.len(), 1);
     let records = capture.records.lock().unwrap().clone();
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0].0, None);
-    assert_eq!(records[0].1.as_deref(), Some("anchor-test-1"));
+    assert_eq!(records[0].credential_status, None);
+    assert_eq!(records[0].anchor_intent, Some(provider_intent));
+    assert_eq!(records[0].anchor_payload_hash, issued.anchor_payload_hash);
     assert_eq!(
         issued.credential.credential_subject["_sd_alg"],
         json!("sha-256-v2")
@@ -404,4 +493,84 @@ async fn custom_credential_store_can_be_injected() {
     assert_eq!(sdk.list_vcs().await.unwrap().len(), 1);
     sdk.remove_vc(&key).await.unwrap();
     assert!(sdk.get_vc(&key).await.unwrap().is_none());
+}
+
+fn service_request(subject_did: &str) -> ServiceCredentialRequest {
+    ServiceCredentialRequest {
+        credential_type: "MembershipVC".into(),
+        credential_subject: json!({
+            "id": subject_did,
+            "name": "Alice",
+        }),
+        disclosable: Vec::new(),
+        expiration_date: Some("2035-01-01T00:00:00Z".into()),
+        credential_status: None,
+    }
+}
+
+#[tokio::test]
+async fn service_issue_without_handler_never_calls_anchor_provider() {
+    let issuer_dir = tempfile::tempdir().unwrap();
+    let issuer_host = sdk(issuer_dir.path());
+    let issuer_did = issuer_host.generate_did_key().await.unwrap();
+    let provider = Arc::new(MockAnchorProvider::default());
+    let error = issuer_host
+        .issue_service_vc(
+            Arc::new(LocalIssuer {
+                sdk: issuer_host.clone(),
+                did: issuer_did,
+            }),
+            service_request("did:key:zHolder"),
+            Some(provider.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, DidSdkError::ConfirmationUnavailable));
+    assert!(provider.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn rejected_service_issue_never_calls_anchor_provider() {
+    let issuer_dir = tempfile::tempdir().unwrap();
+    let (issuer_host, issuer_did) = issuer_sdk(issuer_dir.path()).await;
+    let capture = Arc::new(IssueCapture::deny());
+    issuer_host.set_request_handler(capture.clone());
+    let provider = Arc::new(MockAnchorProvider::default());
+    let error = issuer_host
+        .issue_service_vc(
+            Arc::new(LocalIssuer {
+                sdk: issuer_host.clone(),
+                did: issuer_did,
+            }),
+            service_request("did:key:zHolder"),
+            Some(provider.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, DidSdkError::UserRejected));
+    assert!(provider.calls.lock().unwrap().is_empty());
+    assert_eq!(capture.records.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn approved_service_issue_propagates_anchor_provider_failure() {
+    let issuer_dir = tempfile::tempdir().unwrap();
+    let (issuer_host, issuer_did) = issuer_sdk(issuer_dir.path()).await;
+    let capture = Arc::new(IssueCapture::default());
+    issuer_host.set_request_handler(capture.clone());
+    let provider = Arc::new(MockAnchorProvider::default().failing());
+    let error = issuer_host
+        .issue_service_vc(
+            Arc::new(LocalIssuer {
+                sdk: issuer_host.clone(),
+                did: issuer_did,
+            }),
+            service_request("did:key:zHolder"),
+            Some(provider.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, DidSdkError::InvalidArgument(_)));
+    assert_eq!(provider.calls.lock().unwrap().len(), 1);
+    assert_eq!(capture.records.lock().unwrap().len(), 1);
 }

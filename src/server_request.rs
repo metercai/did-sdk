@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 
-use crate::{DidSdkError, Disclosure, VerifiableCredential};
+use crate::{AnchorIntent, DidSdkError, Disclosure, VerifiableCredential};
 
 /// 签名确认请求。
 ///
@@ -55,6 +55,9 @@ pub struct AuthorizationRequest<'a> {
 }
 
 /// VC 签发确认请求。
+///
+/// Confirmation runs before the issuer proof is signed and, when an anchor
+/// provider is used, before the anchor is created.
 #[derive(Debug, Clone)]
 pub struct VcIssueRequest<'a> {
     /// issuer DID。
@@ -69,8 +72,10 @@ pub struct VcIssueRequest<'a> {
     pub disclosures: &'a [Disclosure],
     /// 标准 W3C `credentialStatus`（若存在）。
     pub credential_status: Option<&'a serde_json::Value>,
-    /// VC 上的 anchor_id profile linkage（若存在）。
-    pub anchor_id: Option<&'a str>,
+    /// Anchor that would be created if this issuance is approved.
+    pub anchor_intent: Option<&'a AnchorIntent>,
+    /// Anchor payload hash that would be committed if this issuance is approved.
+    pub anchor_payload_hash: Option<&'a str>,
 }
 
 /// 签名确认响应。

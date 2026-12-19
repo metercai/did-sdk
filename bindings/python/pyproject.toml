@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "did-sdk"
-version = "0.5.0"
+version = "0.5.0-rc.1"
 description = "DID SDK Python binding: DID, VC wallet and selective disclosure"
 readme = "README.md"
 requires-python = ">=3.8"

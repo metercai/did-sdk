@@ -5,6 +5,9 @@
 `did-sdk` is the base DID, VC-wallet and selective-disclosure SDK for user-facing SDKs and
 clients: **DID methods + VC wallet + selective disclosure**.
 
+> Current pre-release: **`0.5.0-rc.1`**. Service-issued credentials confirm the anchor intent
+> before creating the anchor; the final `0.5.0` tag waits for cross-repo closure.
+
 One `DidSdk` type covers local DIDs and keys, VC issuance and holding, selective disclosure and
 VC/VP verification. The Rust API also provides Self Identity process bootstrap through
 `SelfIdentityManager`. Service-side capabilities (such as `did:web`, participant/issuer signing,
@@ -43,13 +46,15 @@ Rust `RequestHandler` callbacks take structured requests:
 - `on_authorization_request(&AuthorizationRequest)` — `fields`, `purpose`, `requestor` and the
   actual signed `values`.
 - `on_vc_issue(&VcIssueRequest)` — `issuer`, `credential_types`, the built `credential_subject`,
-  the original `claims` and the derived `disclosures`.
+  the original `claims`, the derived `disclosures`, and the `anchor_intent` /
+  `anchor_payload_hash` that would be committed if approved. `anchor_id` is no longer present.
 
 Binding callbacks receive an event object with a `type` (`challenge`, `vp_request`,
 `authorization_request` or `vc_issue`) and the corresponding request fields. Python uses
 snake_case keys (`signer_did`, `payload_summary`, `message_digest`, `message_len`,
-`credential_types`, `credential_subject`); Node uses camelCase fields (`signerDid`,
-`payloadSummary`, `messageDigest`, `messageLen`, `credentialTypes`, `credentialSubject`).
+`credential_types`, `credential_subject`, `anchor_intent`, `anchor_payload_hash`); Node uses
+camelCase fields (`signerDid`, `payloadSummary`, `messageDigest`, `messageLen`,
+`credentialTypes`, `credentialSubject`, `anchorIntent`, `anchorPayloadHash`).
 Node's `messageLen` is a JavaScript number; Python's `message_len` is an integer.
 Callbacks return `true`/`false` or `{approved, reason?}`. A valid denial is `UserRejected`, and a
 missing handler is `ConfirmationUnavailable`. Callback exceptions and malformed returns are not

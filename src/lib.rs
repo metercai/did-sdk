@@ -42,9 +42,9 @@ pub use server_request::{
 };
 pub use types::*;
 pub use vc::{
-    CredentialAnchorProvider, CredentialIssuer, CredentialStatus, CredentialStatusResolver,
-    CredentialStore, FileCredentialStore, ServiceCredentialRequest, ServiceIssuedCredential,
-    StoredCredential, anchor_payload_hash, vc_hash, vc_hash_without_proof,
+    AnchorIntent, CredentialAnchorProvider, CredentialIssuer, CredentialStatus,
+    CredentialStatusResolver, CredentialStore, FileCredentialStore, ServiceCredentialRequest,
+    ServiceIssuedCredential, StoredCredential, anchor_payload_hash, vc_hash, vc_hash_without_proof,
 };
 
 /// Single user-side DID SDK.
@@ -488,7 +488,8 @@ impl DidSdk {
                 claims: &original_claims,
                 disclosures: &disclosures,
                 credential_status: vc.credential_status.as_ref(),
-                anchor_id: vc.anchor_id.as_deref(),
+                anchor_intent: None,
+                anchor_payload_hash: None,
             })
             .await?;
         let signing_input = vc::vc_signing_input(&vc)?;
@@ -1184,9 +1185,10 @@ impl DidSdk {
     /// did-sdk owns the credential body, selective disclosure, signing-input
     /// and proof mechanics; the host owns issuer authority and signing key.
     /// When `anchor` is supplied, did-sdk computes the anchor payload hash
-    /// (without proof/anchor_id), asks the host to create the anchor, writes
-    /// `anchor_id`, and signs. `credential_status` is carried as the standard
-    /// W3C field and is never resolved by did-sdk.
+    /// (without proof/anchor_id), asks the provider for its side-effect-free
+    /// [`AnchorIntent`], confirms `on_vc_issue` with that intent/hash, and only
+    /// after approval asks the host to create the anchor. `credential_status`
+    /// is carried as the standard W3C field and is never resolved by did-sdk.
     pub async fn issue_service_vc(
         &self,
         issuer: Arc<dyn CredentialIssuer>,
@@ -1244,15 +1246,14 @@ impl DidSdk {
             false,
         )?;
 
-        let mut anchor_id = None;
-        let mut anchor_payload_hash = None;
-        if let Some(provider) = &anchor {
-            let payload_hash = crate::vc::anchor_payload_hash(&credential)?;
-            let id = provider.create_anchor(&payload_hash).await?;
-            credential.anchor_id = Some(id.clone());
-            anchor_id = Some(id);
-            anchor_payload_hash = Some(payload_hash);
-        }
+        let anchor_context = match anchor.as_ref() {
+            Some(provider) => {
+                let payload_hash = crate::vc::anchor_payload_hash(&credential)?;
+                let intent = provider.anchor_intent();
+                Some((intent, payload_hash))
+            }
+            None => None,
+        };
 
         self.core
             .confirm_vc_issue(&VcIssueRequest {
@@ -1262,9 +1263,23 @@ impl DidSdk {
                 claims: &original_claims,
                 disclosures: &disclosures,
                 credential_status: credential.credential_status.as_ref(),
-                anchor_id: credential.anchor_id.as_deref(),
+                anchor_intent: anchor_context.as_ref().map(|(intent, _)| intent),
+                anchor_payload_hash: anchor_context
+                    .as_ref()
+                    .map(|(_, payload_hash)| payload_hash.as_str()),
             })
             .await?;
+
+        let mut anchor_id = None;
+        let mut anchor_payload_hash = None;
+        if let (Some(provider), Some((intent, payload_hash))) =
+            (anchor.as_ref(), anchor_context.as_ref())
+        {
+            let id = provider.create_anchor(intent, payload_hash).await?;
+            credential.anchor_id = Some(id.clone());
+            anchor_id = Some(id);
+            anchor_payload_hash = Some(payload_hash.clone());
+        }
 
         let signing_input = crate::vc::vc_signing_input(&credential)?;
         let signature = issuer.sign_credential(&signing_input).await?;

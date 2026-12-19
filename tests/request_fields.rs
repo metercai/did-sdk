@@ -107,6 +107,8 @@ impl RequestHandler for RecordingHandler {
             "credential_subject": request.credential_subject,
             "claims": request.claims,
             "disclosures": serde_json::to_value(request.disclosures).unwrap(),
+            "anchor_intent": request.anchor_intent,
+            "anchor_payload_hash": request.anchor_payload_hash,
         }));
         Ok(AuthorizationResponse {
             approved: true,
@@ -229,10 +231,14 @@ async fn handlers_receive_the_complete_signed_or_approved_data() {
         serde_json::to_value(&self_vc.credential_subject).unwrap()
     );
     assert_eq!(self_issue["disclosures"], json!([]));
+    assert_eq!(self_issue["anchor_intent"], json!(null));
+    assert_eq!(self_issue["anchor_payload_hash"], json!(null));
 
     let selective_issue = &events[1];
     assert_eq!(selective_issue["issuer"], json!(first));
     assert_eq!(selective_issue["claims"], json!(selective_claims));
+    assert_eq!(selective_issue["anchor_intent"], json!(null));
+    assert_eq!(selective_issue["anchor_payload_hash"], json!(null));
     assert_eq!(
         selective_issue["credential_types"],
         json!(["VerifiableCredential", "IDCardVC"])

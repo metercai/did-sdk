@@ -5,7 +5,7 @@
 | Item | Value |
 |---|---|
 | Document | `did-sdk` interface contract and implementation specification |
-| Package | `did-sdk` |
+| Package | `did-sdk` `0.5.0-rc.1` (pre-release; final 0.5.0 tag pending R3 closure) |
 | Status | Normative |
 | Audience | user-facing SDKs, client applications, binding maintainers |
 | Normative | This document is the single source of truth for the DidSdk contract. |
@@ -29,6 +29,11 @@
 > All selective-disclosure and service-issued VC body construction, SD hashing and issuer proof
 > mechanics are did-sdk responsibilities; chain-sdk delegates to did-sdk and supplies issuer
 > signer, anchor and credential-status orchestration.
+>
+> **2026-12-19 anchor-confirmation pre-release update.** Service issuance now confirms the
+> `VcIssueRequest` anchor intent/payload hash **before** creating the credential anchor.
+> Handlers see `AnchorIntent` metadata (including idempotency key) and never an anchor id.
+> A missing/rejected handler performs no anchor write.
 
 ---
 
@@ -249,10 +254,12 @@ Contract notes:
   active DID as issuer. `sign_with_did_key` signs with the active DID; `sign_with_did` signs with
   the named local DID and leaves the active DID unchanged.
 - `issue_service_vc` uses a host `CredentialIssuer` (issuer DID + Ed25519 signer) and optionally
-  a host `CredentialAnchorProvider`. did-sdk builds the VC body, splits selective claims, calls
-  the provider with the anchor payload hash, writes `anchor_id` on success, confirms the final
-  `VcIssueRequest`, and signs the issuer proof. The provider is a host side effect; hosts that
-  reject after anchor creation must clean up or revoke the anchor.
+  a host `CredentialAnchorProvider`. did-sdk builds the VC body and splits selective claims,
+  obtains the provider's side-effect-free `AnchorIntent`, computes the anchor payload hash, and
+  confirms `VcIssueRequest` **before** creating the anchor. Only after approval does it call
+  `create_anchor`, write `anchor_id`, and sign the issuer proof. A rejected/missing handler or
+  handler error therefore leaves no anchor; a signer failure after anchor creation still requires
+  host cleanup.
 - VC storage APIs are keyed by the content hash (`vc_hash`, 64 lowercase hex). `store_vc` and
   `store_vc_with_disclosures` return that key. The old `anchor_id`-keyed lookup is not kept.
 - `resolve_did_key` and `resolve_did_peer` are local operations. `verify_vc` and `verify_vp` may
@@ -266,6 +273,9 @@ compatibility shims for the following surfaces:
 
 - `RequestHandler` callbacks take `&SignatureRequest`, `&VpRequest`, `&AuthorizationRequest` or
   `&VcIssueRequest` instead of positional arguments;
+- `VcIssueRequest` no longer has `anchor_id`; confirmation receives `anchor_intent` and
+  `anchor_payload_hash` before anchor creation, and `CredentialAnchorProvider` must implement
+  `anchor_intent()` plus `create_anchor(intent, payload_hash)`;
 - `SelfIdentityStateStore::save` takes `expected_revision` and state bytes, and manager reads use
   the refresh/revision rules in §10;
 - Python and Node handler events carry structured fields in place of the former minimal event
@@ -275,8 +285,8 @@ compatibility shims for the following surfaces:
   `store_vc_with_disclosures` return that key, and the former `anchor_id`-keyed accessors are
   removed;
 - `VerifiableCredential` carries optional standard `credentialStatus`; `VcIssueRequest` adds
-  `credential_status` and `anchor_id`, and the Python/Node handler events include the
-  corresponding fields;
+  `credential_status`, `anchor_intent` and `anchor_payload_hash`; the Python/Node handler events
+  include the corresponding fields and no longer include `anchor_id`;
 - credential storage and service-issued VC issuance use the extension APIs in §5.5
   (`CredentialStore`, `CredentialIssuer`, `CredentialAnchorProvider`,
   `CredentialStatusResolver`).
@@ -305,7 +315,8 @@ compatibility shims for the following surfaces:
 | `CredentialStore` | Host-injectable async port: `put(key, &StoredCredential)`, `get(key)`, `list()`, `remove(key)`; keys are 64 lowercase hex content hashes. |
 | `FileCredentialStore` | Built-in lazy local encrypted file implementation of `CredentialStore`; the only implementation shipped by the base. |
 | `CredentialIssuer` | Host issuer for service-issued VCs: `issuer_did()`, `verification_method()` (default `<issuer>#key-1`), `sign_credential(signing_input)`. |
-| `CredentialAnchorProvider` | Host anchor side effect for service-issued VC credential anchors: `create_anchor(payload_hash)` returns the anchor id. |
+| `CredentialAnchorProvider` | Host anchor policy for service-issued VCs: side-effect-free `anchor_intent()` returns `AnchorIntent`, and `create_anchor(intent, payload_hash)` returns the anchor id after confirmation. |
+| `AnchorIntent` | Host-defined anchor metadata: `anchor_type: Value`, `valid_until`, optional `subject`, `public_payload`, `service_id`, `idempotency_key`. Opaque to did-sdk. |
 | `CredentialStatus` | Host status result: `Valid`, `Revoked`, `Unknown`. |
 | `CredentialStatusResolver` | Host async extension `resolve(&VerifiableCredential) -> Result<CredentialStatus, DidSdkError>`; never invoked by base proof verification. |
 | `ServiceCredentialRequest` | `credential_type`, `credential_subject`, `disclosable: Vec<String>`, `expiration_date`, `credential_status`. |
@@ -313,7 +324,7 @@ compatibility shims for the following surfaces:
 | `SignatureRequest` | `signer_did`, `purpose`, `payload_summary`, `message_digest`, `message_len`, `requestor`; semantics in §2.5. |
 | `VpRequest` | `holder`, `challenge`, `domain`, `credential_types`, `credentials`, `disclosures`; semantics in §2.5. |
 | `AuthorizationRequest` | `fields`, `purpose`, `requestor`, `values`; semantics in §2.5. |
-| `VcIssueRequest` | `issuer`, `credential_types`, `credential_subject`, `claims`, `disclosures`, `credential_status`, `anchor_id`; semantics in §2.5. |
+| `VcIssueRequest` | `issuer`, `credential_types`, `credential_subject`, `claims`, `disclosures`, `credential_status`, `anchor_intent`, `anchor_payload_hash`; semantics in §2.5. |
 | `VerificationReason` | Stable snake_case enum: `issuer_unresolved`, `holder_unresolved`, `verification_method_invalid`, `proof_missing`, `proof_type_unsupported`, `proof_encoding_invalid`, `proof_invalid`, `expired`, `expiration_date_invalid`, `issuance_date_invalid`, `not_yet_valid`, `challenge_mismatch`, `credential_invalid`. |
 | `VcVerificationResult` | `verified`, `issuer_resolved`, `issuer_registered`, `reason: Option<VerificationReason>`. |
 | `VpVerificationResult` | `verified`, `holder_resolved`, `credentials`, `credential_disclosures: Vec<Vec<Disclosure>>`, `disclosure_count`, `reason: Option<VerificationReason>`. |
@@ -383,7 +394,8 @@ pub struct VcIssueRequest<'a> {
     pub claims: &'a serde_json::Value,
     pub disclosures: &'a [Disclosure],
     pub credential_status: Option<&'a serde_json::Value>,
-    pub anchor_id: Option<&'a str>,
+    pub anchor_intent: Option<&'a AnchorIntent>,
+    pub anchor_payload_hash: Option<&'a str>,
 }
 
 #[async_trait]
@@ -422,10 +434,10 @@ Request fields:
   selective splitting, and the derived `disclosures`. For a plain VC, `disclosures` is empty. The
   handler can therefore see both the hidden attribute values in `disclosures` and the resulting
   subject commitment. `credential_status` is the standard W3C status object/array when present;
-  `anchor_id` is the chain-sdk/profile linkage after a credential-anchor provider has run. The
-  issuer proof is signed only after `on_vc_issue` approves. Service issuance creates the
-  credential anchor before this callback (see §5.5.3); a rejecting host policy must clean up or
-  revoke that anchor.
+  `anchor_intent` and `anchor_payload_hash` describe the credential anchor that **would** be
+  created if this callback approves. They are `None` when no anchor provider is used. The issuer
+  proof is signed only after `on_vc_issue` approves, and service issuance creates the credential
+  anchor only after approval (see §5.5.3). `anchor_id` is no longer present at confirmation time.
 
 Responses contain `approved: bool` and `reason: Option<String>`. `approved == false` maps to
 `DidSdkError::UserRejected` by the SDK. A handler that returns an error propagates that error in
@@ -922,7 +934,8 @@ spec-compliant `did:peer` implementation.
   error when the DID cannot be resolved or the input is otherwise invalid.
 - A DID and its key are a pair. Using a key that does not belong to the selected DID, or a key
   from an incompatible namespace, is rejected rather than silently substituting another key.
-- VC issuance and VP construction also require confirmation; see §2.5 and §5.
+- VC issuance and VP construction also require confirmation; see §2.5 and §5. Service issuance
+  confirms the anchor intent/hash before creating the anchor.
 
 ---
 
@@ -1164,7 +1177,22 @@ pub trait CredentialIssuer: Send + Sync {
 
 #[async_trait]
 pub trait CredentialAnchorProvider: Send + Sync {
-    async fn create_anchor(&self, payload_hash: &str) -> Result<String, DidSdkError>;
+    fn anchor_intent(&self) -> AnchorIntent;
+    async fn create_anchor(
+        &self,
+        intent: &AnchorIntent,
+        payload_hash: &str,
+    ) -> Result<String, DidSdkError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorIntent {
+    pub anchor_type: serde_json::Value,
+    pub valid_until: u64,
+    pub subject: Option<serde_json::Value>,
+    pub public_payload: Option<serde_json::Value>,
+    pub service_id: Option<String>,
+    pub idempotency_key: Option<String>,
 }
 
 pub async fn issue_service_vc(
@@ -1178,10 +1206,13 @@ pub async fn issue_service_vc(
 `issue_service_vc` (1) validates issuer, type, subject object and expiration format; (2) splits
 the named disclosable claims using SD v2; (3) builds the unsigned VC body with optional
 `credentialStatus`; (4) if an anchor provider is supplied, computes the anchor payload hash
-(without `proof`/`anchor_id`), calls the provider, writes `anchor_id`; (5) calls
-`RequestHandler::on_vc_issue` with the final VC fields (including `credentialStatus` and
-`anchor_id`); and (6) signs the issuer proof using the host signer. The host must clean up or
-revoke an anchor if a later step (for example the confirmation callback or signer) fails.
+(without `proof`/`anchor_id`) and obtains its side-effect-free `AnchorIntent`; (5) calls
+`RequestHandler::on_vc_issue` with the final VC fields, including `credentialStatus`,
+`anchor_intent`, and `anchor_payload_hash`; (6) only after approval calls
+`create_anchor(intent, payload_hash)`, writes `anchor_id`; and (7) signs the issuer proof using
+the host signer. `create_anchor` receives the same intent the handler approved. A rejected or
+missing handler never calls `create_anchor`; if a later step (for example signer failure) fails
+after anchor creation, the host must clean up or revoke the anchor.
 
 A host that wants to enforce `credentialStatus` supplies a `CredentialStatusResolver` and
 evaluates it after base proof verification; the base verifier never invokes the resolver and
@@ -1579,7 +1610,7 @@ credential, disclosure and `values` objects retain their serialized field names.
 | `challenge` | `type`, `signer_did`, `purpose`, `payload_summary`, `message_digest`, `message_len`, `requestor` | `type`, `signerDid`, `purpose`, `payloadSummary`, `messageDigest`, `messageLen`, `requestor` |
 | `vp_request` | `type`, `holder`, `challenge`, `domain`, `credential_types`, `credentials`, `disclosures` | `type`, `holder`, `challenge`, `domain`, `credentialTypes`, `credentials`, `disclosures` |
 | `authorization_request` | `type`, `fields`, `purpose`, `requestor`, `values` | `type`, `fields`, `purpose`, `requestor`, `values` |
-| `vc_issue` | `type`, `issuer`, `credential_types`, `credential_subject`, `claims`, `disclosures`, `credential_status`, `anchor_id` | `type`, `issuer`, `credentialTypes`, `credentialSubject`, `claims`, `disclosures`, `credentialStatus`, `anchorId` |
+| `vc_issue` | `type`, `issuer`, `credential_types`, `credential_subject`, `claims`, `disclosures`, `credential_status`, `anchor_intent`, `anchor_payload_hash` | `type`, `issuer`, `credentialTypes`, `credentialSubject`, `claims`, `disclosures`, `credentialStatus`, `anchorIntent`, `anchorPayloadHash` |
 
 Node `messageLen` is a JavaScript number (the native event field is an `f64`); Python `message_len`
 is an integer. The field meanings are those of the corresponding Rust request in §2.5.
@@ -1624,7 +1655,7 @@ local FileCredentialStore are supported single-host local-file components under 
 | Key derivation | `derive_key` accepts only `ServiceDid` / Ed25519, returns an opaque zeroizing secret and never exports the seed. |
 | Signing-input authority | Only `keyvault_core::signing_input` defines the protocol signing byte layouts. |
 | User confirmation | Signature, VC issuance, VP and authorization requests require an installed handler and carry the structured data they approve; a missing handler is `ConfirmationUnavailable`, a valid denial is `UserRejected`, handler failures are not denials, and `AutoConfirmHandler` is explicit opt-in only. |
-| Consent data | Signature confirmation includes the signer, message digest and length; VP confirmation includes holder, challenge, domain, full credentials and disclosures; authorization confirmation includes actual signed values; VC-issue confirmation includes original claims and derived disclosures. |
+| Consent data | Signature confirmation includes the signer, message digest and length; VP confirmation includes holder, challenge, domain, full credentials and disclosures; authorization confirmation includes actual signed values; VC-issue confirmation includes original claims, derived disclosures, and the anchor intent/payload hash that would be committed. |
 | Proof metadata | `proof.created` is advisory and not checked by verification; VC issuer signatures exclude proof fields and a VP's own `proof.created` is outside its signing input. |
 | Verification-method selection | VC and VP proofs must name the exact document verification method and satisfy controller and purpose checks; unknown proof types are rejected. |
 | VP domain | The VP domain is signed and must be compared with the expected domain by the caller; `verify_vp` does not enforce an expected domain. |
@@ -1984,9 +2015,14 @@ Conformance is demonstrated by tests grouped along the contract spine:
   injection;
 - confirmation fail-closed behavior: missing handler returns `ConfirmationUnavailable`,
   `AutoConfirmHandler` is explicit opt-in, valid denial maps to `UserRejected`, callback failures
-  are not denials, and VC issuance calls `on_vc_issue` before signing;
+  are not denials, and VC issuance calls `on_vc_issue` before anchor creation and signing;
 - structured handler data: message digest/length and forwarded payload summary, full VP credentials
   and disclosures, authorization values, and original claims plus derived disclosures;
+- service-issuance consent ordering: handler rejection or no handler creates no anchor; an
+  approved handler sees anchor intent/payload hash/idempotency key; the provider receives the
+  approved intent unchanged;
+- binding `vc_issue` event shape: `anchor_intent`/`anchor_payload_hash` present and `anchor_id`
+  absent;
 - VC issuance, encrypted wallet storage, retrieval and removal, including rejection of plaintext
   or malformed VC storage files, first-run metadata/password initialization races, missing
   `.vc_meta`/`.vc_password` fail-closed behavior, private-file policy and CSPRNG failure errors;

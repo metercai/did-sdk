@@ -66,7 +66,8 @@ pub struct JsRequestHandlerEvent {
     pub credential_subject: Option<serde_json::Value>,
     pub claims: Option<serde_json::Value>,
     pub credential_status: Option<serde_json::Value>,
-    pub anchor_id: Option<String>,
+    pub anchor_intent: Option<serde_json::Value>,
+    pub anchor_payload_hash: Option<String>,
 }
 
 struct JsRequestHandler {
@@ -236,7 +237,10 @@ impl RequestHandler for JsRequestHandler {
                 serde_json::to_value(request.disclosures).unwrap_or(serde_json::Value::Null),
             ),
             credential_status: request.credential_status.cloned(),
-            anchor_id: request.anchor_id.map(str::to_owned),
+            anchor_intent: request
+                .anchor_intent
+                .and_then(|intent| serde_json::to_value(intent).ok()),
+            anchor_payload_hash: request.anchor_payload_hash.map(str::to_owned),
             ..Default::default()
         };
         Box::pin(async move {

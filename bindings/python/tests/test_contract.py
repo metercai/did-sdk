@@ -135,6 +135,9 @@ def test_handler_events_verification_and_delegation():
             assert vc_event["credential_subject"]["claims"]["name"] == "Alice"
             assert vc_event["claims"]["name"] == "Alice"
             assert vc_event["disclosures"] == []
+            assert "anchor_id" not in vc_event
+            assert vc_event["anchor_intent"] is None
+            assert vc_event["anchor_payload_hash"] is None
             assert "challenge" not in events[1]
             assert events[1]["signer_did"] == did
             assert events[1]["purpose"] == "challenge-demo"
