@@ -4,12 +4,12 @@
 
 面向 SDK / client 的 DID 基础 SDK：**DID methods + VC wallet + selective disclosure**。
 
-> 当前 pre-release：**`0.5.0-rc.1`**。服务签发 VC 会在写入 anchor 前确认 anchor intent；
-> 最终 `0.5.0` tag 等待跨仓库闭环。
+> 当前 pre-release：**`0.5.0-rc.1`**。`did-sdk` 是 client 侧库；宿主 profile 的 VC 签发会
+> 在写入 anchor 前确认 anchor intent。
 
 一个 `DidSdk` 类型，覆盖本地 DID/密钥、VC 签发与持有、选择性披露和 VC/VP 校验；Rust API 还通过
-`SelfIdentityManager` 提供 Self Identity 进程身份自举。服务侧能力（如 `did:web`、参与方/发行方
-签名、服务侧 VC 组装、链访问）由上层 SDK 提供，不在本仓库范围内。
+`SelfIdentityManager` 提供 Self Identity 宿主进程身份自举。宿主提供的能力（如 `did:web`、参与方/发行方
+签名、宿主 profile VC 组装、链访问）由外部 SDK 提供，不在本仓库范围内。
 
 ## 能力
 
