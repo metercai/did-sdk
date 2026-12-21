@@ -37,7 +37,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )),
     )
     .await?;
-    let initial = manager.generate(Some("mail-service")).await?;
+    let host_home = did_sdk::canonical_host_home(dir.path())?;
+    let host_id = did_sdk::derive_host_self_id(&host_home, "example-machine")?;
+    let initial = manager.create(&host_id, Some("mail-service")).await?;
     let identity = manager.rotate(&initial.self_id).await?;
     let history = manager.history(&identity.self_id).await?;
     let vault_keys = vault.list_keys(Some(KeyNamespace::ClientDid)).await?;

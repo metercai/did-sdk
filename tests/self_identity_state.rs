@@ -37,7 +37,7 @@ async fn state_persists_across_restart_with_memory_store() {
     let vault: Arc<dyn KeyVault> = Arc::new(MemoryKeystore::new());
     let store = memory_store();
     let manager = open_manager(vault.clone(), KeyNamespace::ServiceDid, store.clone()).await;
-    let first = manager.generate(Some("svc")).await.unwrap();
+    let first = manager.create("service-a", Some("svc")).await.unwrap();
     let second = manager.rotate(&first.self_id).await.unwrap();
     drop(manager);
 
@@ -73,7 +73,7 @@ async fn state_persists_across_restart_with_file_store() {
         Arc::new(FileSelfIdentityStateStore::new(&state_path));
 
     let manager = open_manager(vault.clone(), KeyNamespace::IssuerDid, store).await;
-    let first = manager.generate(None).await.unwrap();
+    let first = manager.create("issuer-a", None).await.unwrap();
     let second = manager.rotate(&first.self_id).await.unwrap();
     assert!(state_path.exists(), "file state store must be written");
     drop(manager);
@@ -150,7 +150,7 @@ async fn file_state_store_lock_wait_is_offloaded_from_async_worker() {
 async fn activate_and_revoke_state_invariants() {
     let vault: Arc<dyn KeyVault> = Arc::new(MemoryKeystore::new());
     let manager = open_manager(vault, KeyNamespace::ClientDid, memory_store()).await;
-    let first = manager.generate(None).await.unwrap();
+    let first = manager.create("client-a", None).await.unwrap();
     let second = manager.rotate(&first.self_id).await.unwrap();
 
     let history = manager.history(&second.self_id).await.unwrap();
@@ -165,7 +165,6 @@ async fn activate_and_revoke_state_invariants() {
             .iter()
             .all(|entry| entry.active_did != second.active_did)
     );
-    assert!(manager.load(&first.self_id).await.unwrap().is_none());
 
     let activated = manager
         .activate(&second.self_id, &first.active_did)
@@ -173,7 +172,15 @@ async fn activate_and_revoke_state_invariants() {
         .unwrap();
     assert_eq!(activated.active_did, first.active_did);
     assert_eq!(activated.state, SelfIdentityState::Active);
-    assert!(manager.load(&second.self_id).await.unwrap().is_none());
+    assert_eq!(
+        manager
+            .load(&first.self_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .active_did,
+        first.active_did
+    );
 
     // Activating a history DID removes it from history; the current DID is never
     // present in history.
@@ -190,7 +197,7 @@ async fn activate_and_revoke_state_invariants() {
                 && entry.state == SelfIdentityState::Inactive)
     );
 
-    // Revoking a history DID resolves the lineage through the current self_id.
+    // Revoking a history DID resolves through the stable self_id.
     manager
         .revoke(&first.self_id, &second.active_did)
         .await
@@ -207,9 +214,9 @@ async fn activate_and_revoke_state_invariants() {
         Err(DidSdkError::SelfIdentityRevoked(_))
     ));
 
-    // Revoking the current DID through an older lineage handle also works.
+    // Revoking the current DID uses the same stable self_id.
     manager
-        .revoke(&second.self_id, &first.active_did)
+        .revoke(&first.self_id, &first.active_did)
         .await
         .unwrap();
     assert_eq!(manager.active_did(&first.self_id).await.unwrap(), None);
@@ -270,7 +277,7 @@ impl KeyVault for WrongKeyVault {
 async fn restore_rejects_missing_wrong_or_wrong_namespace_key() {
     let vault: Arc<dyn KeyVault> = Arc::new(MemoryKeystore::new());
     let manager = open_manager(vault.clone(), KeyNamespace::ClientDid, memory_store()).await;
-    let identity = manager.generate(None).await.unwrap();
+    let identity = manager.create("client-a", None).await.unwrap();
     let backup = manager.backup().await.unwrap();
 
     // Missing key: a manager backed by a different, empty vault.
@@ -294,7 +301,7 @@ async fn restore_rejects_missing_wrong_or_wrong_namespace_key() {
     // Wrong namespace for the backup's identities.
     let namespace_mismatch =
         open_manager(vault.clone(), KeyNamespace::ServiceDid, memory_store()).await;
-    let existing = namespace_mismatch.generate(None).await.unwrap();
+    let existing = namespace_mismatch.create("service-a", None).await.unwrap();
     assert!(matches!(
         namespace_mismatch.restore(&backup).await,
         Err(DidSdkError::SelfIdentityBindingInvalid)

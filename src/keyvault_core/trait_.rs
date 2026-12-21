@@ -13,6 +13,8 @@ pub enum KeyNamespace {
     ParticipantDid,
     /// 客户端 DID 密钥（ed25519）。
     ClientDid,
+    /// 本地 Host 身份密钥（ed25519），例如 Gateway Host。
+    HostDid,
     /// 服务实例身份密钥（ed25519）。
     ServiceDid,
     /// 服务 anchor issuer 密钥（ed25519）。
@@ -28,6 +30,7 @@ impl KeyNamespace {
             Self::ChainAccount => "chain-account/",
             Self::ParticipantDid => "participant-did/",
             Self::ClientDid => "client-did/",
+            Self::HostDid => "host-did/",
             Self::ServiceDid => "service-did/",
             Self::IssuerDid => "issuer-did/",
             Self::Attestation => "attestation/",
@@ -40,6 +43,7 @@ impl KeyNamespace {
             Self::ChainAccount => "chain-account",
             Self::ParticipantDid => "participant-did",
             Self::ClientDid => "client-did",
+            Self::HostDid => "host-did",
             Self::ServiceDid => "service-did",
             Self::IssuerDid => "issuer-did",
             Self::Attestation => "attestation",
@@ -54,6 +58,8 @@ impl KeyNamespace {
             Some(Self::ParticipantDid)
         } else if key_id.starts_with(Self::ClientDid.prefix()) {
             Some(Self::ClientDid)
+        } else if key_id.starts_with(Self::HostDid.prefix()) {
+            Some(Self::HostDid)
         } else if key_id.starts_with(Self::ServiceDid.prefix()) {
             Some(Self::ServiceDid)
         } else if key_id.starts_with(Self::IssuerDid.prefix()) {
@@ -71,6 +77,7 @@ impl KeyNamespace {
             Self::ChainAccount => 0x01,
             Self::ParticipantDid => 0x02,
             Self::ClientDid => 0x03,
+            Self::HostDid => 0x07,
             Self::ServiceDid => 0x04,
             Self::IssuerDid => 0x05,
             Self::Attestation => 0x06,
@@ -83,6 +90,7 @@ impl KeyNamespace {
             0x01 => Some(Self::ChainAccount),
             0x02 => Some(Self::ParticipantDid),
             0x03 => Some(Self::ClientDid),
+            0x07 => Some(Self::HostDid),
             0x04 => Some(Self::ServiceDid),
             0x05 => Some(Self::IssuerDid),
             0x06 => Some(Self::Attestation),
@@ -96,6 +104,7 @@ impl KeyNamespace {
             Self::ChainAccount => KeyAlgorithm::Sr25519,
             Self::ParticipantDid
             | Self::ClientDid
+            | Self::HostDid
             | Self::ServiceDid
             | Self::IssuerDid
             | Self::Attestation => KeyAlgorithm::Ed25519,

@@ -24,10 +24,14 @@ async fn new_manager(namespace: KeyNamespace) -> SelfIdentityManager {
 }
 
 #[tokio::test]
-async fn generate_and_load_identity_did() {
+async fn create_and_load_stable_identity() {
     let manager = new_manager(KeyNamespace::ClientDid).await;
-    let identity = manager.generate(Some("client")).await.expect("generate");
-    assert_eq!(identity.self_id, identity.active_did);
+    let identity = manager
+        .create("client-host", Some("client"))
+        .await
+        .expect("create");
+    assert_eq!(identity.self_id, "client-host");
+    assert_ne!(identity.self_id, identity.active_did);
     assert_eq!(identity.label.as_deref(), Some("client"));
     assert_eq!(identity.state, SelfIdentityState::Active);
     assert!(identity.active_did.starts_with("did:key:"));
@@ -48,19 +52,11 @@ async fn generate_and_load_identity_did() {
 #[tokio::test]
 async fn rotate_history_and_revoke() {
     let manager = new_manager(KeyNamespace::ServiceDid).await;
-    let first = manager.generate(None).await.expect("generate");
+    let first = manager.create("service-a", None).await.expect("create");
     let second = manager.rotate(&first.self_id).await.expect("rotate");
-    assert_eq!(second.self_id, second.active_did);
-    assert_ne!(second.self_id, first.self_id);
+    assert_eq!(second.self_id, first.self_id);
+    assert_ne!(second.active_did, first.active_did);
     assert_eq!(second.state, SelfIdentityState::Active);
-    assert_eq!(
-        manager
-            .history(&second.self_id)
-            .await
-            .expect("history")
-            .len(),
-        1
-    );
     assert_eq!(
         manager
             .history(&first.self_id)
@@ -69,7 +65,15 @@ async fn rotate_history_and_revoke() {
             .len(),
         1
     );
-    assert!(manager.load(&first.self_id).await.expect("load").is_none());
+    assert_eq!(
+        manager
+            .load(&first.self_id)
+            .await
+            .expect("load")
+            .expect("exists")
+            .active_did,
+        second.active_did
+    );
     assert_eq!(
         manager
             .load(&second.self_id)
@@ -101,7 +105,7 @@ async fn backup_restore_preserves_history() {
         SelfIdentityManager::open(vault.clone(), KeyNamespace::IssuerDid, None, memory_store())
             .await
             .expect("open");
-    let first = manager.generate(None).await.expect("generate");
+    let first = manager.create("issuer-a", None).await.expect("create");
     let second = manager.rotate(&first.self_id).await.expect("rotate");
     let backup = manager.backup().await.expect("backup");
 
@@ -122,6 +126,43 @@ async fn backup_restore_preserves_history() {
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].active_did, first.active_did);
     assert_eq!(history[0].state, SelfIdentityState::Inactive);
+}
+
+#[tokio::test]
+async fn ensure_and_rekey_preserve_stable_identity() {
+    let manager = new_manager(KeyNamespace::ClientDid).await;
+    let first = manager.ensure("client-a", None).await.expect("ensure");
+    let same = manager
+        .ensure("client-a", None)
+        .await
+        .expect("ensure again");
+    assert_eq!(first, same);
+
+    let rekeyed = manager.rekey("client-a", None).await.expect("rekey");
+    assert_eq!(rekeyed.self_id, "client-a");
+    assert_ne!(rekeyed.active_did, first.active_did);
+    let history = manager.history("client-a").await.expect("history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].active_did, first.active_did);
+    assert_eq!(history[0].state, SelfIdentityState::Inactive);
+
+    manager
+        .revoke("client-a", &rekeyed.active_did)
+        .await
+        .expect("revoke current");
+    assert!(matches!(
+        manager.ensure("client-a", None).await,
+        Err(DidSdkError::SelfIdentityRevoked(_))
+    ));
+    let recovered = manager
+        .rekey("client-a", None)
+        .await
+        .expect("rekey revoked");
+    assert_eq!(recovered.self_id, "client-a");
+    assert_eq!(recovered.state, SelfIdentityState::Active);
+    assert_ne!(recovered.active_did, rekeyed.active_did);
+
+    assert!(manager.create("client-a", None).await.is_err());
 }
 
 struct TestProvider;

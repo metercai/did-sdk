@@ -310,19 +310,33 @@ fn save_identity_state_file(
     })
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ManagerState {
+    #[serde(default)]
+    schema_version: u32,
     identities: HashMap<String, SelfIdentity>,
     history: HashMap<String, Vec<SelfIdentity>>,
-    #[serde(default)]
-    lineages: HashMap<String, String>,
     #[serde(default)]
     revision: u64,
 }
 
+const MANAGER_SCHEMA_VERSION: u32 = 2;
+
+impl Default for ManagerState {
+    fn default() -> Self {
+        Self {
+            schema_version: MANAGER_SCHEMA_VERSION,
+            identities: HashMap::new(),
+            history: HashMap::new(),
+            revision: 0,
+        }
+    }
+}
+
 /// 本地自我身份生命周期管理器。
 ///
-/// 状态通过 `SelfIdentityStateStore` 持久化；ID=DID 模式下 `self_id == active_did`。
+/// 状态通过 `SelfIdentityStateStore` 持久化；`self_id` 是调用方提供的稳定身份，
+/// `active_did` 是当前可轮换 DID。
 pub struct SelfIdentityManager {
     vault: Arc<dyn KeyVault>,
     namespace: KeyNamespace,
@@ -369,10 +383,176 @@ impl SelfIdentityManager {
         self.namespace
     }
 
-    /// 生成一个新的本地 self identity；ID=DID 模式下 self_id 等于 DID。
-    pub async fn generate(&self, label: Option<&str>) -> Result<SelfIdentity, DidSdkError> {
+    /// 为一个调用方提供的稳定 `self_id` 生成首个本地身份。
+    pub async fn create(
+        &self,
+        self_id: &str,
+        label: Option<&str>,
+    ) -> Result<SelfIdentity, DidSdkError> {
+        validate_stable_self_id(self_id)?;
         let _guard = self.mutations.lock().await;
         let mut state = self.reconciled_state_locked().await?;
+        if state.identities.contains_key(self_id) || state.history.contains_key(self_id) {
+            return Err(DidSdkError::InvalidArgument(
+                "self identity already exists".into(),
+            ));
+        }
+        let identity = self.new_identity_locked(&state, self_id, label).await?;
+        let cleanup_key = identity.key_id.clone();
+        state
+            .identities
+            .insert(identity.self_id.clone(), identity.clone());
+        if let Err(error) = self.commit_state(state).await {
+            let _ = self.vault.delete(&cleanup_key).await;
+            return Err(error);
+        }
+        Ok(identity)
+    }
+
+    /// 确保稳定 `self_id` 已有一个 Active 本地身份；不存在时创建。
+    ///
+    /// 当前身份已被撤销时返回 `SelfIdentityRevoked`，调用方需显式 `rekey`；
+    /// 本方法不会静默替换已撤销身份。
+    pub async fn ensure(
+        &self,
+        self_id: &str,
+        label: Option<&str>,
+    ) -> Result<SelfIdentity, DidSdkError> {
+        validate_stable_self_id(self_id)?;
+        let _guard = self.mutations.lock().await;
+        let mut state = self.reconciled_state_locked().await?;
+        if let Some(existing) = state.identities.get(self_id).cloned() {
+            return match existing.state {
+                SelfIdentityState::Active => Ok(existing),
+                SelfIdentityState::Revoked => {
+                    Err(DidSdkError::SelfIdentityRevoked(self_id.to_string()))
+                }
+                SelfIdentityState::Inactive => Err(DidSdkError::InvalidArgument(
+                    "current self identity cannot be Inactive".into(),
+                )),
+            };
+        }
+        if state.history.contains_key(self_id) {
+            return Err(DidSdkError::InvalidArgument(
+                "self identity history exists without a current identity".into(),
+            ));
+        }
+        let identity = self.new_identity_locked(&state, self_id, label).await?;
+        let cleanup_key = identity.key_id.clone();
+        state
+            .identities
+            .insert(identity.self_id.clone(), identity.clone());
+        if let Err(error) = self.commit_state(state).await {
+            let _ = self.vault.delete(&cleanup_key).await;
+            return Err(error);
+        }
+        Ok(identity)
+    }
+
+    /// 为已有稳定 `self_id` 生成新 key/DID，并把旧 current 放入历史。
+    ///
+    /// 这用于 Host 同路径重装/丢失 key 后的本地恢复；它不会替调用方恢复
+    /// Gateway/链上的任何授权。过期的或缺失的 key 记录会成为历史中的 Revoked
+    /// 记录，新 key 成为当前 Active 身份。
+    pub async fn rekey(
+        &self,
+        self_id: &str,
+        label: Option<&str>,
+    ) -> Result<SelfIdentity, DidSdkError> {
+        validate_stable_self_id(self_id)?;
+        let _guard = self.mutations.lock().await;
+        let mut state = self.reconciled_state_locked().await?;
+        let previous = state.identities.get(self_id).cloned();
+        if previous.is_none() && state.history.contains_key(self_id) {
+            return Err(DidSdkError::InvalidArgument(
+                "self identity history exists without a current identity".into(),
+            ));
+        }
+        let next = self.new_identity_locked(&state, self_id, label).await?;
+        let cleanup_key = next.key_id.clone();
+        let now = now_unix();
+        if let Some(mut previous) = previous {
+            if previous.state == SelfIdentityState::Active {
+                previous.state = SelfIdentityState::Inactive;
+            }
+            previous.updated_at = now;
+            state
+                .history
+                .entry(self_id.to_string())
+                .or_default()
+                .push(previous);
+        }
+        state.identities.insert(self_id.to_string(), next.clone());
+        if let Err(error) = self.commit_state(state).await {
+            let _ = self.vault.delete(&cleanup_key).await;
+            return Err(error);
+        }
+        Ok(next)
+    }
+
+    /// 把一个已经存在的本地 key 采纳为稳定 `self_id` 的当前身份。
+    ///
+    /// 采用路径不再从 key 自动推导 stable ID；调用方必须显式提供 `self_id`。
+    /// 当前已有身份、或该 key/DID 已被其他身份使用时拒绝。
+    pub async fn adopt_key(
+        &self,
+        self_id: &str,
+        key_id: &KeyId,
+        label: Option<&str>,
+    ) -> Result<SelfIdentity, DidSdkError> {
+        validate_stable_self_id(self_id)?;
+        let _guard = self.mutations.lock().await;
+        let mut state = self.reconciled_state_locked().await?;
+        if let Some(existing) = state.identities.get(self_id).cloned() {
+            if existing.state == SelfIdentityState::Active && existing.key_id == *key_id {
+                return Ok(existing);
+            }
+            return Err(DidSdkError::InvalidArgument(
+                "self identity already has a current identity".into(),
+            ));
+        }
+        if state.history.contains_key(self_id) {
+            return Err(DidSdkError::InvalidArgument(
+                "self identity history exists without a current identity".into(),
+            ));
+        }
+        if key_id.namespace() != Some(self.namespace) {
+            return Err(DidSdkError::SelfIdentityBindingInvalid);
+        }
+        if state_contains_key(&state, key_id) {
+            return Err(DidSdkError::InvalidArgument(
+                "key is already recorded by another self identity".into(),
+            ));
+        }
+        let did = self.did_for_key(key_id).await?;
+        if state_contains_did(&state, &did) {
+            return Err(DidSdkError::InvalidArgument(
+                "DID is already recorded by another self identity".into(),
+            ));
+        }
+        let now = now_unix();
+        let identity = SelfIdentity {
+            self_id: self_id.to_string(),
+            active_did: did,
+            key_id: key_id.clone(),
+            label: label.map(str::to_owned),
+            state: SelfIdentityState::Active,
+            created_at: now,
+            updated_at: now,
+        };
+        state
+            .identities
+            .insert(identity.self_id.clone(), identity.clone());
+        self.commit_state(state).await?;
+        Ok(identity)
+    }
+
+    async fn new_identity_locked(
+        &self,
+        state: &ManagerState,
+        self_id: &str,
+        label: Option<&str>,
+    ) -> Result<SelfIdentity, DidSdkError> {
         let key_id = self
             .vault
             .generate(self.namespace, KeyAlgorithm::Ed25519)
@@ -386,27 +566,22 @@ impl SelfIdentityManager {
                 return Err(error);
             }
         };
+        if state_contains_did(state, &did) {
+            let _ = self.vault.delete(&cleanup_key).await;
+            return Err(DidSdkError::InvalidArgument(
+                "DID is already recorded by another self identity".into(),
+            ));
+        }
         let now = now_unix();
-        let identity = SelfIdentity {
-            self_id: did.clone(),
-            active_did: did.clone(),
+        Ok(SelfIdentity {
+            self_id: self_id.to_string(),
+            active_did: did,
             key_id,
             label: label.map(str::to_owned),
             state: SelfIdentityState::Active,
             created_at: now,
             updated_at: now,
-        };
-        state
-            .lineages
-            .insert(identity.self_id.clone(), identity.self_id.clone());
-        state
-            .identities
-            .insert(identity.self_id.clone(), identity.clone());
-        if let Err(error) = self.commit_state(state).await {
-            let _ = self.vault.delete(&cleanup_key).await;
-            return Err(error);
-        }
-        Ok(identity)
+        })
     }
 
     /// 列出当前本地身份（按 self_id 排序）。
@@ -446,53 +621,33 @@ impl SelfIdentityManager {
 
     /// 为同时存在的本地身份轮换出一个新 DID；旧 DID 进入 Inactive 历史。
     pub async fn rotate(&self, self_id: &str) -> Result<SelfIdentity, DidSdkError> {
+        validate_stable_self_id(self_id)?;
         let _guard = self.mutations.lock().await;
         let mut state = self.reconciled_state_locked().await?;
-        let lineage = lineage_for(&state, self_id);
-        let previous = current_for_lineage(&state, &lineage)
+        let previous = state
+            .identities
+            .get(self_id)
             .cloned()
             .ok_or_else(|| DidSdkError::SelfIdentityNotFound(self_id.to_string()))?;
         if previous.state != SelfIdentityState::Active {
             return Err(DidSdkError::SelfIdentityRevoked(self_id.to_string()));
         }
 
-        let key_id = self
-            .vault
-            .generate(self.namespace, KeyAlgorithm::Ed25519)
-            .await
-            .map_err(map_vault_err)?;
-        let cleanup_key = key_id.clone();
-        let did = match self.did_for_key(&key_id).await {
-            Ok(did) => did,
-            Err(error) => {
-                let _ = self.vault.delete(&cleanup_key).await;
-                return Err(error);
-            }
-        };
+        let next = self
+            .new_identity_locked(&state, self_id, previous.label.as_deref())
+            .await?;
+        let cleanup_key = next.key_id.clone();
         let now = now_unix();
         let mut previous = previous;
         previous.state = SelfIdentityState::Inactive;
         previous.updated_at = now;
 
-        let next = SelfIdentity {
-            self_id: did.clone(),
-            active_did: did.clone(),
-            key_id,
-            label: previous.label.clone(),
-            state: SelfIdentityState::Active,
-            created_at: now,
-            updated_at: now,
-        };
-
-        state.identities.remove(&previous.self_id);
         state
             .history
-            .entry(lineage.clone())
+            .entry(self_id.to_string())
             .or_default()
             .push(previous);
-        state.lineages.insert(did.clone(), lineage.clone());
-        state.lineages.insert(self_id.to_string(), lineage);
-        state.identities.insert(did.clone(), next.clone());
+        state.identities.insert(self_id.to_string(), next.clone());
         if let Err(error) = self.commit_state(state).await {
             let _ = self.vault.delete(&cleanup_key).await;
             return Err(error);
@@ -502,10 +657,12 @@ impl SelfIdentityManager {
 
     /// 在已有历史 DID 中切换当前 active DID。
     pub async fn activate(&self, self_id: &str, did: &str) -> Result<SelfIdentity, DidSdkError> {
+        validate_stable_self_id(self_id)?;
         let _guard = self.mutations.lock().await;
         let mut state = self.reconciled_state_locked().await?;
-        let lineage = lineage_for(&state, self_id);
-        let current = current_for_lineage(&state, &lineage)
+        let current = state
+            .identities
+            .get(self_id)
             .cloned()
             .ok_or_else(|| DidSdkError::SelfIdentityNotFound(self_id.to_string()))?;
         if current.state != SelfIdentityState::Active {
@@ -516,7 +673,7 @@ impl SelfIdentityManager {
         }
         let target = state
             .history
-            .get(&lineage)
+            .get(self_id)
             .and_then(|history| history.iter().find(|entry| entry.active_did == did))
             .cloned()
             .ok_or_else(|| DidSdkError::SelfIdentityNotFound(format!("{self_id}:{did}")))?;
@@ -528,38 +685,38 @@ impl SelfIdentityManager {
         previous.state = SelfIdentityState::Inactive;
         previous.updated_at = now_unix();
         let mut next = target;
-        next.self_id = next.active_did.clone();
+        next.self_id = self_id.to_string();
         next.state = SelfIdentityState::Active;
         next.updated_at = now_unix();
 
-        state.identities.remove(&previous.self_id);
-        if let Some(history) = state.history.get_mut(&lineage) {
-            history.retain(|entry| entry.self_id != next.self_id);
+        if let Some(history) = state.history.get_mut(self_id) {
+            history.retain(|entry| entry.active_did != next.active_did);
             history.push(previous);
         }
-        state.lineages.insert(next.self_id.clone(), lineage);
-        state.identities.insert(next.self_id.clone(), next.clone());
+        state.identities.insert(self_id.to_string(), next.clone());
         self.commit_state(state).await?;
         Ok(next)
     }
 
     /// 撤销当前（或历史）DID。
     pub async fn revoke(&self, self_id: &str, did: &str) -> Result<(), DidSdkError> {
+        validate_stable_self_id(self_id)?;
         let _guard = self.mutations.lock().await;
         let mut state = self.reconciled_state_locked().await?;
-        let lineage = lineage_for(&state, self_id);
-        let current = current_for_lineage(&state, &lineage)
+        let current = state
+            .identities
+            .get(self_id)
             .cloned()
             .ok_or_else(|| DidSdkError::SelfIdentityNotFound(self_id.to_string()))?;
         if current.active_did == did {
             let mut revoked = current;
             revoked.state = SelfIdentityState::Revoked;
             revoked.updated_at = now_unix();
-            state.identities.insert(revoked.self_id.clone(), revoked);
+            state.identities.insert(self_id.to_string(), revoked);
             self.commit_state(state).await?;
             return Ok(());
         }
-        if let Some(history) = state.history.get_mut(&lineage) {
+        if let Some(history) = state.history.get_mut(self_id) {
             if let Some(entry) = history.iter_mut().find(|entry| entry.active_did == did) {
                 entry.state = SelfIdentityState::Revoked;
                 entry.updated_at = now_unix();
@@ -579,83 +736,7 @@ impl SelfIdentityManager {
             .state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let lineage = lineage_for(&state, self_id);
-        let current = current_for_lineage(&state, &lineage);
-        let mut history = state.history.get(&lineage).cloned().unwrap_or_default();
-        if let Some(current) = current {
-            history.retain(|entry| entry.self_id != current.self_id);
-        }
-        Ok(history)
-    }
-
-    /// 显式把 KeyVault namespace 中尚未纳入管理器的 key 导入为独立 Active 身份。
-    pub async fn import_existing_keys(&self) -> Result<Vec<SelfIdentity>, DidSdkError> {
-        let _guard = self.mutations.lock().await;
-        let mut state = self.reconciled_state_locked().await?;
-        let mut known: HashSet<String> = state
-            .identities
-            .values()
-            .map(|identity| identity.key_id.0.clone())
-            .chain(
-                state
-                    .history
-                    .values()
-                    .flat_map(|history| history.iter().map(|entry| entry.key_id.0.clone())),
-            )
-            .collect();
-        let mut known_dids: HashSet<String> = state
-            .identities
-            .values()
-            .map(|identity| identity.active_did.clone())
-            .chain(
-                state
-                    .history
-                    .values()
-                    .flat_map(|history| history.iter().map(|entry| entry.active_did.clone())),
-            )
-            .collect();
-        let mut imported = Vec::new();
-        for key_id in self
-            .vault
-            .list_keys(Some(self.namespace))
-            .await
-            .map_err(map_vault_err)?
-        {
-            if known.contains(&key_id.0) {
-                continue;
-            }
-            let did = match self.did_for_key(&key_id).await {
-                Ok(did) => did,
-                Err(DidSdkError::UnsupportedDidMethod(_)) => continue,
-                Err(error) => return Err(error),
-            };
-            if known_dids.contains(&did) {
-                continue;
-            }
-            let now = now_unix();
-            let identity = SelfIdentity {
-                self_id: did.clone(),
-                active_did: did.clone(),
-                key_id,
-                label: None,
-                state: SelfIdentityState::Active,
-                created_at: now,
-                updated_at: now,
-            };
-            state
-                .lineages
-                .insert(identity.self_id.clone(), identity.self_id.clone());
-            state
-                .identities
-                .insert(identity.self_id.clone(), identity.clone());
-            known.insert(identity.key_id.0.clone());
-            known_dids.insert(identity.active_did.clone());
-            imported.push(identity);
-        }
-        if !imported.is_empty() {
-            self.commit_state(state).await?;
-        }
-        Ok(imported)
+        Ok(state.history.get(self_id).cloned().unwrap_or_default())
     }
 
     /// 导出 manager 的本地状态，不导出 seed。
@@ -688,7 +769,7 @@ impl SelfIdentityManager {
             .chain(current.history.values().flatten())
             .filter(|identity| identity.state == SelfIdentityState::Revoked)
         {
-            let revoked_in_backup = find_identity(&state, &identity.self_id)
+            let revoked_in_backup = find_identity(&state, &identity.self_id, &identity.active_did)
                 .is_some_and(|restored| restored.state == SelfIdentityState::Revoked);
             if !revoked_in_backup {
                 return Err(DidSdkError::InvalidArgument(
@@ -795,10 +876,7 @@ impl SelfIdentityManager {
                 }
             }
             None => {
-                if !in_memory.identities.is_empty()
-                    || !in_memory.history.is_empty()
-                    || !in_memory.lineages.is_empty()
-                {
+                if !in_memory.identities.is_empty() || !in_memory.history.is_empty() {
                     return Err(DidSdkError::BackendUnavailable(
                         "self identity state file disappeared".into(),
                     ));
@@ -830,43 +908,35 @@ impl SelfIdentityManager {
             .into_iter()
             .map(|key_id| key_id.0)
             .collect();
-        let mut checks: Vec<(String, KeyId, String)> = Vec::new();
+        let mut checks: Vec<(KeyId, String)> = Vec::new();
         checks.extend(
             state
                 .identities
                 .values()
-                .map(|identity| {
-                    (
-                        identity.self_id.clone(),
-                        identity.key_id.clone(),
-                        identity.active_did.clone(),
-                    )
-                })
+                .map(|identity| (identity.key_id.clone(), identity.active_did.clone()))
                 .collect::<Vec<_>>(),
         );
         for entries in state.history.values() {
-            checks.extend(entries.iter().map(|entry| {
-                (
-                    entry.self_id.clone(),
-                    entry.key_id.clone(),
-                    entry.active_did.clone(),
-                )
-            }));
+            checks.extend(
+                entries
+                    .iter()
+                    .map(|entry| (entry.key_id.clone(), entry.active_did.clone())),
+            );
         }
         let mut cache: HashMap<KeyId, Option<String>> = HashMap::new();
-        let mut validity: HashMap<String, bool> = HashMap::new();
-        for (self_id, key_id, active_did) in checks {
+        let mut validity: HashMap<KeyId, bool> = HashMap::new();
+        for (key_id, active_did) in checks {
             let present = keys.contains(&key_id.0);
             let derived = if present {
                 self.key_did_cached(&mut cache, &key_id).await?
             } else {
                 None
             };
-            validity.insert(self_id, derived.as_deref() == Some(active_did.as_str()));
+            validity.insert(key_id, derived.as_deref() == Some(active_did.as_str()));
         }
         let now = now_unix();
         for identity in state.identities.values_mut() {
-            if !validity.get(&identity.self_id).copied().unwrap_or(false)
+            if !validity.get(&identity.key_id).copied().unwrap_or(false)
                 && identity.state != SelfIdentityState::Revoked
             {
                 identity.state = SelfIdentityState::Revoked;
@@ -875,7 +945,7 @@ impl SelfIdentityManager {
         }
         for entries in state.history.values_mut() {
             for entry in entries.iter_mut() {
-                if !validity.get(&entry.self_id).copied().unwrap_or(false)
+                if !validity.get(&entry.key_id).copied().unwrap_or(false)
                     && entry.state != SelfIdentityState::Revoked
                 {
                     entry.state = SelfIdentityState::Revoked;
@@ -911,53 +981,48 @@ impl SelfIdentityManager {
     }
 
     fn validate_state_structure(&self, state: &ManagerState) -> Result<(), DidSdkError> {
-        let mut seen = HashSet::new();
+        if state.schema_version != MANAGER_SCHEMA_VERSION {
+            return Err(DidSdkError::InvalidArgument(format!(
+                "unsupported self identity state schema version {}",
+                state.schema_version
+            )));
+        }
+        let mut seen_keys = HashSet::new();
+        let mut seen_dids = HashSet::new();
         for (map_id, identity) in &state.identities {
             if map_id != &identity.self_id {
                 return Err(DidSdkError::InvalidArgument(
                     "self identity map key mismatch".into(),
                 ));
             }
-            if identity.self_id != identity.active_did {
-                return Err(DidSdkError::InvalidArgument(
-                    "self identity self_id must equal active_did".into(),
-                ));
-            }
+            validate_stable_self_id(&identity.self_id)?;
             if identity.state == SelfIdentityState::Inactive {
                 return Err(DidSdkError::InvalidArgument(
                     "current self identity cannot be Inactive".into(),
                 ));
             }
-            if !seen.insert(identity.self_id.clone()) {
+            if !seen_keys.insert(identity.key_id.0.clone()) {
                 return Err(DidSdkError::InvalidArgument(
-                    "duplicate self identity".into(),
+                    "duplicate self identity key".into(),
                 ));
             }
-            if !state.lineages.contains_key(&identity.self_id) {
+            if !seen_dids.insert(identity.active_did.clone()) {
                 return Err(DidSdkError::InvalidArgument(
-                    "missing lineage mapping".into(),
-                ));
-            }
-        }
-        let mut current_lineages = HashSet::new();
-        for identity in state.identities.values() {
-            let lineage = lineage_for(state, &identity.self_id);
-            if !current_lineages.insert(lineage) {
-                return Err(DidSdkError::InvalidArgument(
-                    "more than one current identity in a lineage".into(),
+                    "duplicate self identity DID".into(),
                 ));
             }
         }
-        let current_ids: HashSet<&str> = state
-            .identities
-            .values()
-            .map(|identity| identity.self_id.as_str())
-            .collect();
-        for (lineage, entries) in &state.history {
+        for (map_id, entries) in &state.history {
+            validate_stable_self_id(map_id)?;
+            if !state.identities.contains_key(map_id) {
+                return Err(DidSdkError::InvalidArgument(
+                    "history has no current self identity".into(),
+                ));
+            }
             for entry in entries {
-                if entry.self_id != entry.active_did {
+                if entry.self_id != *map_id {
                     return Err(DidSdkError::InvalidArgument(
-                        "history self_id must equal active_did".into(),
+                        "history self_id does not match its map key".into(),
                     ));
                 }
                 if entry.state == SelfIdentityState::Active {
@@ -965,45 +1030,16 @@ impl SelfIdentityManager {
                         "history identity cannot be Active".into(),
                     ));
                 }
-                if current_ids.contains(entry.self_id.as_str()) {
+                if !seen_keys.insert(entry.key_id.0.clone()) {
                     return Err(DidSdkError::InvalidArgument(
-                        "history contains current identity".into(),
+                        "duplicate self identity key in history".into(),
                     ));
                 }
-                if state.lineages.get(&entry.self_id) != Some(lineage) {
+                if !seen_dids.insert(entry.active_did.clone()) {
                     return Err(DidSdkError::InvalidArgument(
-                        "history lineage mismatch".into(),
+                        "duplicate self identity DID in history".into(),
                     ));
                 }
-                if !seen.insert(entry.self_id.clone()) {
-                    return Err(DidSdkError::InvalidArgument(
-                        "duplicate self identity in history".into(),
-                    ));
-                }
-            }
-            if !current_lineages.contains(lineage) {
-                return Err(DidSdkError::InvalidArgument(
-                    "history lineage has no current identity".into(),
-                ));
-            }
-        }
-        for self_id in &seen {
-            let Some(lineage) = state.lineages.get(self_id) else {
-                return Err(DidSdkError::InvalidArgument(
-                    "missing lineage mapping".into(),
-                ));
-            };
-            if state.lineages.get(lineage) != Some(lineage) || !seen.contains(lineage) {
-                return Err(DidSdkError::InvalidArgument(
-                    "lineage mapping must be rooted at a recorded self identity".into(),
-                ));
-            }
-        }
-        for self_id in state.lineages.keys() {
-            if !seen.contains(self_id) {
-                return Err(DidSdkError::InvalidArgument(
-                    "lineage mapping references an unreachable self identity".into(),
-                ));
             }
         }
         Ok(())
@@ -1055,29 +1091,50 @@ impl SelfIdentityManager {
     }
 }
 
-fn lineage_for(state: &ManagerState, self_id: &str) -> String {
-    state
-        .lineages
-        .get(self_id)
-        .cloned()
-        .unwrap_or_else(|| self_id.to_string())
+fn validate_stable_self_id(self_id: &str) -> Result<(), DidSdkError> {
+    if self_id.is_empty()
+        || self_id.len() > 256
+        || self_id.trim() != self_id
+        || self_id.chars().any(char::is_control)
+    {
+        return Err(DidSdkError::InvalidArgument(
+            "self_id must be a non-empty, single-line stable identifier".into(),
+        ));
+    }
+    Ok(())
 }
 
-fn current_for_lineage<'a>(state: &'a ManagerState, lineage: &str) -> Option<&'a SelfIdentity> {
+fn state_contains_key(state: &ManagerState, key_id: &KeyId) -> bool {
     state
         .identities
         .values()
-        .find(|identity| lineage_for(state, &identity.self_id) == lineage)
+        .chain(state.history.values().flatten())
+        .any(|identity| identity.key_id == *key_id)
 }
 
-fn find_identity<'a>(state: &'a ManagerState, self_id: &str) -> Option<&'a SelfIdentity> {
-    state.identities.get(self_id).or_else(|| {
-        state
-            .history
-            .values()
-            .flatten()
-            .find(|identity| identity.self_id == self_id)
-    })
+fn state_contains_did(state: &ManagerState, did: &str) -> bool {
+    state
+        .identities
+        .values()
+        .chain(state.history.values().flatten())
+        .any(|identity| identity.active_did == did)
+}
+
+fn find_identity<'a>(
+    state: &'a ManagerState,
+    self_id: &str,
+    did: &str,
+) -> Option<&'a SelfIdentity> {
+    state
+        .identities
+        .get(self_id)
+        .filter(|identity| identity.active_did == did)
+        .or_else(|| {
+            state
+                .history
+                .get(self_id)
+                .and_then(|history| history.iter().find(|identity| identity.active_did == did))
+        })
 }
 
 fn now_unix() -> u64 {

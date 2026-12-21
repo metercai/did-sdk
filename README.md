@@ -5,18 +5,16 @@
 `did-sdk` is the base DID, VC-wallet and selective-disclosure SDK for user-facing SDKs and
 clients: **DID methods + VC wallet + selective disclosure + anchor evidence verification**.
 
-> Current release: **`0.5.0`**. `did-sdk` is a client-side library; host-profile
+> Current release: **`0.6.0`**. `did-sdk` is a client-side library; host-profile
 > credentials confirm the anchor intent before creating an anchor, and the base exposes the
 > shared anchor evidence verification layer.
 >
-> **0.5.0 breaking changes:** the RequestHandler is required for every signature, VP, authorization
-> and VC-issuance operation (no handler → `ConfirmationUnavailable`; there is no implicit
-> auto-confirm); `SelfIdentityManager` is opened with an explicit revision-checked
-> `SelfIdentityStateStore` and does not import existing keys implicitly; VC storage is keyed by the
-> content hash (`vc_hash`) and `store_vc` returns that key; host-profile VC issuance confirms an
-> `AnchorIntent`/payload hash before anchor creation. Old v0.4 Self Identity state and VC storage
-> are not migrated automatically. See the [interface contract](docs/DidSdk-Interface-Contract.md)
-> for the complete API.
+> **0.6.0 breaking changes:** `SelfIdentity.self_id` is now a caller-supplied stable identifier
+> (for example a HostID or ServiceID) instead of equalling the active DID; state schema v2 is
+> required and old ID=DID state is rejected. HostID helpers (`host_id`) and the `HostDid` key
+> namespace are available. `SelfIdentityManager::generate`/`import_existing_keys` are replaced by
+> explicit stable-ID operations. VC storage and RequestHandler requirements from 0.5.0 remain.
+> See the [interface contract](docs/DidSdk-Interface-Contract.md) for the complete API.
 
 One `DidSdk` type covers local DIDs and keys, VC issuance and holding, selective disclosure and
 VC/VP verification. The Rust API also provides Self Identity host-process bootstrap through
@@ -100,7 +98,7 @@ let manager = SelfIdentityManager::open(
     None,
     Arc::new(MemorySelfIdentityStateStore::new()),
 ).await?;
-let identity = manager.generate(Some("mail-service")).await?;
+let identity = manager.create("mail-service", Some("mail-service")).await?;
 ```
 
 `AutoConfirmHandler` is an explicit development/test policy. Production hosts should install a

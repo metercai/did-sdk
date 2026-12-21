@@ -189,6 +189,7 @@ impl FileKeystore {
             KeyNamespace::ChainAccount,
             KeyNamespace::ParticipantDid,
             KeyNamespace::ClientDid,
+            KeyNamespace::HostDid,
             KeyNamespace::ServiceDid,
             KeyNamespace::IssuerDid,
             KeyNamespace::Attestation,

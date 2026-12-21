@@ -6,6 +6,7 @@
 pub mod anchor;
 pub mod config;
 pub mod error;
+pub mod host_id;
 pub mod keyvault_core;
 pub mod sd;
 pub mod server_request;
@@ -36,6 +37,7 @@ pub use config::{
     build_did_sdk_with_vault_credential_store_and_resolver,
 };
 pub use error::DidSdkError;
+pub use host_id::{canonical_host_home, derive_host_self_id, machine_fingerprint};
 pub use resolver::DidResolver;
 pub use self_identity::{
     FileSelfIdentityStateStore, MemorySelfIdentityStateStore, SelfIdentity,

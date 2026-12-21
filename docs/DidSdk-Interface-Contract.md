@@ -577,12 +577,13 @@ isolation classes, not an authorization model; each host still enforces its own 
 | `ChainAccount` | `chain-account/` | Sr25519 only | Chain account / extrinsic signing |
 | `ParticipantDid` | `participant-did/` | Ed25519 only | Service participant DID, VC, assertions |
 | `ClientDid` | `client-did/` | Ed25519 only | Client DID and VP |
+| `HostDid` | `host-did/` | Ed25519 only | Local Host identity key, e.g. Gateway Host |
 | `ServiceDid` | `service-did/` | Ed25519 only | Service instance identity |
 | `IssuerDid` | `issuer-did/` | Ed25519 only | Service anchor issuer |
 | `Attestation` | `attestation/` | Ed25519 only | Dedicated attestation signer |
 
 Invalid namespace/algorithm combinations are rejected with `AlgorithmMismatch`.
-`ServiceDid`, `IssuerDid` and `Attestation` are independent namespaces: they must not reuse
+`HostDid`, `ServiceDid`, `IssuerDid` and `Attestation` are independent namespaces: they must not reuse
 `ClientDid`, `ParticipantDid` or `ChainAccount` keys, and a key from one namespace cannot be
 used through another namespace's signing entry point. A ServiceDID, IssuerDID, attestation key
 and chain-account key are distinct keys.
@@ -593,6 +594,7 @@ pub struct KeyId(pub String);
 // chain-account/<valid SS58 account id>
 // participant-did/did_key_<multibase>
 // client-did/did_key_<multibase>
+// host-did/did_key_<multibase>
 // service-did/did_key_<multibase>
 // issuer-did/did_key_<multibase>
 // attestation/did_key_<multibase>
@@ -610,6 +612,7 @@ The namespace gate is enforced by `sign_checked`:
 | Chain extrinsic | `ChainAccount` | `Sr25519` |
 | Participant assertion / VC | `ParticipantDid` | `Ed25519` |
 | Client DID signature / VP | `ClientDid` | `Ed25519` |
+| Local Host identity key | `HostDid` | `Ed25519` |
 | Service instance identity signing | `ServiceDid` | `Ed25519` |
 | Issuer / anchor assertion signing | `IssuerDid` | `Ed25519` |
 | Attestation signing | `Attestation` | `Ed25519` |
@@ -1770,7 +1773,7 @@ local FileCredentialStore are supported single-host local-file components under 
 |---|---|
 | Key isolation | Private keys never leave the host `KeyVault`; no export API exists. |
 | Namespace and algorithm gate | Local DID signing and key attachment use the expected namespace and Ed25519 algorithm. |
-| Extension namespaces | `ServiceDid`, `IssuerDid` and `Attestation` are independent host-selected key classes and cannot reuse client, participant, chain-account or each other's keys. |
+| Extension namespaces | `HostDid`, `ServiceDid`, `IssuerDid` and `Attestation` are independent host-selected key classes and cannot reuse client, participant, chain-account or each other's keys. |
 | Vault file integrity | Namespace, algorithm, index record and file header must agree before a key is used. |
 | Vault concurrency | FileKeystore uses OS advisory locks, reloads the disk index for key operations, and invalidates cached keys removed from disk; no age-based stale lock stealing. |
 | Password handling | Password sources are env, file, auto-generated file or prompt; password files enforce private permissions and bounded size, empty KeyVault passwords are rejected, and passwords are never written to configuration or logs. |
@@ -1794,7 +1797,7 @@ local FileCredentialStore are supported single-host local-file components under 
 | SD proof binding | `vp_sd_v1` covers the holder, challenge, domain, disclosures hash and every VC hash. |
 | Delegation binding | `DelegationAuthorization-v1` covers `vc_hash`, `delegate_did`, `delegate_operator` and `timestamp`. |
 | Explicit signer | The signer DID is selected explicitly; a mismatched key or namespace is rejected. |
-| Host-process identity | Self Identity metadata and history persist through a revision-checked `SelfIdentityStateStore` while key material stays in the `KeyVault`; managers reload committed state, unknown keys require explicit import, restore validates keys/DIDs and cannot revive revocations. |
+| Host-process identity | Self Identity metadata and history persist through a revision-checked `SelfIdentityStateStore` while key material stays in the `KeyVault`; managers reload committed state, unknown keys require explicit `adopt_key`, restore validates keys/DIDs and cannot revive revocations. |
 
 ---
 
@@ -1811,37 +1814,63 @@ same signing and credential spine. It adds no authority or registry semantics to
 ```text
 host process starts
   └── open SelfIdentityManager(vault, namespace, optional provider, state store)
-        ├── load persisted metadata and reconcile recorded identities with the KeyVault
-        ├── list / load current identities; unknown KeyVault keys are not auto-imported
-        ├── if absent: generate key → did:key → self_id == active_did
-        ├── active_did is the process identity made available to DidSdk operations
-        ├── rotate / activate / revoke as lifecycle requires; history is retained
+        ├── load persisted schema-v2 metadata; reject old schemas
+        ├── reconcile recorded identities with the KeyVault (missing/invalid keys become Revoked)
+        ├── list / load current identities; unknown KeyVault keys are not auto-adopted
+        ├── create / ensure a key for the caller's stable self_id
+        ├── rotate / activate / revoke as lifecycle requires; history is retained by self_id
         └── backup / restore metadata; key material stays in the KeyVault
 ```
 
-- The manager manages **local process self identities in ID=DID mode only**: in that mode
-  `self_id == active_did`.
-- Generated identities use Ed25519 keys in the manager's supplied `KeyNamespace`; the manager
-  derives a `did:key` from each public key.
+- `self_id` is a **caller-provided stable identifier**. It is not generated from the key and is
+  not required to equal `active_did`. Hosts typically pass a stable HostID; service layers pass a
+  stable ServiceID.
+- The manager does not define a separate HostIdentity type. Host identity uses the same
+  `SelfIdentity` / `SelfIdentityManager` implementation as any other stable local identity.
+- `active_did` is the current rotation point. Each key generation creates an Ed25519 key in the
+  manager's supplied `KeyNamespace` and derives a `did:key` from its public key.
 - The manager delegates all key operations to `KeyVault`. It owns no second seed store, never
   exports seed or private-key bytes, and may share the same `KeyVault` as the process's `DidSdk`.
-- Metadata and lineage history are persisted through the supplied `SelfIdentityStateStore` with
+- Metadata and DID history are persisted through the supplied `SelfIdentityStateStore` with
   revision compare-and-swap. Each successful mutation is saved before it is treated as current.
   Keys remain only in the `KeyVault`; the state store holds metadata, not key material.
 - Keys already present in the manager's namespace are not imported implicitly. A host that wants
-  to adopt them calls `import_existing_keys` explicitly.
-- The manager does not implement host/registry authority, roles, delegation, chain access, anchors or
-  membership. Those remain outside the base and are supplied through the binding extension.
-- A stable ID with multiple bound DIDs is an extension through
-  `SelfIdentityBindingProvider`; it is not an ID=DID lifecycle mode of the core manager.
+  to adopt one explicitly calls `adopt_key(self_id, key_id, label)`.
+- The manager does not implement host/registry authority, roles, delegation, chain access, anchors
+  or membership. Those remain outside the base and are supplied through the binding extension.
 - The manager is not a network client and does not verify authority credentials by itself.
 
-### 10.2 Types
+### 10.2 Stable HostID helpers
+
+Host ID derivation is a small generic did-sdk helper; it does not add a new identity type or a
+new manager. The helpers are exported from `did_sdk::host_id` (and re-exported at crate root):
+
+```rust
+pub fn canonical_host_home(path: impl AsRef<Path>) -> Result<String, DidSdkError>;
+pub fn machine_fingerprint() -> Result<String, DidSdkError>;
+pub fn derive_host_self_id(
+    canonical_host_home: &str,
+    machine_fingerprint: &str,
+) -> Result<String, DidSdkError>;
+```
+
+Rules:
+
+- `canonical_host_home` requires an existing Host home and returns its canonical UTF-8 path.
+- `machine_fingerprint` uses `AIMAIL_HARDWARE_FINGERPRINT` when non-empty; otherwise it hashes a
+  stable platform machine identifier (Linux machine-id, macOS IOPlatformUUID, Windows
+  MachineGuid) under `AIMailMachine-v1`. It does not use the current hostname, MAC address or a
+  removable-disk identifier.
+- `derive_host_self_id` returns `host_` followed by 64 lowercase hex characters:
+  `lowerhex(SHA256("AIMailHostID-v1" || NUL || canonical_host_home || NUL || machine_fingerprint))`.
+- The helpers do not perform authentication, chain registration or license verification.
+
+### 10.3 Types
 
 ```rust
 pub struct SelfIdentity {
-    pub self_id: String,       // in ID=DID mode: equals active_did
-    pub active_did: String,
+    pub self_id: String,       // caller-provided stable identifier
+    pub active_did: String,    // current rotatable did:key
     pub key_id: KeyId,
     pub label: Option<String>,
     pub state: SelfIdentityState,
@@ -1891,9 +1920,24 @@ signed credential format; the provider defines and verifies the credential it ac
 `SelfIdentityStateStore::save` is a compare-and-swap: `expected_revision` is the revision the
 caller believes is current (`0` when no state exists), and `state` must be JSON with top-level
 `revision = expected_revision + 1`. A store must reject a mismatch with
-`DidSdkError::SelfIdentityStateConflict` without writing. The persisted `ManagerState` JSON contains
-`identities`, `history`, `lineages` and `revision`; `backup()` returns that serialization including
-its revision.
+`DidSdkError::SelfIdentityStateConflict` without writing.
+
+The persisted `ManagerState` schema is version 2 and contains `schema_version`, `identities`,
+`history` and `revision`:
+
+```text
+ManagerState {
+  schema_version: 2,
+  identities: { <stable self_id>: SelfIdentity },
+  history: { <stable self_id>: [SelfIdentity] },
+  revision: 3
+}
+```
+
+`identities` has one current record per stable `self_id`; `history` is keyed by the same stable
+`self_id` and contains prior active DID records with the same `self_id`. Every current and
+historical `(key_id, active_did)` pair must be unique. Old ID=DID state files are rejected and are
+not migrated.
 
 `FileSelfIdentityStateStore` persists manager metadata as a 0600 atomic JSON write and serializes
 saves with an exclusive OS lock on `<state-file-name>.lock` as well as the revision check.
@@ -1901,19 +1945,16 @@ saves with an exclusive OS lock on `<state-file-name>.lock` as well as the revis
 the lifetime of the process. State files and backups are plain JSON: they are neither encrypted nor
 authenticated, and restore relies on structural, key-binding and revocation checks rather than
 provenance. The manager commits every mutation through the store before it becomes the in-memory
-current state. Current lineage entries may be `Active` or `Revoked`; `Inactive` records live in
-history.
+current state. Current records may be `Active` or `Revoked`; `Inactive` records live in history.
 
-The built-in `FileSelfIdentityStateStore` is a local-file store under 0600 file permissions,
-directory access control and backup control. It provides no MAC/authentication; hosts needing
-integrity against a local-writer adversary inject an authenticated `SelfIdentityStateStore`.
-The state-store interface remains injectable so this boundary can be tightened by the host.
+The built-in `FileSelfIdentityStateStore` provides no MAC/authentication; hosts needing integrity
+against a local-writer adversary inject an authenticated `SelfIdentityStateStore`.
 
-### 10.3 `SelfIdentityManager`
+### 10.4 `SelfIdentityManager`
 
 ```rust
 pub struct SelfIdentityManager {
-    /* KeyVault + persisted state store + optional provider */
+    /* KeyVault + persisted state store + optional binding provider */
 }
 
 impl SelfIdentityManager {
@@ -1926,8 +1967,16 @@ impl SelfIdentityManager {
 
     pub fn namespace(&self) -> KeyNamespace;
 
-    pub async fn generate(&self, label: Option<&str>)
+    pub async fn create(&self, self_id: &str, label: Option<&str>)
         -> Result<SelfIdentity, DidSdkError>;
+    pub async fn ensure(&self, self_id: &str, label: Option<&str>)
+        -> Result<SelfIdentity, DidSdkError>;
+    pub async fn rekey(&self, self_id: &str, label: Option<&str>)
+        -> Result<SelfIdentity, DidSdkError>;
+    pub async fn adopt_key(
+        &self, self_id: &str, key_id: &KeyId, label: Option<&str>,
+    ) -> Result<SelfIdentity, DidSdkError>;
+
     pub async fn list(&self) -> Result<Vec<SelfIdentity>, DidSdkError>;
     pub async fn load(&self, self_id: &str)
         -> Result<Option<SelfIdentity>, DidSdkError>;
@@ -1940,8 +1989,6 @@ impl SelfIdentityManager {
     pub async fn history(&self, self_id: &str)
         -> Result<Vec<SelfIdentity>, DidSdkError>;
     pub async fn refresh(&self) -> Result<(), DidSdkError>;
-    pub async fn import_existing_keys(&self)
-        -> Result<Vec<SelfIdentity>, DidSdkError>;
     pub async fn backup(&self) -> Result<Vec<u8>, DidSdkError>;
     pub async fn restore(&self, backup: &[u8]) -> Result<(), DidSdkError>;
 
@@ -1955,76 +2002,70 @@ impl SelfIdentityManager {
 
 Rules:
 
-- `open` loads the state store when it contains state, validates its structure (including lineage
-  roots, orphan history and cycles), and immediately reconciles every recorded key/DID pair with
-  the `KeyVault`. A recorded identity whose key is missing or no longer derives the recorded DID
-  is marked `Revoked`. Existing keys that are absent from stored state are not scanned into new
-  identities. An empty store starts with no identities.
-- Structure validation (used by both `open` and `restore`) requires every recorded identity's
-  lineage mapping to resolve to a lineage root that is itself a recorded identity, rejects cycles
-  and orphan history lineages, requires at most one current identity per lineage and rejects
-  history entries that are still current.
-- `generate` creates a key in the manager's namespace, derives its `did:key`, and records a
-  `SelfIdentity` whose `self_id` equals that DID as an independent `Active` lineage. It does not
-  create a separate key store. If derivation or the state-store save fails, the newly generated
+- `open` loads the state store when it contains state, validates schema version 2 and its
+  structure (unique `(self_id, key_id, active_did)` records, current/history consistency and no
+  orphan history without a current identity), and immediately reconciles every recorded key/DID
+  pair with the `KeyVault`. A recorded identity whose key is missing or no longer derives the
+  recorded DID is marked `Revoked`. Existing keys that are absent from stored state are not scanned
+  into new identities. An empty store starts with no identities.
+- `create` creates a key in the manager's namespace, derives its `did:key`, and records an
+  `Active` identity under the caller's stable `self_id`. A stable ID that already has a current or
+  historical record is rejected. If derivation or the state-store save fails, the newly generated
   key is deleted from the `KeyVault` before the error is returned.
-- Read operations (`list`, `load`, `active_did`, `history` and `backup`) use a 5-second refresh
-  TTL. Within that interval they use the in-memory state; once it expires, they reload the store
-  and reconcile all known identities against the `KeyVault` under the mutation lock. `refresh()`
-  forces that reload/reconciliation immediately. Reconcile does not scan unknown vault keys into
+- `ensure` returns the existing Active current identity or creates one if absent. A current revoked
+  identity returns `SelfIdentityRevoked`; it is never silently replaced. A rejected/missing key
+  must be repaired with `rekey`.
+- `rekey` creates a new key/DID under the same stable `self_id`, moves the previous current record
+  to history (Active becomes Inactive; a revoked record remains Revoked), and makes the new record
+  current Active. It is a local key-recovery operation only: it does not restore any remote,
+  Gateway, address or license authorization.
+- `adopt_key` explicitly adopts an existing key into a stable self identity when no current record
+  exists. The key must be Ed25519 in the manager's namespace, derive an unused DID and not already
+  be recorded. It does not accept implicit key import.
+- The legacy `generate(label)` and automatic `import_existing_keys()` surfaces are removed; callers
+  must supply stable IDs.
+- Read operations (`list`, `load`, `active_did`, `history` and `backup`) use a 5-second refresh TTL.
+  Within that interval they use the in-memory state; once it expires, they reload the store and
+  reconcile all known identities against the `KeyVault` under the mutation lock. `refresh()`
+  forces reload/reconciliation immediately. Reconcile does not scan unknown vault keys into
   identities. `list` returns current entries sorted by `self_id`; `load` returns `None` for an
   unknown identity. `active_did` returns `Some(did)` only while the current identity is `Active`;
-  `history` returns the lineage's historical records excluding the current identity. The TTL is a
-  consistency/performance tradeoff: call `refresh()` when immediate visibility of external vault
-  or store changes is required.
-- `generate`, `rotate`, `activate`, `revoke`, `import_existing_keys` and `refresh()` run under the
-  manager's mutation lock and reload the state store before proceeding. If the stored revision is
-  greater than the in-memory revision, the manager validates the stored state's structure and
-  adopts it; if it is lower, the call fails with `SelfIdentityStateConflict`; if the store has
-  disappeared while the manager still holds identities, history or lineage mappings, the call
-  fails with `BackendUnavailable`. The manager then reconciles the `KeyVault` and commits changes
-  with compare-and-swap. A concurrent writer that commits between reload and save makes the loser
-  return `SelfIdentityStateConflict` without replacing committed state. A failed `generate` or
-  `rotate` also removes its newly generated key. `restore` runs under the same mutation lock,
-  reloads the store before validating the supplied backup and commits with compare-and-swap
-  against the manager's current revision; a concurrent revocation therefore makes the backup fail
-  the revocation check after reload instead of being overwritten.
-- `rotate` creates a successor DID in the same lineage. The previous current DID is marked
-  `Inactive`, moved into history, and removed as the current entry; the successor's `self_id`
-  equals its `active_did`, and its `created_at` is the successor's creation time rather than the
-  predecessor's. The previous record keeps its original `created_at` and receives the new
-  `updated_at`. Only one identity in a lineage is current at a time. Callers must use the identity
-  returned by `rotate` as the new current identity. Rotating a revoked current identity returns
-  `SelfIdentityRevoked`. If derivation or the state-store save fails, the newly generated key is
-  deleted.
-- `activate` selects an existing historical DID in the lineage, rejects a `Revoked` target with
-  `SelfIdentityRevoked`, removes the target from history, and replaces the current identity. The
-  previously current DID becomes `Inactive` in history. The current identity must be `Active`;
-  selecting the current DID is a no-op, and only a non-revoked historical target may become
-  current.
-- `revoke` resolves the lineage of `self_id` and marks the named current or historical DID
-  `Revoked` while retaining it. Revoking a revoked record is idempotent. A revoked current
-  identity remains recorded as revoked but has no active DID and cannot be rotated
-  (`SelfIdentityRevoked`); a revoked historical DID cannot be activated.
-- `import_existing_keys` is the explicit adoption path for keys already in the manager's
-  namespace. It skips keys and DIDs already present in the current or historical records and
-  imports each remaining Ed25519 key as a new independent `Active` identity with
-  `self_id == active_did` and no label. A `UnsupportedDidMethod` result for an unsupported key is
-  skipped; every other vault error propagates. The known key and DID sets are updated as imports
-  are accepted, so two key IDs that derive the same DID yield at most one identity.
-- `backup` returns manager metadata and history, including the revision, as plain JSON; key
-  material remains in the injected `KeyVault`. `restore` runs under the mutation lock, reloads the
-  store, decodes the backup, validates its structure and every recorded key/DID binding (key
-  exists in the manager's namespace, is Ed25519, and derives the recorded `did:key`) and rejects a backup that would
-  revive a revocation: for every identity currently `Revoked`, the backup must contain that
-  `self_id` as `Revoked` too. Any invalid record rejects the whole restore and leaves current
-  state unchanged. The accepted state is written as the next revision of the manager's current
-  in-memory state (the backup's revision does not replace it), so a concurrent writer still wins
-  via the store's compare-and-swap or the restore returns `SelfIdentityStateConflict`.
+  `history` returns the stored historical records for `self_id`.
+- `create`, `ensure`, `rekey`, `adopt_key`, `rotate`, `activate`, `revoke` and `refresh()` run under
+  the manager's mutation lock and reload the state store before proceeding. If the stored revision
+  is greater than the in-memory revision, the manager validates and adopts it; if lower, the call
+  fails with `SelfIdentityStateConflict`; if the store has disappeared while the manager still
+  holds identities or history, the call fails with `BackendUnavailable`. The manager then
+  reconciles the `KeyVault` and commits changes with compare-and-swap. A concurrent writer that
+  commits between reload and save makes the loser return `SelfIdentityStateConflict` without
+  replacing committed state. A failed `create`, `ensure`, `rekey` or `rotate` removes its newly
+  generated key. `restore` runs under the same mutation lock, reloads the store before validating
+  the supplied backup and commits with compare-and-swap against the current revision.
+- `rotate` creates a successor DID under the same stable `self_id`. The previous current DID is
+  marked `Inactive`, moved into history, and removed as the current entry; the successor retains
+  the same `self_id` and its `created_at` is its own creation time. Only one identity in a stable
+  ID's lifecycle is current at a time. Callers use the identity returned by `rotate` as the new
+  current identity. Rotating a revoked current identity returns `SelfIdentityRevoked`.
+- `activate` selects an existing historical DID for the same stable `self_id`, rejects a `Revoked`
+  target with `SelfIdentityRevoked`, removes it from history, and replaces the current identity.
+  The previously current DID becomes `Inactive` in history. The current identity must be `Active`;
+  selecting the current DID is a no-op, and only a non-revoked historical target may become current.
+- `revoke` marks the named current or historical DID `Revoked` while retaining it. Revoking a
+  revoked record is idempotent. A revoked current identity remains recorded but has no active DID
+  and cannot be rotated (`SelfIdentityRevoked`); a revoked historical DID cannot be activated.
+- `backup` returns manager metadata and history, including the schema version and revision, as plain
+  JSON; key material remains in the injected `KeyVault`. `restore` validates schema v2, structure
+  and every recorded key/DID binding (key exists in the manager's namespace, is Ed25519 and derives
+  the recorded `did:key`) and rejects a backup that would revive a revocation: every currently
+  `Revoked` record must still be present as `Revoked` in the backup (matched by stable `self_id`
+  and DID). Any invalid record rejects the whole restore and leaves current state unchanged. The
+  accepted state is written as the next revision of the manager's current in-memory state, so a
+  concurrent writer still wins via the store's compare-and-swap or restore returns
+  `SelfIdentityStateConflict`.
 - The manager does not verify authority credentials, does not contact a network, and does not
   interpret the opaque `role` field.
 
-### 10.4 Binding extension
+### 10.5 Binding extension
 
 ```rust
 #[async_trait]
@@ -2048,61 +2089,56 @@ pub trait SelfIdentityBindingProvider: Send + Sync {
 - `verify_binding` receives an opaque credential defined by the provider. `did-sdk` does not parse
   host/registry roles or authority semantics and must not treat a self-asserted binding as verified.
 - If no provider is installed, `bindings` and `verify_binding` return
-  `SelfIdentityBindingUnavailable`. The ID=DID lifecycle remains fully functional.
+  `SelfIdentityBindingUnavailable`. The stable-ID lifecycle remains fully functional.
 
-### 10.5 Self Identity errors
+### 10.6 Self Identity errors
 
 | Variant | Meaning |
 |---|---|
-| `SelfIdentityNotFound` | The requested local self identity does not exist. |
+| `SelfIdentityNotFound` | The requested local self identity or DID does not exist. |
 | `SelfIdentityRevoked` | The requested identity or DID has been revoked and cannot be used for this operation. |
 | `SelfIdentityBindingUnavailable` | No binding provider is installed. |
 | `SelfIdentityBindingInvalid` | The provider or authority returned an invalid binding, or a restored record's key/DID binding is invalid. |
 | `SelfIdentityStateConflict` | The state store or manager revision is stale, or a compare-and-swap save lost to another writer. |
 
-`open` and `restore` return `InvalidArgument` for structurally invalid state, including lineage
-cycles, orphans and multiple current entries in one lineage. `restore` returns
-`InvalidArgument` when a backup would revive a revoked identity and `SelfIdentityBindingInvalid`
-for a missing, wrong-namespace, wrong-algorithm or mismatched key/DID binding; it rejects the
-entire backup before changing current state. A revision conflict, or a save that loses a
-compare-and-swap race, is `SelfIdentityStateConflict`. These variants extend the single
-`DidSdkError` enum; all other error meanings are unchanged.
+`open` and `restore` return `InvalidArgument` for structurally invalid state, including old schema
+versions, duplicate keys/DIDs, malformed history and history without a current identity. `restore`
+returns `InvalidArgument` when a backup would revive a revoked identity and
+`SelfIdentityBindingInvalid` for a missing, wrong-namespace, wrong-algorithm or mismatched key/DID
+binding; it rejects the entire backup before changing current state. A revision conflict, or a save
+that loses a compare-and-swap race, is `SelfIdentityStateConflict`. These variants extend the
+single `DidSdkError` enum; all other error meanings are unchanged.
 
-### 10.6 Storage and interoperability
+### 10.7 Storage and interoperability
 
 - The namespace is supplied to `SelfIdentityManager::open`; `did-sdk` treats it as an interface
-  value and assigns no host/registry semantics to it.
-- Manager state records `self_id`, `active_did`, `key_id`, label, state, timestamps and the revision.
-  Key material is read from and written to the injected `KeyVault`; metadata and lineage mapping
-  are persisted through the supplied `SelfIdentityStateStore`. The store never contains seed or
-  private-key material. Metadata and backups are plain JSON and are not authenticated or encrypted.
+  value and assigns no host/registry semantics to it. `HostDid` is an available local Host-key
+  namespace; callers still own the policy for which identity uses which namespace.
+- Manager state records `schema_version=2`, stable `self_id`, current/history records (each with
+  `active_did`, `key_id`, label, state and timestamps) and the revision. Key material is read from
+  and written to the injected `KeyVault`; metadata and history are persisted through the supplied
+  `SelfIdentityStateStore`. The store never contains seed or private-key material. Metadata and
+  backups are plain JSON and are not authenticated or encrypted.
 - `FileSelfIdentityStateStore` stores one JSON state file, writes it atomically with mode `0600`,
-  and serializes saves with an exclusive OS lock on `<state-file>.lock`. Its `save` implementation
-  reads the current revision under that lock and enforces `expected_revision`; a store file that
-  disappears while a manager still has state is treated as an error rather than an empty wallet.
+  and serializes saves with an exclusive OS lock on `<state-file>.lock`. It enforces
+  `expected_revision`; a store file that disappears while a manager still has state is treated as
+  an error rather than an empty wallet.
 - Reconciliation is O(number of recorded current and historical identities) and may call
-  `KeyVault::public_key` for each entry; generate/rotate/activate/revoke/import, `refresh()` and
-  `restore` reload the store first. The 5-second read TTL reduces the frequency but does not
-  remove that work. `FileSelfIdentityStateStore` offloads file I/O and OS-lock waits from async
-  manager calls; it remains an unauthenticated local-file store accepted under the local-file trust
-  boundary. Hosts needing HA or stronger integrity inject a host state store/KeyVault.
-- Read methods reuse the refreshed view for up to 5 seconds; after that they reload the store and
-  reconcile all recorded identities against the `KeyVault` under the manager mutation lock.
-  `refresh()` forces this. Generate/rotate/activate/revoke/import reload and reconcile; `restore`
-  also reloads the store, validates its backup and commits with compare-and-swap. A concurrent
-  manager can therefore lose
-  with `SelfIdentityStateConflict`, and state adoption/revocation is visible without a restart on
-  subsequent refreshes.
-- Rotating or activating an identity preserves the lineage history. A process can therefore
-  restart, open the manager with the same store, load its current identity and retain a record of
-  earlier DIDs without exporting keys. Keys remain discoverable only when recorded in metadata;
-  adopting an unrecorded vault key requires explicit `import_existing_keys`.
-- The manager does not auto-import namespace keys on open or refresh, and it validates
-  restored metadata against the vault's keys and derived DIDs.
+  `KeyVault::public_key` for each entry; mutations, `refresh()` and `restore` reload the store
+  first. The 5-second read TTL reduces frequency but does not remove that work. The file store
+  offloads file I/O and OS-lock waits from async manager calls; it remains an unauthenticated
+  local-file store accepted under the local-file trust boundary.
+- Rotating, activating or rekeying an identity preserves the stable-ID DID history. A process can
+  restart, open the manager with the same store, load its current identity and retain earlier DIDs
+  without exporting keys. Keys remain discoverable only when recorded in metadata; adopting an
+  unrecorded vault key requires explicit `adopt_key`.
+- The manager does not auto-import namespace keys on open or refresh, and it validates restored
+  metadata against the vault's keys and derived DIDs.
 - Self Identity manager, state-store and provider APIs are Rust-only and are not exposed by the
   Python or Node bindings (§8.3).
 - No chain client, registry, anchor or authority type appears in the core Self Identity API or
-  adds a dependency to the base SDK.
+  adds a dependency to the base SDK. The HostID helper is a pure local derivation and adds no chain
+  or authority semantics.
 
 ## 11. Contract maintenance
 
