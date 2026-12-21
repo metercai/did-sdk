@@ -117,9 +117,9 @@ fn platform_machine_id() -> Result<String, DidSdkError> {
                 }
             }
         }
-        return Err(DidSdkError::BackendUnavailable(
+        Err(DidSdkError::BackendUnavailable(
             "stable Linux machine-id is unavailable".into(),
-        ));
+        ))
     }
 
     #[cfg(target_os = "macos")]
