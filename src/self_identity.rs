@@ -1,4 +1,4 @@
-//! 本地自我身份生命周期（ID=DID 模式）。
+//! 本地自我身份生命周期（稳定 self_id + 可轮换 active_did）。
 //!
 //! 本模块只负责本地 key/DID 生命周期；ServiceID、authority、delegation 等
 //! 服务侧语义由 provider 及其实现方提供。
@@ -34,7 +34,7 @@ pub enum SelfIdentityState {
 /// 一个本地自我身份。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelfIdentity {
-    /// ID=DID 模式下等于 active_did。
+    /// 调用方提供的稳定主体标识；不随 `active_did` 轮换。
     pub self_id: String,
     /// 当前 active 的 DID。
     pub active_did: String,
@@ -105,7 +105,7 @@ impl<'de> Deserialize<'de> for SelfIdentity {
 /// provider 返回的只读 binding view（不是签名凭证）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelfIdentityBindingView {
-    /// 稳定 ID（ID=DID 模式下为 DID）。
+    /// 与 binding 对应的稳定 self ID。
     pub self_id: String,
     /// 绑定的 DID。
     pub did: String,
