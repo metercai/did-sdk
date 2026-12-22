@@ -10,6 +10,7 @@
 | Status | Normative |
 | Audience | user-facing SDKs, client applications, binding maintainers |
 | Normative | This document is the single source of truth for the DidSdk contract. |
+| Trust model | [Trusted-Service-Environment.md](https://github.com/metercai/chain-owner/blob/main/docs/guides/Trusted-Service-Environment.md) is authoritative for the cross-contract concepts of Principal, Key, Role, Credential, Anchor, VC and Proof. This contract remains authoritative for the did-sdk interface. |
 | Companion contracts | [Selective Disclosure Interoperability Contract](selective-disclosure-interop.md) |
 
 **Layer rule.** `did-sdk` is a library, not an external service, server, chain node or network
@@ -32,6 +33,13 @@ data, governance, anchor storage and deployment-specific persistence are host re
 `did-sdk` never fetches anchors, queries chain services or invokes registry/governance APIs. It
 can verify anchor attestations supplied by the host through the host evidence path. The library
 remains a local client library.
+
+**Trust-model position.** A local DID is a key expression, not a Principal identifier. Stable
+principal identifiers (for example `SelfIdentity.self_id`) are distinct from the current
+`active_did`. Anchor records are public minimal Credentials; the G8 attestation over an anchor
+record is a Proof, not another Credential. `did-sdk` owns local key/DID, VC/VP, credential-wallet
+and anchor-evidence mechanics, but does not define Authority, Principal classes or Role
+assignments; those are supplied by the trust model and the host/service.
 
 ---
 
@@ -946,6 +954,8 @@ headers are not part of this crate; a consuming protocol defines and verifies it
   account name or role.
 - The local DID/key index is a process-local cache. The host can rebuild it after restart from
   its persistent Self Identity metadata and `KeyVault` by calling `attach_did_key`.
+- A local DID is a key expression. Which Principal controls it is established by the host's
+  SelfIdentity state or other host-provided binding evidence, not by the DID syntax itself.
 
 ### 4.2 DID methods
 
@@ -1223,6 +1233,14 @@ anchor lookup, chain query or status resolution. A host may install a
 `check_credential_status` explicitly; any status claim returned by it is host authority, not part
 of the base signature/proof verification. The base verifier never invokes the resolver and never
 treats a status reference as proof that a VC exists.
+
+The VC body is a Credential held by its holder; an `AnchorRecord` is a separate public minimal
+Credential; a G8 attestation is a Proof, not a Credential. `verify_vc` verifies the VC's proof and
+date fields but not the G8 proof; anchor evidence is verified only through the explicit
+§6.3/§6.4 path. A DID in `credentialSubject.id` is a key expression. When the business semantics
+of a host-profile credential require an accountable Principal, the host must identify that
+Principal through stable fields (for example email, service_id or host_id) or through an
+established anchor/binding.
 
 The credential key is the **content hash**: BLAKE2b-256 of the canonical full VC JSON,
 including its proof and `credentialStatus` (the existing `vc_hash` semantics). The local file
@@ -1825,6 +1843,8 @@ host process starts
 - `self_id` is a **caller-provided stable identifier**. It is not generated from the key and is
   not required to equal `active_did`. Hosts typically pass a stable HostID; service layers pass a
   stable ServiceID.
+- In trust-model terms, `self_id` is the stable Principal identifier and `active_did` is the
+  current Key expression. Rotation changes the Key, not the Principal.
 - The manager does not define a separate HostIdentity type. Host identity uses the same
   `SelfIdentity` / `SelfIdentityManager` implementation as any other stable local identity.
 - `active_did` is the current rotation point. Each key generation creates an Ed25519 key in the
