@@ -208,11 +208,12 @@ Proof verification (`verify_proofs`) checks the registered profile, claim shape,
 signature and issuer Host proof over the §3 signing input. B-upgrade authority currentness is
 checked through `AuthorityDelegationVerificationContext`:
 `verify_with_context` requires `delegate` to equal the authority-resolved participant operator and
-an active PrincipalHostBinding whose claims name the participant (`subject_kind = participant`,
-`subject_id = delegate_participant_id`). For `platform_record` the caller supplies the authority
+the claims of a verified active PrincipalHostBinding naming the participant (`subject_kind =
+participant`, `subject_id = delegate_participant_id`). For `platform_record` the caller supplies the authority
 record active flag; for `validity` the time window is checked. The caller must resolve the
 participant↔operator mapping, verify the supplied PrincipalHostBinding through the authority's
-HostBinding verifier, and check root/governance authority role and Host-key currentness.
+HostBinding verifier (the context carries those verified claims), and check root/governance
+authority role and Host-key currentness.
 
 ### 3.3 HostLicense v1 (implemented)
 
@@ -253,7 +254,8 @@ apply their own currentness policy for the issuer chain's Advanced/root Host pro
   `issuer`, whose `binding_target` is `issuer_did`, and whose roles include `issuer`;
 - `authority_delegation`: optional `AuthorityDelegation` v2. When present its `delegate` MUST
   equal `issuer_binding.authority`, its `issuer` MUST equal the configured root SS58, and its B
-  context supplies the participant mapping, active PrincipalHostBinding and mode currentness.
+  context supplies the participant mapping, verified active PrincipalHostBinding claims and mode
+  currentness.
   When absent, `issuer_binding.authority` MUST equal the configured root SS58.
 
 `verify_proofs` validates the claims/profile envelope, the Advanced issuer DID signature, the

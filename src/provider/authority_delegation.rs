@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::DidSdkError;
-use crate::host::{HostContext, HostExecutionProof, HostRef, PrincipalHostBinding};
+use crate::host::{HostBindingClaims, HostContext, HostExecutionProof, HostRef};
 use crate::keyvault_core::crypto::ss58::ss58_to_account_id;
 use crate::profile::{AUTHORITY_DELEGATION_PROFILE, CredentialProfileKind, ProfileRegistry};
 
@@ -165,9 +165,10 @@ pub struct AuthorityDelegationVerificationContext<'a> {
     pub authority_record_active: bool,
     /// Resolved operator SS58 for `delegate_participant_id` in the authority's participant registry.
     pub delegate_operator: &'a str,
-    /// Active PrincipalHostBinding for the participant. The caller must verify the binding's
-    /// authority proof, acceptance and Host currentness before supplying it here.
-    pub active_host_binding: Option<&'a PrincipalHostBinding>,
+    /// Claims of a verified active PrincipalHostBinding for the participant. The caller must
+    /// verify the full binding's authority proof, acceptance and Host currentness before
+    /// supplying its claims here.
+    pub active_host_binding: Option<&'a HostBindingClaims>,
 }
 
 impl AuthorityDelegation {
@@ -238,11 +239,11 @@ impl AuthorityDelegation {
         self.claims.is_active_at(now)
     }
 
-    /// Verify proofs plus the B-upgrade authority context: participant-to-operator mapping and an
-    /// active PrincipalHostBinding for the claimed subject Host.
+    /// Verify proofs plus the B-upgrade authority context: participant-to-operator mapping and the
+    /// verified active PrincipalHostBinding claims for the delegated participant.
     ///
-    /// The caller resolves participant mapping and verifies the supplied PrincipalHostBinding
-    /// through the authority's HostBinding verifier first.
+    /// The caller resolves participant mapping and verifies the full PrincipalHostBinding
+    /// through the authority's HostBinding verifier before supplying its claims.
     pub fn verify_with_context(
         &self,
         context: &AuthorityDelegationVerificationContext<'_>,
@@ -258,9 +259,9 @@ impl AuthorityDelegation {
                 "an active PrincipalHostBinding is required".into(),
             ));
         };
-        if binding.claims.subject_kind != "participant"
-            || binding.claims.subject_id != self.claims.delegate_participant_id.to_string()
-            || !binding.claims.is_active_at(context.now)
+        if binding.subject_kind != "participant"
+            || binding.subject_id != self.claims.delegate_participant_id.to_string()
+            || !binding.is_active_at(context.now)
         {
             return Err(ProviderCredentialError::AuthorityRejected(
                 "active PrincipalHostBinding does not match the delegation subject".into(),
@@ -533,7 +534,7 @@ mod tests {
             now: 1_000,
             authority_record_active: true,
             delegate_operator: &delegate,
-            active_host_binding: Some(&active_binding),
+            active_host_binding: Some(&active_binding.claims),
         };
         binding.verify_with_context(&context).unwrap();
 
@@ -557,7 +558,7 @@ mod tests {
 
         let revoked_binding = host_binding(&host, false, "participant", host.host_id());
         let revoked = AuthorityDelegationVerificationContext {
-            active_host_binding: Some(&revoked_binding),
+            active_host_binding: Some(&revoked_binding.claims),
             ..context
         };
         assert!(matches!(
@@ -567,7 +568,7 @@ mod tests {
 
         let wrong_subject = host_binding(&host, true, "service", host.host_id());
         let wrong_subject_context = AuthorityDelegationVerificationContext {
-            active_host_binding: Some(&wrong_subject),
+            active_host_binding: Some(&wrong_subject.claims),
             ..context
         };
         assert!(matches!(
@@ -606,7 +607,7 @@ mod tests {
             now: 150,
             authority_record_active: false,
             delegate_operator: &delegate,
-            active_host_binding: Some(&active_binding),
+            active_host_binding: Some(&active_binding.claims),
         };
         binding.verify_with_context(&context).unwrap();
         assert!(matches!(

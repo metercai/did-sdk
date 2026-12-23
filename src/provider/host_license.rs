@@ -801,7 +801,7 @@ mod tests {
                 now: 100,
                 authority_record_active: true,
                 delegate_operator: &delegate.authority,
-                active_host_binding: Some(&active_binding),
+                active_host_binding: Some(&active_binding.claims),
             }),
         };
         license.verify_with_context(&context).unwrap();
