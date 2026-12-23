@@ -67,11 +67,13 @@ pub use provider::{
     AUTHORITY_DELEGATION_AUTHORITY_SCHEME, AUTHORITY_DELEGATION_ISSUE_PURPOSE, AuthorityDelegation,
     AuthorityDelegationAuthoritySigner, AuthorityDelegationClaims, AuthorityDelegationMode,
     AuthorityDelegationVerificationContext, CHAIN_ACCOUNT_SR25519_AUTHORITY_SCHEME,
-    ProviderAuthorityProof, ProviderCredentialError, SERVICE_IDENTITY_BINDING_AUTHORITY_SCHEME,
-    SERVICE_IDENTITY_BINDING_ISSUE_PURPOSE, ServiceIdentityBinding,
-    ServiceIdentityBindingAuthoritySigner, ServiceIdentityBindingClaims, claims_signing_input,
-    issue_authority_delegation, issue_service_identity_binding,
-    verify_chain_account_sr25519_authority_proof,
+    DID_KEY_ED25519_AUTHORITY_SCHEME, HOST_LICENSE_AUTHORITY_SCHEME, HOST_LICENSE_ISSUE_PURPOSE,
+    HostLicense, HostLicenseClaims, HostLicenseIssuerChain, HostLicenseIssuerSigner,
+    HostLicenseVerificationContext, ProviderAuthorityProof, ProviderCredentialError,
+    SERVICE_IDENTITY_BINDING_AUTHORITY_SCHEME, SERVICE_IDENTITY_BINDING_ISSUE_PURPOSE,
+    ServiceIdentityBinding, ServiceIdentityBindingAuthoritySigner, ServiceIdentityBindingClaims,
+    claims_signing_input, issue_authority_delegation, issue_host_license,
+    issue_service_identity_binding, verify_chain_account_sr25519_authority_proof,
 };
 pub use resolver::DidResolver;
 pub use self_identity::{

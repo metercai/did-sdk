@@ -422,13 +422,15 @@ compatibility shims for the following surfaces:
 | `PreloadedChainOwnerTrust` | Trusted verifier built from a built-in domain; Anchor/VC-anchor/currentness verification wrappers use only those compiled roots. |
 | `AnchorVerificationError` | Stable error enum for proof, nonce, signer, anchor-id, lifecycle, VC-binding, credential and trust-store failures. |
 | `ProfileRegistry` | Static owner-approved core profile catalog. `ProfileRegistry::CORE.profiles()`, `lookup(profile)`, `for_kind(kind)`, `matches(profile, kind)`. Only profiles with implemented host-aware wire forms are registered. |
-| `PLANNED_CORE_PROFILES` | Frozen metadata for the one core profile not yet implemented. It reserves the exact ID/version and policy but is not accepted by `ProfileRegistry::CORE`. |
+| `PLANNED_CORE_PROFILES` | Currently empty; future frozen metadata for a core profile not yet implemented would reserve the exact ID/version and policy without acceptance by `ProfileRegistry::CORE`. |
 | `CredentialProfile` | Registered profile descriptor: exact `profile` string, `kind`, `credential_kind`, `format`, `subject`, `issuer_authority`, `subject_host`. |
 | `CredentialProfileKind` | Core semantic profile identifiers: `HostKeyBinding`, `PrincipalHostBinding`, `EmailBinding`, `KeyEncryption`, `DomainControl`, `HostIdentityAnchor`, `EmailBindingVc`, `HostLicense`, `ServiceIdentityBinding`, `AuthorityDelegation`. A variant does not imply registration. |
 | `CredentialKind` / `CredentialFormat` / `CredentialSubjectKind` / `CredentialIssuerAuthority` / `SubjectHostPolicy` | Profile metadata enums used by registered descriptors; see §6.6. |
 | `ProviderAuthorityProof` | Typed `{scheme, data}` authority proof used by new Provider-format VCs. The profile fixes the allowed scheme and signer rules. |
 | `ServiceIdentityBinding` | Host-grounded `credential.service-identity-binding/v1` Provider VC with typed claims, authority proof and issuer Host proof; `verify_proofs` checks the built-in proofs only. |
 | `AuthorityDelegation` | Host-grounded `credential.authority-delegation/v2` Provider VC with owner-selected B semantics: issuer/delegate SS58, `delegate_participant_id`, mode-specific fields, root authority proof and issuer Host proof. `verify_with_context` takes the participant mapping and active PrincipalHostBinding currentness context. |
+| `HostLicense` | Host-grounded `credential.host-license/v1` Provider VC with stable HostID + machine key, HostLicense v3 quotas/expiry, Advanced issuer DID proof, licensed Host co-signature, and embedded ServiceIdentityBinding v1 + optional AuthorityDelegation v2 issuer chain. `verify_with_context` checks root/delegation linkage, SIB/AD currentness and expiry. |
+| `HostLicenseIssuerChain` / `HostLicenseIssuerSigner` | Embedded SIB + optional AD issuer chain and Advanced issuer DID signer/issuance helper. |
 | `EmailBindingVC` profile helpers | `attach_email_binding_vc_host_proof`, `verify_email_binding_vc_host_evidence`, `EmailBindingVcError`: W3C EmailBindingVC host evidence and separate `host_proof`; the generic VC verifier enforces it. |
 | `AnchorHostEvidenceClaims` | Immutable issuer-Host-signed Anchor claims: `anchor_type`, `issuer_did`, `payload_hash`, `subject`, `subject_host`, `service_id`, `delegated_by_did`, `public_payload`, `issuer_host`; `signing_input(profile)` uses `AnchorHostEvidence-v1`. |
 | `verify_hosted_anchor_claim` / `HostedAnchorClaimError` | Verifies the three host-grounded Anchor profiles: exact profile registration, subjectHost rules, Host proof, record subject and type-level claim. G8, issuer authority and currentness remain caller steps. |
@@ -1559,7 +1561,7 @@ revocation. See `Principal-Host-Binding-Contract.md` and `Host-Identity-Contract
 ### 6.6 Credential profile registry
 
 `ProfileRegistry::CORE` is the static catalog of implemented owner-approved core credential
-profiles. It currently registers nine profiles:
+profiles. It currently registers all ten core profiles:
 
 - `host.key-binding/v1` — HostKeyBinding, Provider VC, subject Host, issuer authority Host self,
   subjectHost Required;
@@ -1580,6 +1582,9 @@ profiles. It currently registers nine profiles:
 - `credential.authority-delegation/v2` — AuthorityDelegation, Provider VC, subject HostedPrincipal,
   issuer authority ChainOwner governance, subjectHost AnyActiveHostBinding; owner-selected B
   semantics.
+- `credential.host-license/v1` — HostLicense, Provider VC, subject Host, issuer authority Advanced
+  Service, subjectHost Required; embedded SIB + optional AD issuer chain and licensed Host
+  co-signature.
 
 Profiles are registered by exact on-wire profile/version string. `lookup`, `for_kind` and
 `matches` reject unregistered, wrong-version and wrong-kind profile strings. HostKeyBinding,
@@ -1587,10 +1592,10 @@ PrincipalHostBinding, HostIdentityAnchor, ServiceIdentityBinding, EmailBindingVC
 `verify_hosted_anchor_claim` now check their profile through this registry. The IDs/versions and
 metadata of all ten core
 profiles are frozen in
-`Credential-Profile-Wire-Contract.md` and `PLANNED_CORE_PROFILES`; the remaining HostLicense
-profile and all extension profiles are not registered. The AuthorityDelegation v2 merge decision
-is resolved to option B (stable participant upgrade) and the wire is frozen in §3.2 of that
-contract. See `Credential-Profile-Registry.md` for the catalog and pending host-aware wire work.
+`Credential-Profile-Wire-Contract.md`; all ten core profiles are registered and all extension
+profiles are not. The AuthorityDelegation v2 merge decision is resolved to option B (stable
+participant upgrade) and the wire is frozen in §3.2; the HostLicense wire is frozen in §3.3. See
+`Credential-Profile-Registry.md` for the catalog and pending product integration work.
 
 ### 6.7 Actor context
 

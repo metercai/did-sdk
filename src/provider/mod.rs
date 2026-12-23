@@ -6,12 +6,18 @@
 //! claims input.
 
 pub mod authority_delegation;
+pub mod host_license;
 pub mod service_identity_binding;
 
 pub use authority_delegation::{
     AUTHORITY_DELEGATION_AUTHORITY_SCHEME, AUTHORITY_DELEGATION_ISSUE_PURPOSE, AuthorityDelegation,
     AuthorityDelegationAuthoritySigner, AuthorityDelegationClaims, AuthorityDelegationMode,
     AuthorityDelegationVerificationContext, issue_authority_delegation,
+};
+pub use host_license::{
+    HOST_LICENSE_AUTHORITY_SCHEME, HOST_LICENSE_ISSUE_PURPOSE, HostLicense, HostLicenseClaims,
+    HostLicenseIssuerChain, HostLicenseIssuerSigner, HostLicenseVerificationContext,
+    issue_host_license,
 };
 pub use service_identity_binding::{
     SERVICE_IDENTITY_BINDING_AUTHORITY_SCHEME, SERVICE_IDENTITY_BINDING_ISSUE_PURPOSE,
@@ -23,7 +29,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::host::{HostExecutionProof, HostRef};
-use crate::keyvault_core::crypto::{sr25519, ss58::ss58_to_account_id};
+use crate::keyvault_core::crypto::{
+    decode_did_key_pubkey, ed25519, sr25519, ss58::ss58_to_account_id,
+};
 
 /// Domain line of the common Provider VC claims signing input.
 pub const PROVIDER_CREDENTIAL_CLAIMS_DOMAIN: &str = "ProviderCredentialClaims-v1";
@@ -43,6 +51,8 @@ pub struct ProviderAuthorityProof {
 
 /// Built-in authority proof scheme for SS58 chain-account sr25519 signatures.
 pub const CHAIN_ACCOUNT_SR25519_AUTHORITY_SCHEME: &str = "chain-account-sr25519-v1";
+/// Built-in authority proof scheme for Ed25519 did:key signatures.
+pub const DID_KEY_ED25519_AUTHORITY_SCHEME: &str = "did:key-ed25519-v1";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,6 +103,64 @@ pub fn verify_chain_account_sr25519_authority_proof(
         ProviderCredentialError::AuthorityRejected(format!("authority signature hex: {error}"))
     })?;
     if !sr25519::verify(&account, signing_input, &signature) {
+        return Err(ProviderCredentialError::AuthorityRejected(
+            "authority signature mismatch".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DidKeyAuthorityProofData {
+    signer: String,
+    signature: String,
+}
+
+/// Verify an Ed25519 did:key authority proof over `signing_input`.
+///
+/// The signer must equal `expected_signer`. Authority role/registry policy remains the
+/// caller/profile responsibility.
+pub fn verify_did_key_ed25519_authority_proof(
+    proof: &ProviderAuthorityProof,
+    expected_signer: &str,
+    signing_input: &[u8],
+) -> Result<(), ProviderCredentialError> {
+    if proof.scheme != DID_KEY_ED25519_AUTHORITY_SCHEME {
+        return Err(ProviderCredentialError::AuthorityRejected(format!(
+            "authority proof scheme must be {DID_KEY_ED25519_AUTHORITY_SCHEME}"
+        )));
+    }
+    let data: DidKeyAuthorityProofData =
+        serde_json::from_value(proof.data.clone()).map_err(|error| {
+            ProviderCredentialError::AuthorityRejected(format!(
+                "invalid did:key authority proof data: {error}"
+            ))
+        })?;
+    if data.signer != expected_signer {
+        return Err(ProviderCredentialError::AuthorityRejected(
+            "authority signer does not match the signed claims".into(),
+        ));
+    }
+    let signature_hex = data.signature;
+    if signature_hex.len() != 128
+        || signature_hex
+            .bytes()
+            .any(|byte| !(byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    {
+        return Err(ProviderCredentialError::AuthorityRejected(
+            "authority signature must be 64 bytes encoded as lowercase hex".into(),
+        ));
+    }
+    let signature = hex::decode(&signature_hex).map_err(|error| {
+        ProviderCredentialError::AuthorityRejected(format!("authority signature hex: {error}"))
+    })?;
+    let public = decode_did_key_pubkey(&data.signer).map_err(|error| {
+        ProviderCredentialError::AuthorityRejected(format!(
+            "invalid did:key authority signer: {error}"
+        ))
+    })?;
+    if !ed25519::verify(&public, signing_input, &signature) {
         return Err(ProviderCredentialError::AuthorityRejected(
             "authority signature mismatch".into(),
         ));
