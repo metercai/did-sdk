@@ -4,15 +4,16 @@ Status: initial freeze (2026-12-23). This document is the single canonical catal
 owner-approved core Credential/Anchor profiles. It freezes:
 
 1. the exact wire profile IDs, versions and semantic descriptor of all ten core profiles;
-2. the common Host-evidence requirements for the remaining profiles that are not implemented yet;
+2. the common Host-evidence requirements for the host-grounded profiles;
 3. the common Provider VC envelope used by the new Provider-format VCs;
 4. the default-deny extension rule.
 
-ServiceIdentityBinding v1 and EmailBindingVC v1 are now implemented and registered (their exact
-fields are in §3.1 and §4.1). The exact profile-specific claims and authority proof schemes for the
-remaining five profiles, the anchor Host-evidence encodings, their test vectors and their
-registration in `ProfileRegistry::CORE` remain to be finalized after the AuthorityDelegation v2
-decision in §7.
+ServiceIdentityBinding v1, EmailBindingVC v1 and the three host-grounded Anchor profiles are now
+implemented and registered (their exact fields are in §3.1, §4.1 and §4.2). The exact
+profile-specific claims and authority proof schemes for the remaining two profiles (HostLicense
+and AuthorityDelegation) and their test vectors remain to be finalized after the
+AuthorityDelegation v2 decision in §7. Anchor producers in chain-owner/Gateway still need to
+adopt the new AnchorRecord host fields.
 Until then [`PLANNED_CORE_PROFILES`](../src/profile.rs) reserves their IDs and metadata but they
 are not accepted by the registry.
 
@@ -39,9 +40,9 @@ one.
 | `host.key-binding/v1` | HostKeyBinding | VC / ProviderVc | Host | HostSelf | Required | yes |
 | `host.principal-binding/v1` | PrincipalHostBinding | VC / ProviderVc | HostedPrincipal | PrincipalAuthority | BoundByHostBinding | yes |
 | `host.identity-anchor/v1` | HostIdentityAnchor | Anchor / AnchorClaim | Host | HostSelf | Required | yes |
-| `anchor.email-binding/v1` | EmailBinding | Anchor / AnchorClaim | Address | GatewayService | BoundByHostBinding | no |
-| `anchor.key-encryption/v1` | KeyEncryption | Anchor / AnchorClaim | Address | GatewayService | BoundByHostBinding | no |
-| `anchor.domain-control/v1` | DomainControl | Anchor / AnchorClaim | Resource | GatewayService | Forbidden | no |
+| `anchor.email-binding/v1` | EmailBinding | Anchor / AnchorClaim | Address | GatewayService | BoundByHostBinding | yes |
+| `anchor.key-encryption/v1` | KeyEncryption | Anchor / AnchorClaim | Address | GatewayService | BoundByHostBinding | yes |
+| `anchor.domain-control/v1` | DomainControl | Anchor / AnchorClaim | Resource | GatewayService | Forbidden | yes |
 | `credential.email-binding-vc/v1` | EmailBindingVc | VC / W3cVc | Address | GatewayService | BoundByHostBinding | yes |
 | `credential.host-license/v1` | HostLicense | VC / ProviderVc | Host | AdvancedService | Required | no |
 | `credential.service-identity-binding/v1` | ServiceIdentityBinding | VC / ProviderVc | Service | ChainOwnerAuthority | AnyActiveHostBinding | yes |
@@ -54,9 +55,9 @@ are rejected by every verifier.
 
 ## 2. Host evidence for every new profile
 
-The remaining five profiles that are not implemented yet MUST carry all of the following in their
-signed content (ServiceIdentityBinding v1 and EmailBindingVC v1 also follow these rules). A record
-that only has an unsigned `issuer_host` field, only a legacy hostless
+The host-grounded profiles MUST carry all of the following in their signed content, including the
+remaining two profiles that are not implemented yet. A record that only has an unsigned
+`issuer_host` field, only a legacy hostless
 signature, or a hostless assertion is not this profile and is rejected.
 
 1. **issuerHost** — a `HostRef` `{host_id, host_did, host_key_binding_hash, generation}` in the
@@ -206,13 +207,47 @@ the profile subject with the current `issuer_host`, issues through the normal se
 then attaches the separate Host proof. It does not bypass the issuer authority or status checks
 listed above.
 
-The three Anchor profiles keep their type-level claims in chain-owner, but every new record MUST
-include the profile ID, `issuer_host`, the Host execution proof and (where required)
-`subject_host` in the signed, G8-attested record. The host proof signs the profile signing input
-that covers the complete type-level claim and host evidence; G8 covers the whole stored record.
-The exact anchor field order, G8 envelope extension and claim payload are frozen with the anchor
-profiles before registration. Old hostless anchor records are not this profile; they are not
-silently upgraded.
+### 4.2 Anchor profiles (implemented in did-sdk; producer adoption pending)
+
+Profiles and issuer Host proof purposes:
+
+| Profile | Purpose | Subject type | subjectHost |
+|---|---|---|---|
+| `anchor.email-binding/v1` | `anchor.email-binding.issue` | Address (Email) | required |
+| `anchor.key-encryption/v1` | `anchor.key-encryption.issue` | Address (Email) | required |
+| `anchor.domain-control/v1` | `anchor.domain-control.issue` | Resource (Domain) | forbidden |
+
+The stored `AnchorRecord` gains optional fields `profile`, `issuer_host`,
+`issuer_host_proof` and `subject_host` (serde skips them when absent for old records). Current
+records for these three profiles MUST carry `profile`, `issuer_host` and `issuer_host_proof`;
+`subject_host` is a valid HostID for EmailBinding/KeyEncryption and absent for DomainControl. The
+chain-owner G8 envelope covers the complete stored record, including these fields and lifecycle
+state.
+
+The issuer Host proof signs this canonical input:
+
+```text
+AnchorHostEvidence-v1
+<exact profile ID/version>
+<canonical_json(AnchorHostEvidenceClaims)>
+```
+
+`AnchorHostEvidenceClaims` is exactly `anchor_type`, `issuer_did`, `payload_hash`, `subject`,
+`subject_host`, `service_id`, `delegated_by_did`, `public_payload` and `issuer_host` (optionals
+serialize as `null`; all fields are committed). It excludes chain-owner record metadata such as
+`anchor_id`, `submitter_id`, creation/validity timestamps and revocation state, which G8 covers.
+`issuer_host_proof.payload_hash` is over the canonical input and its HostRef must equal
+`issuer_host`.
+
+The type-level EmailBinding/KeyEncryption/DomainControl preimages and payload hash remain
+unchanged. The record subject must match the claim context (Email for the two Address profiles,
+Domain for DomainControl); Address profiles require a valid `subject_host`, DomainControl forbids
+it. `verify_hosted_anchor_claim` verifies the profile, subject rules, Host proof and type-level
+claim; the caller first verifies G8 and then issuer authority, Host-key currentness and the
+subject Address's active PrincipalHostBinding. The historical `verify_anchor_type_claim` remains
+for hostless legacy records; new current acceptance MUST use `verify_hosted_anchor_claim`.
+Chain-owner/Gateway must adopt the new `AnchorRecord` fields before they can produce current
+profile records.
 
 ## 5. Extension rule
 
@@ -227,8 +262,8 @@ profiles.
 ## 6. Registry behavior before implementation
 
 `ProfileRegistry::CORE` currently contains the three implemented Host profiles plus
-ServiceIdentityBinding v1 and EmailBindingVC v1. The other five entries in
-`PLANNED_CORE_PROFILES` reserve IDs and metadata but are deliberately invisible
+ServiceIdentityBinding v1, EmailBindingVC v1 and the three host-grounded Anchor profiles. The
+other two entries in `PLANNED_CORE_PROFILES` reserve IDs and metadata but are deliberately
 to `lookup`, `for_kind` and `matches`. Implementing a profile means adding its claims, signing
 input, authority/host verifier, vectors and descriptor to `CORE` together; reserving the ID is not
 acceptance and must not be treated as one.
@@ -290,7 +325,8 @@ settled.
 
 - Resolve §7, then write the exact claims and authority-proof schemes for HostLicense and
   AuthorityDelegation v2, including the HostLicense issuer chain over the new Provider VCs.
-- Write the exact Anchor record/G8 extension for EmailBinding, KeyEncryption and DomainControl.
+- Adopt the new AnchorRecord host fields and Host evidence in chain-owner/Gateway producers;
+  until then, no current host-grounded Anchor profile can be produced end to end.
 - Add deterministic test vectors for each profile (including issuerHost, Host proof purpose/hash,
   subjectHost and authority proof), register each profile only with its implementation, and add
   negative vectors for hostless, wrong-profile, wrong-authority and stale-Host-key cases.

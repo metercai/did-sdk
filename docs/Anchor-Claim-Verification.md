@@ -16,6 +16,23 @@ Anchor verification has two distinct layers:
 Both layers are required. The type-level function does not decide trust roots, retrieve DNS, or
 accept network replies.
 
+Host-grounded core Anchor profiles (`anchor.email-binding/v1`, `anchor.key-encryption/v1`,
+`anchor.domain-control/v1`) also require the issuer Host evidence described in
+`Credential-Profile-Wire-Contract.md` §4.2:
+
+- `AnchorRecord` carries optional `profile`, `issuer_host`, `issuer_host_proof` and `subject_host`
+  fields;
+- `AnchorHostEvidenceClaims::signing_input(profile)` is the exact `AnchorHostEvidence-v1` input
+  signed by the Host proof;
+- `verify_hosted_anchor_claim(record, context)` verifies the exact registered profile, subjectHost
+  rule, record subject, Host proof and the type-level claim below;
+- G8/envelope verification, issuer authority role, Host-key currentness and Address HostBinding
+  currentness remain caller checks.
+
+`verify_anchor_type_claim` remains the historical type-level verifier for hostless records.
+Current acceptance of the three host-grounded profiles must use `verify_hosted_anchor_claim` and
+must not downgrade to the legacy function.
+
 ## API
 
 ```rust

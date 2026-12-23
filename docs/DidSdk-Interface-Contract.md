@@ -416,19 +416,21 @@ compatibility shims for the following surfaces:
 | `AnchorSubject` | `Email(String)`, `Domain(String)` or `Host(String)`; JSON `{"kind":"Email|Domain|Host","value":"..."}`; Host value is a HostID. |
 | `AnchorProof` | `version`, `nonce`, `attested_at`, `signer`, `signature`. |
 | `AttestedAnchor` | `anchor_json` (exact signed UTF-8 anchor JSON) and `proof: AnchorProof`. |
-| `AnchorRecord` | `anchor_id`, `anchor_type`, `submitter_id`, `issuer_did`, `delegated_by_did`, `payload_hash`, `revoked`, `created_at`, `valid_until`, optional `subject`, `public_payload`, `service_id`. |
+| `AnchorRecord` | `anchor_id`, `anchor_type`, `submitter_id`, `issuer_did`, `delegated_by_did`, `payload_hash`, `revoked`, `created_at`, `valid_until`, optional `subject`, `public_payload`, `service_id`, and optional host-grounded profile evidence `profile`, `issuer_host`, `issuer_host_proof`, `subject_host`. |
 | `TrustAnchorStore` | Source-bound map of trusted attestation signer `did:key` values; multiple signers per source; low-level store remains caller-populated for tests/adapters. |
 | `ChainOwnerTrustDomain` | Built-in immutable chain-owner G8 trust domain (source id + root did:keys); production and development constants; no public constructor. |
 | `PreloadedChainOwnerTrust` | Trusted verifier built from a built-in domain; Anchor/VC-anchor/currentness verification wrappers use only those compiled roots. |
 | `AnchorVerificationError` | Stable error enum for proof, nonce, signer, anchor-id, lifecycle, VC-binding, credential and trust-store failures. |
 | `ProfileRegistry` | Static owner-approved core profile catalog. `ProfileRegistry::CORE.profiles()`, `lookup(profile)`, `for_kind(kind)`, `matches(profile, kind)`. Only profiles with implemented host-aware wire forms are registered. |
-| `PLANNED_CORE_PROFILES` | Frozen metadata for the five core profiles not yet implemented. It reserves exact IDs/versions and policies but is not accepted by `ProfileRegistry::CORE`. |
+| `PLANNED_CORE_PROFILES` | Frozen metadata for the two core profiles not yet implemented. It reserves exact IDs/versions and policies but is not accepted by `ProfileRegistry::CORE`. |
 | `CredentialProfile` | Registered profile descriptor: exact `profile` string, `kind`, `credential_kind`, `format`, `subject`, `issuer_authority`, `subject_host`. |
 | `CredentialProfileKind` | Core semantic profile identifiers: `HostKeyBinding`, `PrincipalHostBinding`, `EmailBinding`, `KeyEncryption`, `DomainControl`, `HostIdentityAnchor`, `EmailBindingVc`, `HostLicense`, `ServiceIdentityBinding`, `AuthorityDelegation`. A variant does not imply registration. |
 | `CredentialKind` / `CredentialFormat` / `CredentialSubjectKind` / `CredentialIssuerAuthority` / `SubjectHostPolicy` | Profile metadata enums used by registered descriptors; see §6.6. |
 | `ProviderAuthorityProof` | Typed `{scheme, data}` authority proof used by new Provider-format VCs. The profile fixes the allowed scheme and signer rules. |
 | `ServiceIdentityBinding` | Host-grounded `credential.service-identity-binding/v1` Provider VC with typed claims, authority proof and issuer Host proof; `verify_proofs` checks the built-in proofs only. |
 | `EmailBindingVC` profile helpers | `attach_email_binding_vc_host_proof`, `verify_email_binding_vc_host_evidence`, `EmailBindingVcError`: W3C EmailBindingVC host evidence and separate `host_proof`; the generic VC verifier enforces it. |
+| `AnchorHostEvidenceClaims` | Immutable issuer-Host-signed Anchor claims: `anchor_type`, `issuer_did`, `payload_hash`, `subject`, `subject_host`, `service_id`, `delegated_by_did`, `public_payload`, `issuer_host`; `signing_input(profile)` uses `AnchorHostEvidence-v1`. |
+| `verify_hosted_anchor_claim` / `HostedAnchorClaimError` | Verifies the three host-grounded Anchor profiles: exact profile registration, subjectHost rules, Host proof, record subject and type-level claim. G8, issuer authority and currentness remain caller steps. |
 | `ProviderCredentialError` | Stable error enum for Provider-format credential shape, proof and signing failures. |
 | `ActorContext` | Action context: `principal: PrincipalRef`, optional `role: RoleRef`, `host: HostRef`, optional `principal_host_binding: PrincipalHostBindingRef`; shape validation only in this revision. |
 | `PrincipalRef` | Stable Principal reference: `kind`, `id`; Host principals use `host`, HostedPrincipals use address/service/participant or an authority-defined kind. |
@@ -1485,6 +1487,17 @@ is at or before the supplied `now`; `valid_until == 0` is permanent.
 an `AttestedAnchor` and VC at a caller-supplied Unix time. It does not verify the VC proof,
 issuer-participant authorization, service authorization or `credentialStatus`.
 
+**Host-grounded core Anchor profiles.** The EmailBinding, KeyEncryption and DomainControl
+profiles (`anchor.email-binding/v1`, `anchor.key-encryption/v1`, `anchor.domain-control/v1`) carry
+`profile`, `issuer_host`, `issuer_host_proof` and (for the two Address profiles) `subject_host` in
+`AnchorRecord`. `AnchorHostEvidenceClaims::signing_input(profile)` defines the Host proof input
+(`AnchorHostEvidence-v1`) over the immutable claim evidence. `verify_hosted_anchor_claim`
+verifies the exact registered profile, subjectHost rule, record subject, Host proof and the
+type-level claim. The caller first verifies G8 with `verify_attested_anchor`, then verifies issuer
+authority, Host-key currentness and Address HostBinding currentness. Existing hostless legacy
+records are verified by `verify_anchor_type_claim`; current acceptance of the three new profiles
+must use `verify_hosted_anchor_claim` and must not downgrade to the legacy function.
+
 Callers must verify VC proof and any issuer/service policy separately. A successful anchor
 verification means only that the host-supplied anchor evidence is authentic and bound to the VC;
 it is not by itself a complete VC acceptance decision.
@@ -1543,7 +1556,7 @@ revocation. See `Principal-Host-Binding-Contract.md` and `Host-Identity-Contract
 ### 6.6 Credential profile registry
 
 `ProfileRegistry::CORE` is the static catalog of implemented owner-approved core credential
-profiles. It currently registers five profiles:
+profiles. It currently registers eight profiles:
 
 - `host.key-binding/v1` — HostKeyBinding, Provider VC, subject Host, issuer authority Host self,
   subjectHost Required;
@@ -1555,13 +1568,20 @@ profiles. It currently registers five profiles:
   issuer authority ChainOwner authority, subjectHost AnyActiveHostBinding.
 - `credential.email-binding-vc/v1` — EmailBindingVC, W3C VC, subject Address, issuer authority
   Gateway Service, subjectHost BoundByHostBinding.
+- `anchor.email-binding/v1` — EmailBinding, Anchor claim, subject Address, issuer authority Gateway
+  Service, subjectHost BoundByHostBinding.
+- `anchor.key-encryption/v1` — KeyEncryption, Anchor claim, subject Address, issuer authority
+  Gateway Service, subjectHost BoundByHostBinding.
+- `anchor.domain-control/v1` — DomainControl, Anchor claim, subject Resource, issuer authority
+  Gateway Service, subjectHost Forbidden.
 
 Profiles are registered by exact on-wire profile/version string. `lookup`, `for_kind` and
 `matches` reject unregistered, wrong-version and wrong-kind profile strings. HostKeyBinding,
-PrincipalHostBinding, HostIdentityAnchor, ServiceIdentityBinding and EmailBindingVC verification
-now check their profile through this registry. The IDs/versions and metadata of all ten core
+PrincipalHostBinding, HostIdentityAnchor, ServiceIdentityBinding, EmailBindingVC and
+`verify_hosted_anchor_claim` now check their profile through this registry. The IDs/versions and
+metadata of all ten core
 profiles are frozen in
-`Credential-Profile-Wire-Contract.md` and `PLANNED_CORE_PROFILES`; the remaining five profiles
+`Credential-Profile-Wire-Contract.md` and `PLANNED_CORE_PROFILES`; the remaining two profiles
 and all extension profiles are not registered. The AuthorityDelegation v2 merge still needs the
 explicit decision tracked in that wire contract. See `Credential-Profile-Registry.md` for the
 catalog and pending host-aware wire work.

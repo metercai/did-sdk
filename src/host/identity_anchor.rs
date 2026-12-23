@@ -529,6 +529,10 @@ mod tests {
             )),
             public_payload: Some(serde_json::to_value(anchor).unwrap()),
             service_id: None,
+            profile: None,
+            issuer_host: None,
+            issuer_host_proof: None,
+            subject_host: None,
         }
     }
 

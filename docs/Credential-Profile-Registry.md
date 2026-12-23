@@ -10,7 +10,7 @@ unregistered profiles are not accepted by a registered-profile verifier.
 
 The IDs, versions and descriptors of all ten core profiles are frozen in
 [Credential Profile Wire Contract — Initial Freeze](Credential-Profile-Wire-Contract.md). The
-five not yet implemented are exposed as `PLANNED_CORE_PROFILES` for metadata and cross-repo ID
+two not yet implemented are exposed as `PLANNED_CORE_PROFILES` for metadata and cross-repo ID
 reuse; that catalogue is not an acceptance list.
 
 ## Currently registered
@@ -22,14 +22,14 @@ reuse; that catalogue is not an acceptance list.
 | HostIdentityAnchor | `host.identity-anchor/v1` | Anchor claim | Host | Host self | Required |
 | ServiceIdentityBinding | `credential.service-identity-binding/v1` | Provider VC | Service | ChainOwner authority | AnyActiveHostBinding |
 | EmailBindingVC | `credential.email-binding-vc/v1` | W3C VC | Address | Gateway Service | BoundByHostBinding |
+| EmailBinding | `anchor.email-binding/v1` | Anchor claim | Address | Gateway Service | BoundByHostBinding |
+| KeyEncryption | `anchor.key-encryption/v1` | Anchor claim | Address | Gateway Service | BoundByHostBinding |
+| DomainControl | `anchor.domain-control/v1` | Anchor claim | Resource | Gateway Service | Forbidden |
 
 Other owner-approved core profiles are reserved but not registered yet:
 
 | Core profile | Reserved exact profile string | Not registered because |
 |---|---|---|
-| EmailBinding | `anchor.email-binding/v1` | Anchors still need the issuerHost/Host proof wire extension |
-| KeyEncryption | `anchor.key-encryption/v1` | same |
-| DomainControl | `anchor.domain-control/v1` | same |
 | HostLicense | `credential.host-license/v1` | host evidence and the new issuer-chain profile are pending |
 | AuthorityDelegation | `credential.authority-delegation/v2` | the two legacy PlatformAuthorityDelegation-v1 formats await the merge decision |
 
@@ -46,7 +46,7 @@ opt-in and are not accepted by default.
 - `ProfileRegistry::CORE.matches(profile, kind)` — exact registration plus semantic-kind check.
 - `CredentialProfile` — registered descriptor fields: `profile`, `kind`, `credential_kind`,
   `format`, `subject`, `issuer_authority`, `subject_host`.
-- `PLANNED_CORE_PROFILES` — the five frozen descriptors that are not accepted yet. Its entries
+- `PLANNED_CORE_PROFILES` — the two frozen descriptors that are not accepted yet. Its entries
   are metadata only; they are not lookup-able through `ProfileRegistry::CORE`.
 
 The semantic `CredentialProfileKind`, `CredentialKind`, `CredentialFormat`,
@@ -60,7 +60,9 @@ not imply implementation; only registry entries are accepted.
 `HostIdentityAnchorClaim::validate_shape` path, and the ServiceIdentityBinding proof verifier
 resolve the expected profile through `ProfileRegistry::CORE.matches` instead of an independent
 string comparison. The generic `verify_vc` path also enforces the EmailBindingVC profile's Host
-evidence, and rejects the old hostless EmailBindingVC shape. Because
+evidence, and rejects the old hostless EmailBindingVC shape. `verify_hosted_anchor_claim` resolves
+the three host-grounded Anchor profiles through the registry; legacy `verify_anchor_type_claim`
+remains for historical hostless records. Because
 `anchor_claim::verify_anchor_type_claim` reaches
 `HostIdentityAnchor` claim validation, the HostIdentityAnchor generic route now depends on the
 registry registration as well.
@@ -71,9 +73,11 @@ fail with the existing unsupported-profile errors.
 ## Pending
 
 - Resolve the AuthorityDelegation v2 merge decision, then finish the exact claims/proof schemes
-  and Host-evidence encodings for the remaining five profiles.
-- Register the remaining five core profiles after their host-aware wire formats and issuerHost/
+  and Host-evidence encodings for the remaining two profiles.
+- Register the remaining two core profiles after their host-aware wire formats and issuerHost/
   Host-proof requirements are implemented.
+- Chain-owner/Gateway must adopt the new `AnchorRecord` host fields and call
+  `verify_hosted_anchor_claim` before they can produce/consume current host-grounded Anchors.
 - Define the explicit extension-profile registration/acceptance path.
 - General Credential/Anchor/VC/Profile/Proof envelope and issuer/verifier dispatch; the current
   registry is a core-profile catalog plus kind/membership check, not a generic credential engine.

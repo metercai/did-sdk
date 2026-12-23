@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::VerifiableCredential;
+use crate::host::{HostExecutionProof, HostRef};
 use crate::keyvault_core::crypto::{decode_did_key_pubkey, ed25519};
 
 /// Typed anchor subject.
@@ -200,6 +201,18 @@ pub struct AnchorRecord {
     /// Optional service identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_id: Option<String>,
+    /// Optional host-grounded core Anchor profile ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Host that executed the issuer's Anchor claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_host: Option<HostRef>,
+    /// Host execution proof for the issuer Host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_host_proof: Option<HostExecutionProof>,
+    /// Subject HostID for Address-associated Anchor profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_host: Option<String>,
 }
 
 /// Anchor evidence verification failure.

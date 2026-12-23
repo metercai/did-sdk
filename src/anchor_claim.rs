@@ -402,7 +402,7 @@ pub(crate) fn canonical_email(email: &str) -> Result<String, AnchorClaimError> {
     Ok(value)
 }
 
-fn canonical_domain(domain: &str) -> Result<String, AnchorClaimError> {
+pub(crate) fn canonical_domain(domain: &str) -> Result<String, AnchorClaimError> {
     let value = domain.trim().to_lowercase();
     if value.is_empty()
         || value.contains('/')
@@ -439,6 +439,10 @@ mod tests {
             subject: None,
             public_payload: None,
             service_id: None,
+            profile: None,
+            issuer_host: None,
+            issuer_host_proof: None,
+            subject_host: None,
         }
     }
 
@@ -590,6 +594,10 @@ mod tests {
             subject: None,
             public_payload: None,
             service_id: None,
+            profile: None,
+            issuer_host: None,
+            issuer_host_proof: None,
+            subject_host: None,
         };
         verify_anchor_type_claim(&record, &AnchorClaimContext::IssuedVc { vc: &vc })
             .expect("valid IssuedVc claim");

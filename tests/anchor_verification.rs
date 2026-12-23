@@ -50,6 +50,10 @@ fn record(anchor_id: &str, payload_hash: &str, issuer: &str) -> AnchorRecord {
         subject: Some(AnchorSubject::Email("alice@example.com".into())),
         public_payload: None,
         service_id: None,
+        profile: None,
+        issuer_host: None,
+        issuer_host_proof: None,
+        subject_host: None,
     }
 }
 
