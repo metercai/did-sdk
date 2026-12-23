@@ -6,11 +6,11 @@
 //! string (including version); unknown profiles are not accepted.
 //!
 //! All ten owner-approved core profile IDs/versions are reserved here. The three Host profiles,
-//! ServiceIdentityBinding, EmailBindingVC and the three host-grounded Anchor profiles are accepted
-//! by [`ProfileRegistry::CORE`]; the other two are described by [`PLANNED_CORE_PROFILES`] for
-//! metadata and ID reuse and are not accepted until their issuerHost/host-proof wire formats are
-//! implemented. Extension profiles need separate explicit registration and are not accepted by
-//! the core registry.
+//! ServiceIdentityBinding, EmailBindingVC, the three host-grounded Anchor profiles and
+//! AuthorityDelegation v2 are accepted by [`ProfileRegistry::CORE`]; HostLicense is described by
+//! [`PLANNED_CORE_PROFILES`] for metadata and ID reuse and is not accepted until its
+//! issuerHost/host-proof wire format is implemented. Extension profiles need separate explicit
+//! registration and are not accepted by the core registry.
 
 use crate::host::{
     HOST_IDENTITY_ANCHOR_PROFILE, HOST_KEY_BINDING_PROFILE, HOST_PRINCIPAL_BINDING_PROFILE,
@@ -145,7 +145,7 @@ pub struct CredentialProfile {
     pub subject_host: SubjectHostPolicy,
 }
 
-static CORE_PROFILES: [CredentialProfile; 8] = [
+static CORE_PROFILES: [CredentialProfile; 9] = [
     CredentialProfile {
         profile: HOST_KEY_BINDING_PROFILE,
         kind: CredentialProfileKind::HostKeyBinding,
@@ -218,23 +218,6 @@ static CORE_PROFILES: [CredentialProfile; 8] = [
         issuer_authority: CredentialIssuerAuthority::GatewayService,
         subject_host: SubjectHostPolicy::Forbidden,
     },
-];
-
-/// Metadata for the two frozen core profiles that are not accepted yet.
-///
-/// These entries reserve the profile ID/version, authority, format and subjectHost policy. They
-/// are deliberately not part of [`ProfileRegistry::CORE`]: verifiers must reject them until their
-/// wire codecs and host evidence checks are implemented and registered.
-pub static PLANNED_CORE_PROFILES: [CredentialProfile; 2] = [
-    CredentialProfile {
-        profile: HOST_LICENSE_PROFILE,
-        kind: CredentialProfileKind::HostLicense,
-        credential_kind: CredentialKind::Vc,
-        format: CredentialFormat::ProviderVc,
-        subject: CredentialSubjectKind::Host,
-        issuer_authority: CredentialIssuerAuthority::AdvancedService,
-        subject_host: SubjectHostPolicy::Required,
-    },
     CredentialProfile {
         profile: AUTHORITY_DELEGATION_PROFILE,
         kind: CredentialProfileKind::AuthorityDelegation,
@@ -245,6 +228,21 @@ pub static PLANNED_CORE_PROFILES: [CredentialProfile; 2] = [
         subject_host: SubjectHostPolicy::AnyActiveHostBinding,
     },
 ];
+
+/// Metadata for the one frozen core profile that is not accepted yet.
+///
+/// These entries reserve the profile ID/version, authority, format and subjectHost policy. They
+/// are deliberately not part of [`ProfileRegistry::CORE`]: verifiers must reject them until their
+/// wire codecs and host evidence checks are implemented and registered.
+pub static PLANNED_CORE_PROFILES: [CredentialProfile; 1] = [CredentialProfile {
+    profile: HOST_LICENSE_PROFILE,
+    kind: CredentialProfileKind::HostLicense,
+    credential_kind: CredentialKind::Vc,
+    format: CredentialFormat::ProviderVc,
+    subject: CredentialSubjectKind::Host,
+    issuer_authority: CredentialIssuerAuthority::AdvancedService,
+    subject_host: SubjectHostPolicy::Required,
+}];
 
 /// Statically registered credential profiles.
 #[derive(Debug, Clone, Copy)]
@@ -293,7 +291,7 @@ mod tests {
     #[test]
     fn core_registry_contains_only_implemented_profiles() {
         let profiles = ProfileRegistry::CORE.profiles();
-        assert_eq!(profiles.len(), 8);
+        assert_eq!(profiles.len(), 9);
 
         let host_key = ProfileRegistry::CORE
             .lookup(HOST_KEY_BINDING_PROFILE)
@@ -386,6 +384,22 @@ mod tests {
         assert_eq!(domain_anchor.profile, DOMAIN_CONTROL_PROFILE);
         assert_eq!(domain_anchor.subject, CredentialSubjectKind::Resource);
         assert_eq!(domain_anchor.subject_host, SubjectHostPolicy::Forbidden);
+
+        let delegation = ProfileRegistry::CORE
+            .for_kind(CredentialProfileKind::AuthorityDelegation)
+            .expect("AuthorityDelegation profile");
+        assert_eq!(delegation.profile, AUTHORITY_DELEGATION_PROFILE);
+        assert_eq!(delegation.credential_kind, CredentialKind::Vc);
+        assert_eq!(delegation.format, CredentialFormat::ProviderVc);
+        assert_eq!(delegation.subject, CredentialSubjectKind::HostedPrincipal);
+        assert_eq!(
+            delegation.issuer_authority,
+            CredentialIssuerAuthority::ChainOwnerGovernance
+        );
+        assert_eq!(
+            delegation.subject_host,
+            SubjectHostPolicy::AnyActiveHostBinding
+        );
     }
 
     #[test]
@@ -431,8 +445,8 @@ mod tests {
         }
 
         assert_eq!(profiles.len(), 10);
-        assert_eq!(ProfileRegistry::CORE.profiles().len(), 8);
-        assert_eq!(PLANNED_CORE_PROFILES.len(), 2);
+        assert_eq!(ProfileRegistry::CORE.profiles().len(), 9);
+        assert_eq!(PLANNED_CORE_PROFILES.len(), 1);
 
         let expected_kinds = [
             CredentialProfileKind::HostKeyBinding,
@@ -467,19 +481,6 @@ mod tests {
             CredentialIssuerAuthority::AdvancedService
         );
         assert_eq!(host_license.subject_host, SubjectHostPolicy::Required);
-
-        let delegation = planned(CredentialProfileKind::AuthorityDelegation);
-        assert_eq!(delegation.profile, AUTHORITY_DELEGATION_PROFILE);
-        assert_eq!(delegation.format, CredentialFormat::ProviderVc);
-        assert_eq!(delegation.subject, CredentialSubjectKind::HostedPrincipal);
-        assert_eq!(
-            delegation.issuer_authority,
-            CredentialIssuerAuthority::ChainOwnerGovernance
-        );
-        assert_eq!(
-            delegation.subject_host,
-            SubjectHostPolicy::AnyActiveHostBinding
-        );
     }
 
     fn planned(kind: CredentialProfileKind) -> &'static CredentialProfile {

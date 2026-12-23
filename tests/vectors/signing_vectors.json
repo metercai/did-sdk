@@ -242,6 +242,26 @@
             }
         },
         "expected_bytes_utf8": "ProviderCredentialClaims-v1\ncredential.service-identity-binding/v1\n{\"authority\":\"5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY\",\"authority_kind\":\"chain_account\",\"binding_id\":\"binding-1\",\"binding_target\":\"service_did\",\"epoch\":1,\"issued_at\":1,\"issuer_host\":{\"generation\":1,\"host_did\":\"did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP\",\"host_id\":\"host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8\",\"host_key_binding_hash\":\"blake2b:1111111111111111111111111111111111111111111111111111111111111111\"},\"roles\":[\"service\"],\"scope_id\":\"scope\",\"scope_kind\":\"system\",\"service_id\":\"service:test\",\"subject_did\":\"did:key:z6MkTestService\",\"valid_from\":10}\n"
+    },
+    {
+        "input": {
+            "profile": "credential.authority-delegation/v2",
+            "claims": {
+                "issuer": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+                "delegate": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+                "delegate_participant_id": 7,
+                "delegation_mode": "platform_record",
+                "service_kind": "BaseGateway",
+                "scope_id": "service:test",
+                "issuer_host": {
+                    "host_id": "host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8",
+                    "host_did": "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP",
+                    "host_key_binding_hash": "blake2b:1111111111111111111111111111111111111111111111111111111111111111",
+                    "generation": 1
+                }
+            }
+        },
+        "expected_bytes_utf8": "ProviderCredentialClaims-v1\ncredential.authority-delegation/v2\n{\"delegate\":\"5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty\",\"delegate_participant_id\":7,\"delegation_mode\":\"platform_record\",\"issuer\":\"5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY\",\"issuer_host\":{\"generation\":1,\"host_did\":\"did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP\",\"host_id\":\"host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8\",\"host_key_binding_hash\":\"blake2b:1111111111111111111111111111111111111111111111111111111111111111\"},\"scope_id\":\"service:test\",\"service_kind\":\"BaseGateway\"}\n"
     }
 ],
   "anchor_host_evidence_v1": [

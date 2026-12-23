@@ -9,18 +9,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::DidSdkError;
 use crate::host::{HostContext, HostExecutionProof, HostRef};
-use crate::keyvault_core::crypto::{sr25519, ss58::ss58_to_account_id};
 use crate::profile::{CredentialProfileKind, ProfileRegistry, SERVICE_IDENTITY_BINDING_PROFILE};
 
 use super::{
-    ProviderAuthorityProof, ProviderCredentialError, claims_signing_input, verify_issuer_host_proof,
+    CHAIN_ACCOUNT_SR25519_AUTHORITY_SCHEME, ProviderAuthorityProof, ProviderCredentialError,
+    claims_signing_input, verify_chain_account_sr25519_authority_proof, verify_issuer_host_proof,
 };
 
 /// Host execution proof purpose for ServiceIdentityBinding issuance.
 pub const SERVICE_IDENTITY_BINDING_ISSUE_PURPOSE: &str =
     "credential.service-identity-binding.issue";
 /// Built-in authority proof scheme: SS58 chain-account sr25519 signature.
-pub const SERVICE_IDENTITY_BINDING_AUTHORITY_SCHEME: &str = "chain-account-sr25519-v1";
+pub const SERVICE_IDENTITY_BINDING_AUTHORITY_SCHEME: &str = CHAIN_ACCOUNT_SR25519_AUTHORITY_SCHEME;
 
 /// Signed claim set of a ServiceIdentityBinding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,44 +182,11 @@ impl ServiceIdentityBinding {
         &self,
         signing_input: &[u8],
     ) -> Result<(), ProviderCredentialError> {
-        if self.authority_proof.scheme != SERVICE_IDENTITY_BINDING_AUTHORITY_SCHEME {
-            return Err(ProviderCredentialError::AuthorityRejected(format!(
-                "authority proof scheme must be {SERVICE_IDENTITY_BINDING_AUTHORITY_SCHEME}"
-            )));
-        }
-        let data: Sr25519AuthorityProofData =
-            serde_json::from_value(self.authority_proof.data.clone()).map_err(|error| {
-                ProviderCredentialError::AuthorityRejected(format!(
-                    "invalid sr25519 authority proof data: {error}"
-                ))
-            })?;
-        if data.signer != self.claims.authority {
-            return Err(ProviderCredentialError::AuthorityRejected(
-                "authority signer does not match claims.authority".into(),
-            ));
-        }
-        let account = ss58_to_account_id(&data.signer).map_err(|error| {
-            ProviderCredentialError::AuthorityRejected(format!("invalid authority SS58: {error}"))
-        })?;
-        let signature_hex = data.signature;
-        if signature_hex.len() != 128
-            || signature_hex
-                .bytes()
-                .any(|byte| !(byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
-        {
-            return Err(ProviderCredentialError::AuthorityRejected(
-                "authority signature must be 64 bytes encoded as lowercase hex".into(),
-            ));
-        }
-        let signature = hex::decode(&signature_hex).map_err(|error| {
-            ProviderCredentialError::AuthorityRejected(format!("authority signature hex: {error}"))
-        })?;
-        if !sr25519::verify(&account, signing_input, &signature) {
-            return Err(ProviderCredentialError::AuthorityRejected(
-                "authority signature mismatch".into(),
-            ));
-        }
-        Ok(())
+        verify_chain_account_sr25519_authority_proof(
+            &self.authority_proof,
+            &self.claims.authority,
+            signing_input,
+        )
     }
 
     /// Verify the issuer Host execution proof over `signing_input`.
@@ -254,13 +221,6 @@ impl ServiceIdentityBinding {
     pub fn is_active_at(&self, now: u64) -> bool {
         self.claims.is_valid_at(now)
     }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Sr25519AuthorityProofData {
-    signer: String,
-    signature: String,
 }
 
 fn validate_line_field(field: &'static str, value: &str) -> Result<(), ProviderCredentialError> {
