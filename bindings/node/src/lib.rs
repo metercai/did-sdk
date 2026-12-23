@@ -966,6 +966,22 @@ impl DidSdk {
             .map_err(invalid_argument)
     }
 
+    #[napi(js_name = "verifyServiceIdentityBinding")]
+    pub fn verify_service_identity_binding(binding: serde_json::Value) -> napi::Result<()> {
+        let binding: did_sdk::ServiceIdentityBinding = parse_json(binding)?;
+        binding.verify_proofs().map_err(invalid_argument)
+    }
+
+    #[napi(js_name = "isServiceIdentityBindingActive")]
+    pub fn is_service_identity_binding_active(
+        binding: serde_json::Value,
+        now: BigInt,
+    ) -> napi::Result<bool> {
+        let binding: did_sdk::ServiceIdentityBinding = parse_json(binding)?;
+        let now = bigint_to_u64(&now, "now")?;
+        Ok(binding.is_active_at(now))
+    }
+
     #[napi(js_name = "ed25519SignWithSeed")]
     pub fn ed25519_sign_with_seed(seed_hex: String, payload: Buffer) -> napi::Result<Buffer> {
         let seed = hex::decode(seed_hex)

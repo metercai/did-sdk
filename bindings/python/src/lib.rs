@@ -920,6 +920,18 @@ impl DidSdk {
     }
 
     #[staticmethod]
+    fn verify_service_identity_binding(binding: &Bound<'_, PyAny>) -> PyResult<()> {
+        let binding: did_sdk::ServiceIdentityBinding = parse_py_object(binding)?;
+        binding.verify_proofs().map_err(invalid_argument)
+    }
+
+    #[staticmethod]
+    fn is_service_identity_binding_active(binding: &Bound<'_, PyAny>, now: u64) -> PyResult<bool> {
+        let binding: did_sdk::ServiceIdentityBinding = parse_py_object(binding)?;
+        Ok(binding.is_active_at(now))
+    }
+
+    #[staticmethod]
     fn ed25519_sign_with_seed(
         py: Python<'_>,
         seed_hex: &str,

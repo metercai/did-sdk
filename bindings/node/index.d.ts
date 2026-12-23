@@ -91,6 +91,8 @@ export declare class DidSdk {
   static verifyVcAnchorBinding(vc: any, anchor: any): void
   static verifyAttestedVcAnchor(attested: any, vc: any, expectedNonce: string, expectedSigner: string, now: bigint): any
   static verifyHostedAnchorClaim(anchor: any, context: any): void
+  static verifyServiceIdentityBinding(binding: any): void
+  static isServiceIdentityBindingActive(binding: any, now: bigint): boolean
   static ed25519SignWithSeed(seedHex: string, payload: Buffer): Buffer
 }
 /**

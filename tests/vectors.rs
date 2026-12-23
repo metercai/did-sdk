@@ -5,6 +5,8 @@
 use serde_json::Value;
 
 const VECTORS: &str = include_str!("vectors/signing_vectors.json");
+const SERVICE_IDENTITY_BINDING_FIXTURE: &str =
+    include_str!("vectors/service_identity_binding_fixture.json");
 
 fn vectors() -> Value {
     serde_json::from_str(VECTORS).expect("valid vector JSON")
@@ -117,6 +119,15 @@ fn anchor_host_evidence_v1_bytes() {
             case["expected_bytes_utf8"].as_str().unwrap()
         );
     }
+}
+
+#[test]
+fn service_identity_binding_fixture_verifies() {
+    let binding: did_sdk::ServiceIdentityBinding =
+        serde_json::from_str(SERVICE_IDENTITY_BINDING_FIXTURE).expect("SIB fixture");
+    binding.verify_proofs().expect("SIB proofs verify");
+    assert!(binding.is_active_at(1_700_000_001));
+    assert!(!binding.is_active_at(1_800_000_001));
 }
 
 #[test]

@@ -1872,6 +1872,13 @@ Both bindings also expose `TrustAnchorStore` (`new TrustAnchorStore()` /
 `verifyAttestedVcAnchor`/`verify_attested_vc_anchor`. Sources and signers are caller-configured;
 the bindings build in no production roots and still do not perform issuer/lifecycle policy.
 
+ServiceIdentityBinding provider credentials are verifiable through Node
+`DidSdk.verifyServiceIdentityBinding` / `isServiceIdentityBindingActive` and Python
+`DidSdk.verify_service_identity_binding` / `is_service_identity_binding_active`. Proof
+verification checks shape, authority signature and issuer Host proof; authority role/HostBinding
+policy and Host-key currentness remain caller checks, while the active helper applies the claim
+validity window only.
+
 For Node/TypeScript, `wrapper.js` is the package entry point and the public API. `package.json`
 exports only the package root (and `package.json`), so package-subpath loading of `index.js` is
 blocked. Directly loading the native `index.js` by file path still bypasses the safe handler
