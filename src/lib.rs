@@ -7,6 +7,7 @@ pub mod actor;
 pub mod anchor;
 pub mod anchor_claim;
 pub mod config;
+pub mod email_binding_vc;
 pub mod error;
 pub mod host;
 pub mod host_id;
@@ -42,6 +43,10 @@ pub use config::{
     DidSdkConfig, KeyVaultConfig, build_did_sdk, build_did_sdk_with_vault,
     build_did_sdk_with_vault_and_credential_store, build_did_sdk_with_vault_and_resolver,
     build_did_sdk_with_vault_credential_store_and_resolver,
+};
+pub use email_binding_vc::{
+    EMAIL_BINDING_VC_ISSUE_PURPOSE, EMAIL_BINDING_VC_TYPE, EmailBindingVcError,
+    attach_email_binding_vc_host_proof, verify_email_binding_vc_host_evidence,
 };
 pub use error::DidSdkError;
 pub use host_id::{canonical_host_home, derive_host_self_id, machine_fingerprint};
@@ -625,6 +630,33 @@ impl DidSdk {
     ) -> Result<VcVerificationResult, DidSdkError> {
         sd::validate_vc_sd(vc)?;
         let mut reason = None;
+        let host_profile_ok = if vc
+            .types
+            .iter()
+            .any(|kind| kind == crate::email_binding_vc::EMAIL_BINDING_VC_TYPE)
+        {
+            match crate::email_binding_vc::verify_email_binding_vc_host_evidence(vc) {
+                Ok(()) => true,
+                Err(error) => {
+                    let verification_reason = match error {
+                        crate::email_binding_vc::EmailBindingVcError::HostProofMissing => {
+                            VerificationReason::ProofMissing
+                        }
+                        crate::email_binding_vc::EmailBindingVcError::HostProofInvalid(_) => {
+                            VerificationReason::ProofInvalid
+                        }
+                        _ => VerificationReason::CredentialInvalid,
+                    };
+                    record_reason(&mut reason, verification_reason);
+                    false
+                }
+            }
+        } else if vc.host_proof.is_some() {
+            record_reason(&mut reason, VerificationReason::CredentialInvalid);
+            false
+        } else {
+            true
+        };
         let document = self
             .resolve_did_document_cached(&vc.issuer, documents)
             .await;
@@ -717,7 +749,7 @@ impl DidSdk {
 
         let issuer_registered = issuer_resolved;
         Ok(VcVerificationResult {
-            verified: issuer_resolved && signature_ok && time_ok,
+            verified: issuer_resolved && signature_ok && time_ok && host_profile_ok,
             issuer_resolved,
             issuer_registered,
             reason,

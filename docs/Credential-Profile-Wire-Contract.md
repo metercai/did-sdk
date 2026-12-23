@@ -8,10 +8,11 @@ owner-approved core Credential/Anchor profiles. It freezes:
 3. the common Provider VC envelope used by the new Provider-format VCs;
 4. the default-deny extension rule.
 
-ServiceIdentityBinding v1 is now implemented and registered (its exact fields are in §3.1). The
-exact profile-specific claims and authority proof schemes for the remaining six profiles, the
-W3C/anchor Host-evidence encodings, their test vectors and their registration in
-`ProfileRegistry::CORE` remain to be finalized after the AuthorityDelegation v2 decision in §7.
+ServiceIdentityBinding v1 and EmailBindingVC v1 are now implemented and registered (their exact
+fields are in §3.1 and §4.1). The exact profile-specific claims and authority proof schemes for the
+remaining five profiles, the anchor Host-evidence encodings, their test vectors and their
+registration in `ProfileRegistry::CORE` remain to be finalized after the AuthorityDelegation v2
+decision in §7.
 Until then [`PLANNED_CORE_PROFILES`](../src/profile.rs) reserves their IDs and metadata but they
 are not accepted by the registry.
 
@@ -41,7 +42,7 @@ one.
 | `anchor.email-binding/v1` | EmailBinding | Anchor / AnchorClaim | Address | GatewayService | BoundByHostBinding | no |
 | `anchor.key-encryption/v1` | KeyEncryption | Anchor / AnchorClaim | Address | GatewayService | BoundByHostBinding | no |
 | `anchor.domain-control/v1` | DomainControl | Anchor / AnchorClaim | Resource | GatewayService | Forbidden | no |
-| `credential.email-binding-vc/v1` | EmailBindingVc | VC / W3cVc | Address | GatewayService | BoundByHostBinding | no |
+| `credential.email-binding-vc/v1` | EmailBindingVc | VC / W3cVc | Address | GatewayService | BoundByHostBinding | yes |
 | `credential.host-license/v1` | HostLicense | VC / ProviderVc | Host | AdvancedService | Required | no |
 | `credential.service-identity-binding/v1` | ServiceIdentityBinding | VC / ProviderVc | Service | ChainOwnerAuthority | AnyActiveHostBinding | yes |
 | `credential.authority-delegation/v2` | AuthorityDelegation | VC / ProviderVc | HostedPrincipal | ChainOwnerGovernance | AnyActiveHostBinding | no |
@@ -53,9 +54,9 @@ are rejected by every verifier.
 
 ## 2. Host evidence for every new profile
 
-The remaining six profiles that are not implemented yet MUST carry all of the following in their
-signed content (ServiceIdentityBinding v1 also follows these rules). A record that only has an
-unsigned `issuer_host` field, only a legacy hostless
+The remaining five profiles that are not implemented yet MUST carry all of the following in their
+signed content (ServiceIdentityBinding v1 and EmailBindingVC v1 also follow these rules). A record
+that only has an unsigned `issuer_host` field, only a legacy hostless
 signature, or a hostless assertion is not this profile and is rejected.
 
 1. **issuerHost** — a `HostRef` `{host_id, host_did, host_key_binding_hash, generation}` in the
@@ -167,11 +168,38 @@ as this profile.
 
 ## 4. W3C and Anchor Host evidence
 
-`credential.email-binding-vc/v1` is a W3C VC. Its unsigned body MUST add the exact profile ID,
-the `issuer_host` HostRef and, per the catalogue, the `subject_host` HostID; the issuer `proof`
-and a separate Host execution proof both cover the body that includes those fields. The exact
-JSON field placement and the existing W3C signing-input extension are frozen with the profile's
-own section before this profile is registered.
+### 4.1 EmailBindingVC v1 (implemented)
+
+Profile: `credential.email-binding-vc/v1`. The credential remains a W3C VC with the normal
+`@context`/`id`/`type`/`issuer`/`issuanceDate`/`credentialSubject`/`credentialStatus`/`proof`
+fields. Its `type` array MUST contain `VerifiableCredential` and end with `EmailBindingVC`.
+
+The issuer-signed `credentialSubject` object MUST contain:
+
+| Field | Type | Rule |
+|---|---|---|
+| `profile` | string | exact `credential.email-binding-vc/v1` |
+| `issuer_host` | HostRef | Host that executed the Gateway issuer's issuance |
+| `subject_host` | string | HostID whose active PrincipalHostBinding covers the subject Address |
+| `email` | string | already canonical lower-case bare addr-spec (the Address principal ID) |
+
+Additional subject claims such as the address key `id` and `binding` remain allowed; top-level
+`credentialStatus` remains the standard W3C status field. The issuer `proof` covers every
+credentialSubject field including the profile/host
+evidence and all other signed body fields. The separate top-level VC extension field `host_proof`
+carries a `HostExecutionProof`:
+
+- purpose = `credential.email-binding-vc.issue`;
+- payload hash = BLAKE2b-256 of `vc_signing_input` (the issuer signing input over the VC body with
+  the issuer proof and `host_proof` excluded);
+- its HostRef must equal `credentialSubject.issuer_host`;
+- `host_proof` is a proof extension and is excluded from the VC body hash and issuer signing input.
+
+The generic `verify_vc` path rejects an `EmailBindingVC` without this host evidence and verifies
+the Host proof for a host-grounded one. Issuer authority checks (Gateway Service), Host-key
+currentness, the subject Host's active PrincipalHostBinding, and the EmailBinding Anchor's
+status/revocation remain the caller/profile verifier responsibilities. The old hostless
+`EmailBindingVC` shape is not a current profile.
 
 The three Anchor profiles keep their type-level claims in chain-owner, but every new record MUST
 include the profile ID, `issuer_host`, the Host execution proof and (where required)
@@ -194,8 +222,8 @@ profiles.
 ## 6. Registry behavior before implementation
 
 `ProfileRegistry::CORE` currently contains the three implemented Host profiles plus
-ServiceIdentityBinding v1. The other six entries in `PLANNED_CORE_PROFILES` reserve IDs and
-metadata but are deliberately invisible
+ServiceIdentityBinding v1 and EmailBindingVC v1. The other five entries in
+`PLANNED_CORE_PROFILES` reserve IDs and metadata but are deliberately invisible
 to `lookup`, `for_kind` and `matches`. Implementing a profile means adding its claims, signing
 input, authority/host verifier, vectors and descriptor to `CORE` together; reserving the ID is not
 acceptance and must not be treated as one.
@@ -257,8 +285,7 @@ settled.
 
 - Resolve §7, then write the exact claims and authority-proof schemes for HostLicense and
   AuthorityDelegation v2, including the HostLicense issuer chain over the new Provider VCs.
-- Write the exact W3C EmailBindingVC body/signing-input extension and the exact Anchor record/G8
-  extension for EmailBinding, KeyEncryption and DomainControl.
+- Write the exact Anchor record/G8 extension for EmailBinding, KeyEncryption and DomainControl.
 - Add deterministic test vectors for each profile (including issuerHost, Host proof purpose/hash,
   subjectHost and authority proof), register each profile only with its implementation, and add
   negative vectors for hostless, wrong-profile, wrong-authority and stale-Host-key cases.

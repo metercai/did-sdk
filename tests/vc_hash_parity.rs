@@ -37,6 +37,7 @@ fn fixed_vc() -> VerifiableCredential {
             jws: "3sigFixedValue".into(),
         }),
         anchor_id: Some("anchor-fixed-001".into()),
+        host_proof: None,
     }
 }
 

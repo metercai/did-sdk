@@ -32,6 +32,7 @@ fn vc(anchor_id: &str, issuer: &str) -> VerifiableCredential {
         credential_status: None,
         proof: None,
         anchor_id: Some(anchor_id.into()),
+        host_proof: None,
     }
 }
 

@@ -383,7 +383,7 @@ fn check_fields<'a, const N: usize>(
     Ok(out)
 }
 
-fn canonical_email(email: &str) -> Result<String, AnchorClaimError> {
+pub(crate) fn canonical_email(email: &str) -> Result<String, AnchorClaimError> {
     if email.contains('\n') || email.contains('\r') {
         return Err(AnchorClaimError::InvalidField {
             field: "email",
@@ -574,6 +574,7 @@ mod tests {
             credential_status: None,
             proof: None,
             anchor_id: Some("anchor:issued-vc".into()),
+            host_proof: None,
         };
         let payload = crate::anchor_payload_hash(&vc).unwrap();
         let record = AnchorRecord {

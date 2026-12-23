@@ -216,6 +216,7 @@ async fn disclosure_matching_multiple_credentials_is_ambiguous() {
         credential_status: None,
         proof: None,
         anchor_id: Some(id.to_string()),
+        host_proof: None,
     };
     let vp = VerifiablePresentation {
         context: vec!["https://www.w3.org/ns/credentials/v2".into()],

@@ -389,7 +389,7 @@ compatibility shims for the following surfaces:
 | `PeerNumalgo` | `Zero`, `One`, `Two`. |
 | `DidDocument` | W3C subset: `id`, `also_known_as`, `verification_method`, `authentication`, `assertion_method`, `service`. |
 | `Proof` | `type_`, `created` (advisory and not validated), `verification_method`, `jws` (base58btc proof-of-concept encoding). |
-| `VerifiableCredential` | W3C credential fields, custom `credentialSubject`, optional `proof`, optional standard `credentialStatus`. The optional top-level `anchor_id` is a host-profile linkage, not the portable credential's identity and not a substitute for `credentialStatus`. |
+| `VerifiableCredential` | W3C credential fields, custom `credentialSubject`, optional `proof`, optional standard `credentialStatus`. The optional top-level `anchor_id` is a host-profile linkage, not the portable credential's identity and not a substitute for `credentialStatus`. The optional top-level `host_proof` is the separate Host execution proof for host-grounded W3C profiles and is excluded from the issuer-signed body. |
 | `VerifiablePresentation` | W3C presentation fields, `holder`, `verifiableCredential`, `challenge`, `domain`, optional `disclosures`, optional `proof`. |
 | `Disclosure` | `salt` (canonical unpadded base64url of exactly 16 bytes), `name`, `value: serde_json::Value`. |
 | `SelectiveVpRequest` | `credential: VerifiableCredential`, `disclose: Vec<String>`. |
@@ -410,12 +410,13 @@ compatibility shims for the following surfaces:
 | `PreloadedChainOwnerTrust` | Trusted verifier built from a built-in domain; Anchor/VC-anchor/currentness verification wrappers use only those compiled roots. |
 | `AnchorVerificationError` | Stable error enum for proof, nonce, signer, anchor-id, lifecycle, VC-binding, credential and trust-store failures. |
 | `ProfileRegistry` | Static owner-approved core profile catalog. `ProfileRegistry::CORE.profiles()`, `lookup(profile)`, `for_kind(kind)`, `matches(profile, kind)`. Only profiles with implemented host-aware wire forms are registered. |
-| `PLANNED_CORE_PROFILES` | Frozen metadata for the six core profiles not yet implemented. It reserves exact IDs/versions and policies but is not accepted by `ProfileRegistry::CORE`. |
+| `PLANNED_CORE_PROFILES` | Frozen metadata for the five core profiles not yet implemented. It reserves exact IDs/versions and policies but is not accepted by `ProfileRegistry::CORE`. |
 | `CredentialProfile` | Registered profile descriptor: exact `profile` string, `kind`, `credential_kind`, `format`, `subject`, `issuer_authority`, `subject_host`. |
 | `CredentialProfileKind` | Core semantic profile identifiers: `HostKeyBinding`, `PrincipalHostBinding`, `EmailBinding`, `KeyEncryption`, `DomainControl`, `HostIdentityAnchor`, `EmailBindingVc`, `HostLicense`, `ServiceIdentityBinding`, `AuthorityDelegation`. A variant does not imply registration. |
 | `CredentialKind` / `CredentialFormat` / `CredentialSubjectKind` / `CredentialIssuerAuthority` / `SubjectHostPolicy` | Profile metadata enums used by registered descriptors; see §6.6. |
 | `ProviderAuthorityProof` | Typed `{scheme, data}` authority proof used by new Provider-format VCs. The profile fixes the allowed scheme and signer rules. |
 | `ServiceIdentityBinding` | Host-grounded `credential.service-identity-binding/v1` Provider VC with typed claims, authority proof and issuer Host proof; `verify_proofs` checks the built-in proofs only. |
+| `EmailBindingVC` profile helpers | `attach_email_binding_vc_host_proof`, `verify_email_binding_vc_host_evidence`, `EmailBindingVcError`: W3C EmailBindingVC host evidence and separate `host_proof`; the generic VC verifier enforces it. |
 | `ProviderCredentialError` | Stable error enum for Provider-format credential shape, proof and signing failures. |
 | `ActorContext` | Action context: `principal: PrincipalRef`, optional `role: RoleRef`, `host: HostRef`, optional `principal_host_binding: PrincipalHostBindingRef`; shape validation only in this revision. |
 | `PrincipalRef` | Stable Principal reference: `kind`, `id`; Host principals use `host`, HostedPrincipals use address/service/participant or an authority-defined kind. |
@@ -1530,7 +1531,7 @@ revocation. See `Principal-Host-Binding-Contract.md` and `Host-Identity-Contract
 ### 6.6 Credential profile registry
 
 `ProfileRegistry::CORE` is the static catalog of implemented owner-approved core credential
-profiles. It currently registers four profiles:
+profiles. It currently registers five profiles:
 
 - `host.key-binding/v1` — HostKeyBinding, Provider VC, subject Host, issuer authority Host self,
   subjectHost Required;
@@ -1540,12 +1541,15 @@ profiles. It currently registers four profiles:
   self, subjectHost Required.
 - `credential.service-identity-binding/v1` — ServiceIdentityBinding, Provider VC, subject Service,
   issuer authority ChainOwner authority, subjectHost AnyActiveHostBinding.
+- `credential.email-binding-vc/v1` — EmailBindingVC, W3C VC, subject Address, issuer authority
+  Gateway Service, subjectHost BoundByHostBinding.
 
 Profiles are registered by exact on-wire profile/version string. `lookup`, `for_kind` and
 `matches` reject unregistered, wrong-version and wrong-kind profile strings. HostKeyBinding,
-PrincipalHostBinding, HostIdentityAnchor and ServiceIdentityBinding verification now check their
-profile through this registry. The IDs/versions and metadata of all ten core profiles are frozen in
-`Credential-Profile-Wire-Contract.md` and `PLANNED_CORE_PROFILES`; the remaining six profiles
+PrincipalHostBinding, HostIdentityAnchor, ServiceIdentityBinding and EmailBindingVC verification
+now check their profile through this registry. The IDs/versions and metadata of all ten core
+profiles are frozen in
+`Credential-Profile-Wire-Contract.md` and `PLANNED_CORE_PROFILES`; the remaining five profiles
 and all extension profiles are not registered. The AuthorityDelegation v2 merge still needs the
 explicit decision tracked in that wire contract. See `Credential-Profile-Registry.md` for the
 catalog and pending host-aware wire work.

@@ -6,10 +6,10 @@
 //! string (including version); unknown profiles are not accepted.
 //!
 //! All ten owner-approved core profile IDs/versions are reserved here. The three Host profiles
-//! plus ServiceIdentityBinding are accepted by [`ProfileRegistry::CORE`]; the other six are
-//! described by [`PLANNED_CORE_PROFILES`] for metadata and ID reuse and are not accepted until
-//! their issuerHost/host-proof wire formats are implemented. Extension profiles need separate
-//! explicit registration and are not accepted by the core registry.
+//! plus ServiceIdentityBinding and EmailBindingVC are accepted by [`ProfileRegistry::CORE`]; the
+//! other five are described by [`PLANNED_CORE_PROFILES`] for metadata and ID reuse and are not
+//! accepted until their issuerHost/host-proof wire formats are implemented. Extension profiles
+//! need separate explicit registration and are not accepted by the core registry.
 
 use crate::host::{
     HOST_IDENTITY_ANCHOR_PROFILE, HOST_KEY_BINDING_PROFILE, HOST_PRINCIPAL_BINDING_PROFILE,
@@ -144,7 +144,7 @@ pub struct CredentialProfile {
     pub subject_host: SubjectHostPolicy,
 }
 
-static CORE_PROFILES: [CredentialProfile; 4] = [
+static CORE_PROFILES: [CredentialProfile; 5] = [
     CredentialProfile {
         profile: HOST_KEY_BINDING_PROFILE,
         kind: CredentialProfileKind::HostKeyBinding,
@@ -181,14 +181,23 @@ static CORE_PROFILES: [CredentialProfile; 4] = [
         issuer_authority: CredentialIssuerAuthority::ChainOwnerAuthority,
         subject_host: SubjectHostPolicy::AnyActiveHostBinding,
     },
+    CredentialProfile {
+        profile: EMAIL_BINDING_VC_PROFILE,
+        kind: CredentialProfileKind::EmailBindingVc,
+        credential_kind: CredentialKind::Vc,
+        format: CredentialFormat::W3cVc,
+        subject: CredentialSubjectKind::Address,
+        issuer_authority: CredentialIssuerAuthority::GatewayService,
+        subject_host: SubjectHostPolicy::BoundByHostBinding,
+    },
 ];
 
-/// Metadata for the six frozen core profiles that are not accepted yet.
+/// Metadata for the five frozen core profiles that are not accepted yet.
 ///
 /// These entries reserve the profile ID/version, authority, format and subjectHost policy. They
 /// are deliberately not part of [`ProfileRegistry::CORE`]: verifiers must reject them until their
 /// wire codecs and host evidence checks are implemented and registered.
-pub static PLANNED_CORE_PROFILES: [CredentialProfile; 6] = [
+pub static PLANNED_CORE_PROFILES: [CredentialProfile; 5] = [
     CredentialProfile {
         profile: EMAIL_BINDING_PROFILE,
         kind: CredentialProfileKind::EmailBinding,
@@ -215,15 +224,6 @@ pub static PLANNED_CORE_PROFILES: [CredentialProfile; 6] = [
         subject: CredentialSubjectKind::Resource,
         issuer_authority: CredentialIssuerAuthority::GatewayService,
         subject_host: SubjectHostPolicy::Forbidden,
-    },
-    CredentialProfile {
-        profile: EMAIL_BINDING_VC_PROFILE,
-        kind: CredentialProfileKind::EmailBindingVc,
-        credential_kind: CredentialKind::Vc,
-        format: CredentialFormat::W3cVc,
-        subject: CredentialSubjectKind::Address,
-        issuer_authority: CredentialIssuerAuthority::GatewayService,
-        subject_host: SubjectHostPolicy::BoundByHostBinding,
     },
     CredentialProfile {
         profile: HOST_LICENSE_PROFILE,
@@ -292,7 +292,7 @@ mod tests {
     #[test]
     fn core_registry_contains_only_implemented_profiles() {
         let profiles = ProfileRegistry::CORE.profiles();
-        assert_eq!(profiles.len(), 4);
+        assert_eq!(profiles.len(), 5);
 
         let host_key = ProfileRegistry::CORE
             .lookup(HOST_KEY_BINDING_PROFILE)
@@ -339,6 +339,19 @@ mod tests {
             service.subject_host,
             SubjectHostPolicy::AnyActiveHostBinding
         );
+
+        let email_vc = ProfileRegistry::CORE
+            .for_kind(CredentialProfileKind::EmailBindingVc)
+            .expect("EmailBindingVC profile");
+        assert_eq!(email_vc.profile, EMAIL_BINDING_VC_PROFILE);
+        assert_eq!(email_vc.credential_kind, CredentialKind::Vc);
+        assert_eq!(email_vc.format, CredentialFormat::W3cVc);
+        assert_eq!(email_vc.subject, CredentialSubjectKind::Address);
+        assert_eq!(
+            email_vc.issuer_authority,
+            CredentialIssuerAuthority::GatewayService
+        );
+        assert_eq!(email_vc.subject_host, SubjectHostPolicy::BoundByHostBinding);
     }
 
     #[test]
@@ -385,8 +398,8 @@ mod tests {
         }
 
         assert_eq!(profiles.len(), 10);
-        assert_eq!(ProfileRegistry::CORE.profiles().len(), 4);
-        assert_eq!(PLANNED_CORE_PROFILES.len(), 6);
+        assert_eq!(ProfileRegistry::CORE.profiles().len(), 5);
+        assert_eq!(PLANNED_CORE_PROFILES.len(), 5);
 
         let expected_kinds = [
             CredentialProfileKind::HostKeyBinding,
@@ -435,12 +448,6 @@ mod tests {
         assert_eq!(domain.profile, DOMAIN_CONTROL_PROFILE);
         assert_eq!(domain.subject, CredentialSubjectKind::Resource);
         assert_eq!(domain.subject_host, SubjectHostPolicy::Forbidden);
-
-        let email_vc = planned(CredentialProfileKind::EmailBindingVc);
-        assert_eq!(email_vc.profile, EMAIL_BINDING_VC_PROFILE);
-        assert_eq!(email_vc.format, CredentialFormat::W3cVc);
-        assert_eq!(email_vc.subject, CredentialSubjectKind::Address);
-        assert_eq!(email_vc.subject_host, SubjectHostPolicy::BoundByHostBinding);
 
         let host_license = planned(CredentialProfileKind::HostLicense);
         assert_eq!(host_license.profile, HOST_LICENSE_PROFILE);

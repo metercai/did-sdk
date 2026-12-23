@@ -67,6 +67,7 @@ async fn repeated_unresolved_issuer_is_memoized_within_one_verification() {
         credential_status: None,
         proof: None,
         anchor_id: None,
+        host_proof: None,
     };
     let vp = VerifiablePresentation {
         context: vec!["https://www.w3.org/ns/credentials/v2".into()],

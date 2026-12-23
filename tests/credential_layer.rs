@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use did_sdk::host::{HOST_EXECUTION_PROOF_PROFILE, HostExecutionProof, HostRef};
 use did_sdk::keyvault_core::MemoryKeystore;
 use did_sdk::server_request::{
     AuthorizationRequest, AuthorizationResponse, AutoConfirmHandler, RequestHandler,
@@ -20,13 +21,56 @@ use did_sdk::server_request::{
 use did_sdk::{
     AnchorIntent, CredentialAnchorProvider, CredentialIssuer, CredentialStatus,
     CredentialStatusResolver, CredentialStore, DidSdk, DidSdkConfig, DidSdkError,
+    EMAIL_BINDING_VC_ISSUE_PURPOSE, EMAIL_BINDING_VC_PROFILE, EMAIL_BINDING_VC_TYPE,
     SelectiveVpRequest, ServiceCredentialRequest, Signature, SigningContext, StoredCredential,
-    build_did_sdk_with_vault, build_did_sdk_with_vault_and_credential_store,
+    VerifiableCredential, VerificationReason, build_did_sdk_with_vault,
+    build_did_sdk_with_vault_and_credential_store,
 };
 use secrecy::SecretString;
 use serde_json::json;
 
 const ABSENT_VC_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn test_host_ref(seed: &[u8; 32]) -> HostRef {
+    let public = did_sdk::crypto::ed25519::public_key_from_seed(seed);
+    HostRef {
+        host_id: format!("host_{}", "11".repeat(32)),
+        host_did: did_sdk::crypto::encode_did_key(&public),
+        host_key_binding_hash: format!("blake2b:{}", "22".repeat(32)),
+        generation: 1,
+    }
+}
+
+fn attach_test_host_proof(vc: &mut VerifiableCredential, seed: &[u8; 32]) {
+    let host = test_host_ref(seed);
+    let subject_did = vc
+        .credential_subject
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(&vc.issuer);
+    let vc_type = vc.types.last().expect("credential type");
+    let hash = did_sdk::vc_hash_without_proof(vc).unwrap();
+    let input = did_sdk::keyvault_core::signing_input::issued_vc_v1(
+        &vc.issuer,
+        subject_did,
+        vc_type,
+        &hash,
+    );
+    let mut proof = HostExecutionProof {
+        profile: HOST_EXECUTION_PROOF_PROFILE.into(),
+        purpose: EMAIL_BINDING_VC_ISSUE_PURPOSE.into(),
+        payload_hash: did_sdk::host::proof::payload_hash(&input),
+        host_id: host.host_id.clone(),
+        host_did: host.host_did.clone(),
+        host_key_binding_hash: host.host_key_binding_hash.clone(),
+        generation: host.generation,
+        issued_at: 1_700_000_000,
+        nonce: "ab".repeat(32),
+        signature: Vec::new(),
+    };
+    proof.signature = did_sdk::crypto::ed25519::sign_with_seed(seed, &proof.signing_input());
+    vc.host_proof = Some(proof);
+}
 
 fn config(dir: &Path) -> DidSdkConfig {
     let mut config = DidSdkConfig::default();
@@ -270,13 +314,19 @@ async fn email_binding_vc_is_content_addressed_and_credential_status_is_signed()
         sdk: issuer_host.clone(),
         did: issuer_did.clone(),
     });
+    let host_seed = [0x42; 32];
+    let issuer_host_ref = test_host_ref(&host_seed);
+    let subject_host = format!("host_{}", "33".repeat(32));
     let fact_anchor = "anchor-email-binding-1";
     let request = ServiceCredentialRequest {
-        credential_type: "EmailBindingVC".into(),
+        credential_type: EMAIL_BINDING_VC_TYPE.into(),
         credential_subject: json!({
             "id": holder_did,
             "email": "alice@example.com",
             "binding": "email",
+            "profile": EMAIL_BINDING_VC_PROFILE,
+            "issuer_host": issuer_host_ref,
+            "subject_host": subject_host,
         }),
         disclosable: Vec::new(),
         expiration_date: Some("2035-01-01T00:00:00Z".into()),
@@ -286,7 +336,7 @@ async fn email_binding_vc_is_content_addressed_and_credential_status_is_signed()
         })),
     };
 
-    let issued = issuer_host
+    let mut issued = issuer_host
         .issue_service_vc(issuer, request, None)
         .await
         .unwrap();
@@ -309,6 +359,7 @@ async fn email_binding_vc_is_content_addressed_and_credential_status_is_signed()
     );
     assert_eq!(records[0].anchor_intent, None);
     assert_eq!(records[0].anchor_payload_hash, None);
+    attach_test_host_proof(&mut issued.credential, &host_seed);
 
     let vc_hash = did_sdk::vc_hash(&issued.credential).unwrap();
     let stored_key = issuer_host
@@ -328,7 +379,7 @@ async fn email_binding_vc_is_content_addressed_and_credential_status_is_signed()
     let verification = holder.verify_vc(&loaded).await.unwrap();
     assert!(
         verification.verified,
-        "EmailBindingVC must verify without any chain/anchor lookup: {:?}",
+        "host-grounded EmailBindingVC must verify its issuer and Host proofs: {:?}",
         verification.reason
     );
     holder.set_credential_status_resolver(Arc::new(StaticStatusResolver(CredentialStatus::Valid)));
@@ -359,6 +410,45 @@ async fn email_binding_vc_is_content_addressed_and_credential_status_is_signed()
     assert!(
         !tampered_result.verified,
         "credentialStatus must be covered by the issuer proof"
+    );
+}
+
+#[tokio::test]
+async fn hostless_email_binding_vc_is_not_a_current_profile() {
+    let issuer_dir = tempfile::tempdir().unwrap();
+    let (issuer_host, issuer_did) = issuer_sdk(issuer_dir.path()).await;
+    let holder_dir = tempfile::tempdir().unwrap();
+    let (holder, holder_did) = holder_sdk(holder_dir.path()).await;
+    let issuer = Arc::new(LocalIssuer {
+        sdk: issuer_host.clone(),
+        did: issuer_did,
+    });
+    let issued = issuer_host
+        .issue_service_vc(
+            issuer,
+            ServiceCredentialRequest {
+                credential_type: EMAIL_BINDING_VC_TYPE.into(),
+                credential_subject: json!({
+                    "id": holder_did,
+                    "email": "alice@example.com",
+                    "binding": "email",
+                }),
+                disclosable: Vec::new(),
+                expiration_date: None,
+                credential_status: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let verification = holder.verify_vc(&issued.credential).await.unwrap();
+    assert!(
+        !verification.verified,
+        "hostless EmailBindingVC must not pass the current profile verifier"
+    );
+    assert_eq!(
+        verification.reason,
+        Some(VerificationReason::CredentialInvalid)
     );
 }
 

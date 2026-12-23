@@ -924,6 +924,7 @@ pub(crate) fn build_vc_with_fields(
         credential_status,
         proof,
         anchor_id,
+        host_proof: None,
     })
 }
 

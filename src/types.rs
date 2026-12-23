@@ -502,6 +502,12 @@ pub struct VerifiableCredential {
     /// `credentialStatus` 的替代。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub anchor_id: Option<String>,
+    /// Optional Host execution proof for host-grounded W3C VC profiles.
+    ///
+    /// This is a separate proof, not issuer-signed credential body content. It signs the VC's
+    /// issuer signing input (which includes the issuer-signed Host evidence fields).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_proof: Option<crate::host::HostExecutionProof>,
 }
 
 /// Verifiable Presentation。
