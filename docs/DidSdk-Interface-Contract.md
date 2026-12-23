@@ -214,6 +214,13 @@ impl DidSdk {
         request: ServiceCredentialRequest,
         anchor: Option<Arc<dyn CredentialAnchorProvider>>,
     ) -> Result<ServiceIssuedCredential, DidSdkError>;
+    pub async fn issue_email_binding_vc(
+        &self,
+        issuer_host: &HostContext,
+        issuer: Arc<dyn CredentialIssuer>,
+        request: EmailBindingVcIssueRequest,
+        anchor: Option<Arc<dyn CredentialAnchorProvider>>,
+    ) -> Result<ServiceIssuedCredential, DidSdkError>;
     pub async fn store_vc(&self, vc: VerifiableCredential) -> Result<String, DidSdkError>;
     pub async fn get_vc(&self, vc_hash: &str)
         -> Result<Option<VerifiableCredential>, DidSdkError>;
@@ -342,6 +349,10 @@ Contract notes:
   `create_anchor`, write `anchor_id`, and sign the issuer proof. A rejected/missing handler or
   handler error therefore leaves no anchor; a signer failure after anchor creation still requires
   host cleanup.
+- `issue_email_binding_vc` requires the live issuer `HostContext`, normalizes the email, builds the
+  `credential.email-binding-vc/v1` subject with the current `issuer_host`, issues and confirms the
+  VC through the normal service-VC path, then attaches the separate Host proof. Issuer authority
+  role, Host-key currentness, the Address HostBinding and anchor status remain verifier duties.
 - VC storage APIs are keyed by the content hash (`vc_hash`, 64 lowercase hex). `store_vc` and
   `store_vc_with_disclosures` return that key. The old `anchor_id`-keyed lookup is not kept.
 - `resolve_did_key` and `resolve_did_peer` are local operations. `verify_vc` and `verify_vp` may
@@ -390,6 +401,7 @@ compatibility shims for the following surfaces:
 | `DidDocument` | W3C subset: `id`, `also_known_as`, `verification_method`, `authentication`, `assertion_method`, `service`. |
 | `Proof` | `type_`, `created` (advisory and not validated), `verification_method`, `jws` (base58btc proof-of-concept encoding). |
 | `VerifiableCredential` | W3C credential fields, custom `credentialSubject`, optional `proof`, optional standard `credentialStatus`. The optional top-level `anchor_id` is a host-profile linkage, not the portable credential's identity and not a substitute for `credentialStatus`. The optional top-level `host_proof` is the separate Host execution proof for host-grounded W3C profiles and is excluded from the issuer-signed body. |
+| `EmailBindingVcIssueRequest` | `holder_did`, `email`, `subject_host`, optional `expiration_date`, optional `credential_status`. Used by the HostContext-gated EmailBindingVC issuance API. |
 | `VerifiablePresentation` | W3C presentation fields, `holder`, `verifiableCredential`, `challenge`, `domain`, optional `disclosures`, optional `proof`. |
 | `Disclosure` | `salt` (canonical unpadded base64url of exactly 16 bytes), `name`, `value: serde_json::Value`. |
 | `SelectiveVpRequest` | `credential: VerifiableCredential`, `disclose: Vec<String>`. |

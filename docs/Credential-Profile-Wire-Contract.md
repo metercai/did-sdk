@@ -201,6 +201,11 @@ currentness, the subject Host's active PrincipalHostBinding, and the EmailBindin
 status/revocation remain the caller/profile verifier responsibilities. The old hostless
 `EmailBindingVC` shape is not a current profile.
 
+`DidSdk::issue_email_binding_vc` takes a live issuer `HostContext`, normalizes the email, creates
+the profile subject with the current `issuer_host`, issues through the normal service-VC path and
+then attaches the separate Host proof. It does not bypass the issuer authority or status checks
+listed above.
+
 The three Anchor profiles keep their type-level claims in chain-owner, but every new record MUST
 include the profile ID, `issuer_host`, the Host execution proof and (where required)
 `subject_host` in the signed, G8-attested record. The host proof signs the profile signing input

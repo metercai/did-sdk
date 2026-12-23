@@ -4,6 +4,9 @@
 //! profile ID, the issuing HostRef and the subject HostID; the issuer proof signs the complete
 //! subject/body. A separate top-level `host_proof` signs the same VC issuer signing input.
 
+use std::sync::Arc;
+
+use serde_json::json;
 use thiserror::Error;
 
 use crate::anchor_claim::canonical_email;
@@ -12,11 +15,30 @@ use crate::host::{HostContext, HostRef};
 use crate::profile::{CredentialProfileKind, EMAIL_BINDING_VC_PROFILE, ProfileRegistry};
 use crate::types::VerifiableCredential;
 use crate::vc::vc_signing_input;
+use crate::{
+    CredentialAnchorProvider, CredentialIssuer, DidSdk, DidSdkError, ServiceCredentialRequest,
+    ServiceIssuedCredential,
+};
 
 /// W3C credential type used by the EmailBindingVC profile.
 pub const EMAIL_BINDING_VC_TYPE: &str = "EmailBindingVC";
 /// Host execution proof purpose for EmailBindingVC issuance.
 pub const EMAIL_BINDING_VC_ISSUE_PURPOSE: &str = "credential.email-binding-vc.issue";
+
+/// Profile-specific issuance request for an EmailBindingVC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmailBindingVcIssueRequest {
+    /// Address key DID placed in `credentialSubject.id`.
+    pub holder_did: String,
+    /// Address principal email (normalized to its canonical lower-case bare addr-spec).
+    pub email: String,
+    /// Host whose active PrincipalHostBinding covers the target Address.
+    pub subject_host: String,
+    /// Optional RFC3339 expiration date.
+    pub expiration_date: Option<String>,
+    /// Optional standard W3C credentialStatus object/array.
+    pub credential_status: Option<serde_json::Value>,
+}
 
 /// EmailBindingVC host-evidence failure.
 #[derive(Debug, Error)]
@@ -164,6 +186,62 @@ pub fn attach_email_binding_vc_host_proof(
     verify_email_binding_vc_host_evidence(vc)
 }
 
+impl DidSdk {
+    /// Issue a host-grounded `credential.email-binding-vc/v1` W3C VC.
+    ///
+    /// The subject Host context must be the live Host whose referenced `HostRef`/Host proof is
+    /// carried by the credential; it is not inferred from the caller's profile home. The ordinary
+    /// issuer proof is produced by `issuer` before the separate Host proof is attached. Issuer
+    /// authority role, Host-key currentness, the subject Address's active PrincipalHostBinding and
+    /// EmailBinding Anchor status remain the caller's/verifier's responsibilities.
+    pub async fn issue_email_binding_vc(
+        &self,
+        issuer_host: &HostContext,
+        issuer: Arc<dyn CredentialIssuer>,
+        request: EmailBindingVcIssueRequest,
+        anchor: Option<Arc<dyn CredentialAnchorProvider>>,
+    ) -> Result<ServiceIssuedCredential, DidSdkError> {
+        crate::validate_did_field("holder_did", &request.holder_did)?;
+        let email = canonical_email(&request.email)
+            .map_err(|error| DidSdkError::InvalidArgument(error.to_string()))?;
+        validate_host_id_shape(&request.subject_host)?;
+
+        let issuer_host_ref = issuer_host.host_ref();
+        let subject = json!({
+            "id": request.holder_did,
+            "email": email,
+            "profile": EMAIL_BINDING_VC_PROFILE,
+            "issuer_host": issuer_host_ref,
+            "subject_host": request.subject_host,
+        });
+        let generic_request = ServiceCredentialRequest {
+            credential_type: EMAIL_BINDING_VC_TYPE.into(),
+            credential_subject: subject,
+            disclosable: Vec::new(),
+            expiration_date: request.expiration_date,
+            credential_status: request.credential_status,
+        };
+        let mut issued = self
+            .issue_service_vc(issuer, generic_request, anchor)
+            .await?;
+        attach_email_binding_vc_host_proof(&mut issued.credential, issuer_host)
+            .map_err(email_binding_issue_error)?;
+        Ok(issued)
+    }
+}
+
+fn email_binding_issue_error(error: EmailBindingVcError) -> DidSdkError {
+    match error {
+        EmailBindingVcError::HostProofInvalid(message) => DidSdkError::HostProofInvalid(message),
+        EmailBindingVcError::HostProofMissing => {
+            DidSdkError::VcVerificationFailed(error.to_string())
+        }
+        EmailBindingVcError::SigningFailed(message) => DidSdkError::SigningFailed(message),
+        EmailBindingVcError::SigningInputFailed(message) => DidSdkError::SigningFailed(message),
+        _ => DidSdkError::VcVerificationFailed(error.to_string()),
+    }
+}
+
 fn invalid(field: &'static str, reason: impl Into<String>) -> EmailBindingVcError {
     EmailBindingVcError::InvalidField {
         field,
@@ -173,10 +251,49 @@ fn invalid(field: &'static str, reason: impl Into<String>) -> EmailBindingVcErro
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::expect_used, clippy::unwrap_used)]
+    #![allow(
+        clippy::expect_used,
+        clippy::field_reassign_with_default,
+        clippy::unwrap_used
+    )]
+
+    use async_trait::async_trait;
+    use secrecy::SecretString;
 
     use super::*;
     use crate::host::runtime::test_support::initialize_test_main;
+    use crate::keyvault_core::MemoryKeystore;
+    use crate::server_request::AutoConfirmHandler;
+    use crate::{DidSdkConfig, DidSdkError, SigningContext, build_did_sdk_with_vault};
+
+    struct TestIssuer {
+        sdk: Arc<DidSdk>,
+        did: String,
+    }
+
+    #[async_trait]
+    impl CredentialIssuer for TestIssuer {
+        fn issuer_did(&self) -> &str {
+            &self.did
+        }
+
+        async fn sign_credential(
+            &self,
+            signing_input: &[u8],
+        ) -> Result<crate::Signature, DidSdkError> {
+            self.sdk
+                .sign_with_did(
+                    &self.did,
+                    signing_input,
+                    SigningContext {
+                        purpose: "credential-issue".into(),
+                        payload_summary: "sign EmailBindingVC".into(),
+                        requestor: None,
+                    },
+                )
+                .await
+        }
+    }
 
     fn credential(issuer_host: &HostRef) -> VerifiableCredential {
         VerifiableCredential {
@@ -250,5 +367,59 @@ mod tests {
             attach_email_binding_vc_host_proof(&mut vc, &other),
             Err(EmailBindingVcError::IssuerHostMismatch)
         ));
+    }
+
+    #[tokio::test]
+    async fn host_context_issuance_builds_and_verifies_email_binding_vc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = DidSdkConfig::default();
+        config.vc_storage_path = dir.path().join("vc");
+        config.key_vault.scheme = "memory-keystore".into();
+        config.resolved_password = Some(SecretString::from("test".to_string()));
+        let sdk = build_did_sdk_with_vault(&config, Arc::new(MemoryKeystore::new())).unwrap();
+        sdk.set_request_handler(Arc::new(AutoConfirmHandler));
+        let issuer_did = sdk.generate_did_key().await.unwrap();
+        let holder_did = sdk.generate_did_key().await.unwrap();
+        let (runtime, _runtime_dir) = initialize_test_main().await;
+        let host = runtime.context();
+        let request = EmailBindingVcIssueRequest {
+            holder_did: holder_did.clone(),
+            email: "Alice@Example.com".into(),
+            subject_host: format!("host_{}", "33".repeat(32)),
+            expiration_date: Some("2035-01-01T00:00:00Z".into()),
+            credential_status: None,
+        };
+        let issued = sdk
+            .issue_email_binding_vc(
+                &host,
+                Arc::new(TestIssuer {
+                    sdk: sdk.clone(),
+                    did: issuer_did,
+                }),
+                request,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            issued.credential.credential_subject["email"],
+            serde_json::Value::String("alice@example.com".into())
+        );
+        assert_eq!(
+            issued.credential.credential_subject["profile"],
+            serde_json::Value::String(EMAIL_BINDING_VC_PROFILE.into())
+        );
+        assert_eq!(
+            issued.credential.credential_subject["id"],
+            serde_json::Value::String(holder_did)
+        );
+        assert!(issued.credential.host_proof.is_some());
+        verify_email_binding_vc_host_evidence(&issued.credential).unwrap();
+        let verification = sdk.verify_vc(&issued.credential).await.unwrap();
+        assert!(
+            verification.verified,
+            "host-grounded EmailBindingVC must verify: {:?}",
+            verification.reason
+        );
     }
 }

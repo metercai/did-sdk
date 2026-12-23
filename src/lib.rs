@@ -46,7 +46,8 @@ pub use config::{
 };
 pub use email_binding_vc::{
     EMAIL_BINDING_VC_ISSUE_PURPOSE, EMAIL_BINDING_VC_TYPE, EmailBindingVcError,
-    attach_email_binding_vc_host_proof, verify_email_binding_vc_host_evidence,
+    EmailBindingVcIssueRequest, attach_email_binding_vc_host_proof,
+    verify_email_binding_vc_host_evidence,
 };
 pub use error::DidSdkError;
 pub use host_id::{canonical_host_home, derive_host_self_id, machine_fingerprint};
