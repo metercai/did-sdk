@@ -138,3 +138,20 @@ export declare class HostRuntime {
   /** Sign a HostIdentityAnchor update continuing from `previous_anchor_id`. */
   signHostIdentityAnchorUpdate(previousAnchorId: string): any
 }
+/** Caller-configured source-bound set of trusted G8 attestation signers. */
+export declare class TrustAnchorStore {
+  /** Create an empty store. No production roots are built in. */
+  constructor()
+  /** Add a trusted Ed25519 did:key signer for a source. */
+  insertSigner(sourceId: string, signerDid: string): void
+  /** Remove a trusted signer for a source. */
+  removeSigner(sourceId: string, signerDid: string): boolean
+  /** Current trusted signer DIDs for a source. */
+  signers(sourceId: string): Array<string> | null
+  /** Verify an attested anchor by trying every trusted signer of the source. */
+  verifyAttestedAnchor(sourceId: string, attested: any, expectedAnchorId: string, expectedNonce: string): any
+  /** Verify an attested anchor against one explicit trusted signer of the source. */
+  verifyAttestedAnchorWithSigner(sourceId: string, expectedSigner: string, attested: any, expectedAnchorId: string, expectedNonce: string): any
+  /** Verify an attested VC-bound anchor by trying every trusted signer of the source. */
+  verifyAttestedVcAnchor(sourceId: string, attested: any, vc: any, expectedNonce: string, now: bigint): any
+}

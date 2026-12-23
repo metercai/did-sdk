@@ -310,7 +310,8 @@ if (!nativeBinding) {
   throw new Error(`Failed to load native binding`)
 }
 
-const { DidSdk, HostRuntime } = nativeBinding
+const { DidSdk, HostRuntime, TrustAnchorStore } = nativeBinding
 
 module.exports.DidSdk = DidSdk
 module.exports.HostRuntime = HostRuntime
+module.exports.TrustAnchorStore = TrustAnchorStore

@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 import { describe, expect, test } from "vitest";
 
-import { DidSdk, HostRuntime } from "../wrapper.js";
+import { DidSdk, HostRuntime, TrustAnchorStore } from "../wrapper.js";
 
 const SEED = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 const SIGNER_DID = "did:key:z6MkehRgf7yJbgaGfYsdoAsKdBPE3dj2CYhowQdcjqSJgvVd";
@@ -36,24 +36,29 @@ function anchorRecord(): Record<string, unknown> {
   };
 }
 
+function g8Fixture() {
+  const anchor = anchorRecord();
+  const anchorJson = JSON.stringify(anchor);
+  const nonce = "bm9uY2U";
+  const attestedAt = 1_700_000_000;
+  const input = `AnchorAttestation-v1\n${nonce}\n${attestedAt}\n${anchorJson}`;
+  const signature = DidSdk.ed25519SignWithSeed(SEED, Buffer.from(input));
+  const attested = {
+    anchor_json: anchorJson,
+    proof: {
+      version: 1,
+      nonce,
+      attested_at: attestedAt,
+      signer: SIGNER_DID,
+      signature: signature.toString("hex"),
+    },
+  };
+  return { attested, nonce };
+}
+
 describe("anchor verification helpers", () => {
   test("verifies a signer-pinned G8 attestation", () => {
-    const anchor = anchorRecord();
-    const anchorJson = JSON.stringify(anchor);
-    const nonce = "bm9uY2U";
-    const attestedAt = 1_700_000_000;
-    const input = `AnchorAttestation-v1\n${nonce}\n${attestedAt}\n${anchorJson}`;
-    const signature = DidSdk.ed25519SignWithSeed(SEED, Buffer.from(input));
-    const attested = {
-      anchor_json: anchorJson,
-      proof: {
-        version: 1,
-        nonce,
-        attested_at: attestedAt,
-        signer: SIGNER_DID,
-        signature: signature.toString("hex"),
-      },
-    };
+    const { attested, nonce } = g8Fixture();
 
     const record = DidSdk.verifyAttestedAnchor(
       attested,
@@ -64,6 +69,35 @@ describe("anchor verification helpers", () => {
     expect(record.anchor_id).toBe("anchor:ffi-g8");
     expect(() =>
       DidSdk.verifyAttestedAnchor(attested, "anchor:ffi-g8", "other", SIGNER_DID)
+    ).toThrow();
+  });
+
+  test("TrustAnchorStore verifies by source and supports removals", () => {
+    const { attested, nonce } = g8Fixture();
+    const store = new TrustAnchorStore();
+    store.insertSigner("source-a", SIGNER_DID);
+    expect(store.signers("source-a")).toEqual([SIGNER_DID]);
+
+    const record = store.verifyAttestedAnchor(
+      "source-a",
+      attested,
+      "anchor:ffi-g8",
+      nonce
+    );
+    expect(record.anchor_id).toBe("anchor:ffi-g8");
+    expect(
+      store.verifyAttestedAnchorWithSigner(
+        "source-a",
+        SIGNER_DID,
+        attested,
+        "anchor:ffi-g8",
+        nonce
+      ).anchor_id
+    ).toBe("anchor:ffi-g8");
+
+    expect(store.removeSigner("source-a", SIGNER_DID)).toBe(true);
+    expect(() =>
+      store.verifyAttestedAnchor("source-a", attested, "anchor:ffi-g8", nonce)
     ).toThrow();
   });
 

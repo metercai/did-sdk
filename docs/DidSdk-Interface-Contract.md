@@ -1817,8 +1817,9 @@ exposed by either binding:
   `set_credential_status_resolver` and `check_credential_status`. Bindings expose self-asserted,
   selective and verification APIs, but host-profile issuance and host status resolution are
   Rust-only.
-- anchor trust-store management (`TrustAnchorStore`, prebuilt trust domains) and issuer/authority
-  policy. Bindings expose stateless signer-pinned verification helpers instead.
+- prebuilt production trust domains and issuer/authority policy. Bindings expose stateless
+  signer-pinned verification helpers and a caller-configured `TrustAnchorStore` (multiple signers
+  per source, any-of verification); no production roots are built into the bindings.
 - host `CredentialStore` injection. Bindings use the built-in local file credential store; only
   the Rust API exposes store injection.
 
@@ -1863,6 +1864,13 @@ They accept anchor/attestation/VC JSON and, for `verifyHostedAnchorClaim`, a con
 `InvalidArgument` (Node error code `InvalidArgument`; Python `InvalidArgumentError`). These helpers
 do not manage trust roots, issuer authority/currentness or lifecycle receipts on behalf of the
 caller; the caller supplies the expected signer and checks currentness.
+
+Both bindings also expose `TrustAnchorStore` (`new TrustAnchorStore()` /
+`TrustAnchorStore()`): `insertSigner`/`insert_signer`, `removeSigner`/`remove_signer`,
+`signers`, `verifyAttestedAnchor`/`verify_attested_anchor`,
+`verifyAttestedAnchorWithSigner`/`verify_attested_anchor_with_signer` and
+`verifyAttestedVcAnchor`/`verify_attested_vc_anchor`. Sources and signers are caller-configured;
+the bindings build in no production roots and still do not perform issuer/lifecycle policy.
 
 For Node/TypeScript, `wrapper.js` is the package entry point and the public API. `package.json`
 exports only the package root (and `package.json`), so package-subpath loading of `index.js` is

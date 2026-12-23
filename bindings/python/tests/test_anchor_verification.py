@@ -6,7 +6,7 @@ import tempfile
 
 import pytest
 
-from did_sdk import DidSdk, HostRuntime, InvalidArgumentError
+from did_sdk import DidSdk, HostRuntime, InvalidArgumentError, TrustAnchorStore
 
 SEED = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
 SIGNER_DID = "did:key:z6MkehRgf7yJbgaGfYsdoAsKdBPE3dj2CYhowQdcjqSJgvVd"
@@ -40,14 +40,14 @@ def anchor_record():
     }
 
 
-def test_verify_attested_anchor_checks_signer_pinned_g8():
+def g8_fixture():
     anchor = anchor_record()
     anchor_json = json.dumps(anchor, separators=(",", ":"))
     nonce = "bm9uY2U"
     attested_at = 1_700_000_000
     preimage = f"AnchorAttestation-v1\n{nonce}\n{attested_at}\n{anchor_json}"
     signature = DidSdk.ed25519_sign_with_seed(SEED, preimage.encode())
-    attested = {
+    return {
         "anchor_json": anchor_json,
         "proof": {
             "version": 1,
@@ -56,7 +56,11 @@ def test_verify_attested_anchor_checks_signer_pinned_g8():
             "signer": SIGNER_DID,
             "signature": signature.hex(),
         },
-    }
+    }, nonce
+
+
+def test_verify_attested_anchor_checks_signer_pinned_g8():
+    attested, nonce = g8_fixture()
 
     record = DidSdk.verify_attested_anchor(
         attested, "anchor:ffi-g8", nonce, SIGNER_DID
@@ -65,6 +69,28 @@ def test_verify_attested_anchor_checks_signer_pinned_g8():
     with pytest.raises(InvalidArgumentError):
         DidSdk.verify_attested_anchor(
             attested, "anchor:ffi-g8", "other", SIGNER_DID
+        )
+
+
+def test_trust_anchor_store_verifies_by_source_and_supports_removals():
+    attested, nonce = g8_fixture()
+    store = TrustAnchorStore()
+    store.insert_signer("source-a", SIGNER_DID)
+    assert store.signers("source-a") == [SIGNER_DID]
+
+    record = store.verify_attested_anchor(
+        "source-a", attested, "anchor:ffi-g8", nonce
+    )
+    assert record["anchor_id"] == "anchor:ffi-g8"
+    record = store.verify_attested_anchor_with_signer(
+        "source-a", SIGNER_DID, attested, "anchor:ffi-g8", nonce
+    )
+    assert record["anchor_id"] == "anchor:ffi-g8"
+
+    assert store.remove_signer("source-a", SIGNER_DID) is True
+    with pytest.raises(InvalidArgumentError):
+        store.verify_attested_anchor(
+            "source-a", attested, "anchor:ffi-g8", nonce
         )
 
 

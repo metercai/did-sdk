@@ -48,6 +48,35 @@ class HostRuntime:
         self, previous_anchor_id: str
     ) -> Dict[str, Any]: ...
 
+class TrustAnchorStore:
+    def __init__(self) -> None: ...
+    def insert_signer(self, source_id: str, signer_did: str) -> None: ...
+    def remove_signer(self, source_id: str, signer_did: str) -> bool: ...
+    def signers(self, source_id: str) -> Optional[List[str]]: ...
+    def verify_attested_anchor(
+        self,
+        source_id: str,
+        attested: Dict[str, Any],
+        expected_anchor_id: str,
+        expected_nonce: str,
+    ) -> Dict[str, Any]: ...
+    def verify_attested_anchor_with_signer(
+        self,
+        source_id: str,
+        expected_signer: str,
+        attested: Dict[str, Any],
+        expected_anchor_id: str,
+        expected_nonce: str,
+    ) -> Dict[str, Any]: ...
+    def verify_attested_vc_anchor(
+        self,
+        source_id: str,
+        attested: Dict[str, Any],
+        vc: Dict[str, Any],
+        expected_nonce: str,
+        now: int,
+    ) -> Dict[str, Any]: ...
+
 RequestHandlerDecision = Union[bool, Dict[str, Any]]
 RequestHandlerCallback = Callable[[Dict[str, Any]], RequestHandlerDecision]
 
