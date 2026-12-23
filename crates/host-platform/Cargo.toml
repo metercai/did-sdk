@@ -1,0 +1,11 @@
+[package]
+name = "did-sdk-host-platform"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Internal Windows platform firmware/volume extraction used by did-sdk Host identity"
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }

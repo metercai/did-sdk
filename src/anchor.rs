@@ -23,6 +23,8 @@ pub enum AnchorSubject {
     Email(String),
     /// Domain subject for a DomainControl anchor.
     Domain(String),
+    /// Host subject for a HostIdentityAnchor.
+    Host(String),
 }
 
 /// Anchor type.
@@ -49,14 +51,50 @@ pub enum AnchorType {
     GatewayAccess,
     /// Key-encryption public key.
     KeyEncryption,
+    /// Host current HostKeyBinding chain/currentness Anchor.
+    HostIdentityAnchor,
     /// Custom type registered by the backend.
     Custom(String),
+}
+
+/// Owner-approved classification of an Anchor type.
+///
+/// Only [`Core`](Self::Core) types are part of the default trusted Anchor catalog.
+/// [`Extension`](Self::Extension) types require an explicit profile/opt-in before acceptance.
+/// [`Removed`](Self::Removed) types remain decodable for historical records but must not be issued
+/// or accepted as current credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnchorProfileClass {
+    /// Default trusted Anchor profile.
+    Core,
+    /// Explicitly enabled extension; not accepted by default.
+    Extension,
+    /// Retired from issuance/acceptance; historical read-only.
+    Removed,
 }
 
 impl AnchorType {
     /// Returns whether this is a custom anchor type.
     pub fn is_custom(&self) -> bool {
         matches!(self, Self::Custom(_))
+    }
+
+    /// Classification of this type in the owner-approved Anchor profile catalog.
+    #[must_use]
+    pub fn profile_class(&self) -> AnchorProfileClass {
+        match self {
+            Self::EmailBinding
+            | Self::KeyEncryption
+            | Self::DomainControl
+            | Self::HostIdentityAnchor => AnchorProfileClass::Core,
+            Self::IssuedVc => AnchorProfileClass::Extension,
+            Self::DidDocument
+            | Self::Warrant
+            | Self::Delegation
+            | Self::OrgMembership
+            | Self::GatewayAccess
+            | Self::Custom(_) => AnchorProfileClass::Removed,
+        }
     }
 
     /// Stable string representation for query parameters and logs.
@@ -71,7 +109,39 @@ impl AnchorType {
             Self::IssuedVc => "IssuedVc",
             Self::GatewayAccess => "GatewayAccess",
             Self::KeyEncryption => "KeyEncryption",
+            Self::HostIdentityAnchor => "HostIdentityAnchor",
             Self::Custom(name) => name,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anchor_type_profile_classes_follow_the_owner_catalog() {
+        for ty in [
+            AnchorType::EmailBinding,
+            AnchorType::KeyEncryption,
+            AnchorType::DomainControl,
+            AnchorType::HostIdentityAnchor,
+        ] {
+            assert_eq!(ty.profile_class(), AnchorProfileClass::Core, "{ty:?}");
+        }
+        assert_eq!(
+            AnchorType::IssuedVc.profile_class(),
+            AnchorProfileClass::Extension
+        );
+        for ty in [
+            AnchorType::DidDocument,
+            AnchorType::Warrant,
+            AnchorType::Delegation,
+            AnchorType::OrgMembership,
+            AnchorType::GatewayAccess,
+            AnchorType::Custom("Any".into()),
+        ] {
+            assert_eq!(ty.profile_class(), AnchorProfileClass::Removed, "{ty:?}");
         }
     }
 }

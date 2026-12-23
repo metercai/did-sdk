@@ -35,3 +35,35 @@ jobs:
         run: cargo test --locked --workspace --exclude did-sdk-python --exclude did-sdk-node
       - name: Cross-language tests
         run: bash scripts/cross-lang-vectors.sh
+
+  host-provider:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@b0370f15e7a32973a9170f1a645263f87c5f1d19
+        with:
+          toolchain: "1.88.0"
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a
+      - name: Host provider smoke
+        run: cargo test --locked --test host_system_provider -- --ignored --nocapture
+
+  host-provider-container:
+    runs-on: ubuntu-latest
+    container: rust:1.88.0-bookworm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Provide container host hardware fixture
+        # Hosted CI containers have no host DMI/device-tree access. Real deployments mount
+        # the host fingerprint file read-only; this fixture exercises the same composition.
+        run: |
+          mkdir -p /run/aimail-host
+          printf 'github-ci-container-host-hardware-fixture' > /run/aimail-host/hardware-fingerprint
+          chmod 0444 /run/aimail-host/hardware-fingerprint
+      - name: Host provider smoke in container
+        env:
+          AIMAIL_HOST_EXPECT_CONTAINER: "1"
+        run: cargo test --locked --test host_system_provider -- --ignored --nocapture

@@ -1,0 +1,356 @@
+# Host Identity Implementation Contract (v1)
+
+Status: implementation baseline for the approved Host identity design.
+Related design: `plans/2026-12-22-host-centric-credential-model-design.md`.
+Related plan: `plans/2026-12-23-host-credential-implementation-plan.md`.
+Related currentness contract: `impl/did-sdk/docs/Host-Currentness-Contract.md`.
+Production targets and deployment configuration:
+`plans/2026-12-23-host-production-targets-and-configuration.md`.
+
+This document freezes the byte-level and runtime contracts already implemented or required by the
+Host identity core. It is not a profile/VC contract for the later Credential engine phase except
+where `HostKeyBinding` is specified.
+
+## 1. Host fingerprint providers
+
+Outside containers, initial bootstrap tries the platform provider chain in this fixed order. The
+first valid provider is selected and recorded; there is no random selection.
+
+| Platform | Order | Provider IDs |
+|---|---|---|
+| macOS | IOPlatformUUID, system-volume UUID | `darwin.iokit.io-platform-uuid`, `darwin.system-volume-uuid` |
+| Windows | SMBIOS Type 1 system UUID, system-volume GUID | `windows.smbios.system-uuid`, `windows.system-volume-guid` |
+| Linux | DMI product UUID, device-tree serial, root-filesystem UUID | `linux.dmi.system-uuid`, `linux.devicetree.serial-number`, `linux.root-filesystem-uuid` |
+| Container | persisted per-instance ID + host hardware (direct or read-only injection file) | `container.instance-id-host-hardware` |
+
+Implementation notes:
+
+- macOS: `/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice` supplies the IOKit IOPlatformUUID;
+  fallback volume UUID uses `diskutil info /System/Volumes/Data` (then `/`).
+- Windows primary SMBIOS: `GetSystemFirmwareTable('RSMB')` in the internal
+  `did-sdk-host-platform` helper crate; raw SMBIOS Type 1 UUID fields are converted from the
+  little-endian PC representation. WMI `Win32_ComputerSystemProduct.UUID` is the fallback within
+  the same provider. System volume uses `GetVolumeNameForVolumeMountPointW` (with a PowerShell/WMI
+  fallback within the same provider).
+- Linux DMI: read `/sys/class/dmi/id/product_uuid`; if unavailable, use systemd-hostnamed
+  `GetProductUUID` through `/usr/bin/busctl` or `/bin/busctl`. Device-tree serial is tried only
+  when no valid DMI UUID exists. Root-filesystem UUID uses `findmnt -n -o UUID /`.
+- UUID values are normalized to lowercase 8-4-4-4-12 hyphenated form. All-zero and all-`ff` UUIDs
+  and empty/placeholder device-tree serials are rejected.
+- Provider selection is first-valid at `initialize_main` time. `open_main` resolves only the
+  recorded provider; an unavailable recorded provider fails closed and never falls back.
+- Container detection uses `/.dockerenv`, `/run/.containerenv`, `/run/systemd/container`,
+  `KUBERNETES_SERVICE_HOST`, and `/proc/1/cgroup` markers. When a container is detected the
+  default chain is exactly the composite provider; it never falls back to a hardware-only
+  provider that every container on the same host could share.
+- The composite provider requires both factors:
+  - At explicit `initialize_main`, it reads `H/.aimail-host/host-instance-id` or generates 32
+    CSPRNG bytes as 64 lowercase hex characters using a private atomic write. `open_main`
+    requires the file and never generates or overwrites it. Pre-provisioning or restoring that
+    file preserves the identity.
+  - The host-hardware factor uses primary hardware providers (Linux DMI/device-tree, Windows
+    SMBIOS, or macOS IOPlatformUUID) or the explicit injection file below. A container root
+    filesystem or shared host volume is not a host-hardware fallback; if neither source is
+    available, bootstrap and reopen fail closed.
+  - Host-hardware files are commonly root-readable only (for example Linux
+    `/sys/class/dmi/id/product_uuid` is often `0400 root`). For a container process that cannot
+    read them directly, the deployment may mount a read-only host hardware fingerprint file at
+    `/run/aimail-host/hardware-fingerprint` (`CONTAINER_HOST_HARDWARE_FILE`). The file contains
+    one trimmed value of 1-512 bytes without control characters (for example the host's DMI
+    product UUID). When present it takes precedence over direct hardware discovery as provider
+    `container.host-hardware-fingerprint`; when absent the primary hardware providers are tried.
+    A present but invalid or unreadable file fails closed. The file must be provided by the host
+    and mounted read-only; it is a deployment input, not an ambient environment override.
+    Adding or removing the file changes the hardware provider ID and therefore the HostID.
+    There is still no instance-ID-only, filesystem-volume or environment-only fallback.
+  - The normalized composite value is
+    `sha256:` + lowercase hex of
+    `SHA256("AimailContainerHostHardware-v1" || 0x00 || instance_id || 0x00 || hardware_provider_id || 0x00 || normalized_hardware_value)`.
+    The recorded HostKeyBinding provider ID remains `container.instance-id-host-hardware`.
+  - The whole host home, including `host-instance-id`, must be backed up and restored together.
+    Moving the same host home to different host hardware changes the HostID; multiple containers
+    sharing one hardware host remain distinct through their per-instance IDs.
+- Host state created by an older build with a hardware-only provider inside a container fails on
+  `open_main` once that build runs in container mode; development/test Host homes must be
+  reinitialized. No production container Host migration is provided in this baseline.
+- Production paths never read `AIMAIL_HARDWARE_FINGERPRINT` or any other ambient override. Test and
+  development adapters may compile the optional `test-host-provider` Cargo feature and use
+  `initialize_main_with_providers` / `open_main_with_providers`.
+- The Host runtime stores the provider ID but no raw hardware, volume or instance identifier in
+  HostState. The composite instance ID is separate per-host-home state at
+  `H/.aimail-host/host-instance-id`.
+
+## 2. HostRootHash and HostID
+
+All integer encodings below are unsigned big-endian; fields are separated by a single `0x00` byte.
+Domain strings are ASCII.
+
+```text
+HostFingerprint = SHA-256(
+  "AimailHostHardware-v1" || 0x00 || provider_id || 0x00 || normalized_value
+)
+
+HostRootHash = SHA-256(
+  "AimailHostRoot-v1" || 0x00 || canonical_host_home_utf8 || 0x00 || HostFingerprint
+)
+
+HostID = "host_" || lowercase_hex(
+  SHA-256("AimailHostID-v1" || 0x00 || HostRootHash)
+)
+```
+
+- `canonical_host_home_utf8` is the canonical filesystem path of the host home.
+- HostRootHash is a local derivation value and is never included in a public credential.
+- Raw host home/fingerprint values are not recorded in HostKeyBinding or HostIdentityAnchor.
+- The reference synthetic vector is in `tests/vectors/host_identity_vectors.json`.
+
+## 3. HostSeed and HostDID derivation
+
+HostSeed is 32 CSPRNG bytes generated only by `initialize_main`. The HostSeed is held in the main
+runtime's protected HostSeedStore and is never sent to a child process.
+
+```text
+HostDID_seed(generation) = HKDF-SHA256(
+  ikm  = HostSeed,
+  salt = HostRootHash,
+  info = "AimailHostDID-v1" || 0x00 || HostID || 0x00 ||
+         generation_u64_be || 0x00 || issued_at_u64_be || 0x00 || key_nonce_32B
+)
+
+HostDID = did:key(Ed25519 public key of HostDID_seed)
+```
+
+- `generation >= 1`; generation 1 is the initial HostDID.
+- `key_nonce` is 32 public random bytes, encoded as 64 lowercase hex characters in
+  HostKeyBinding.
+- The local HostDID private seed is derived in memory and can be handed to a Host child inside a
+protected Host process-tree channel. It is never derived from HostRootHash alone.
+- A vector is frozen in `tests/vectors/host_identity_vectors.json`.
+
+## 4. HostKeyBinding v1
+
+Profile ID: `host.key-binding/v1`.
+
+JSON fields (all are signed through the canonical signing input):
+
+| Field | Type | Rules |
+|---|---|---|
+| `profile` | string | Must equal `host.key-binding/v1` |
+| `host_id` | string | `host_` + 64 lowercase hex characters |
+| `host_did` | string | did:key for the current HostDID |
+| `generation` | u64 | Starts at 1; increases by exactly 1 |
+| `previous_binding_id` | optional string | BLAKE2b hash reference; required after generation 1 |
+| `previous_host_did` | optional string | previous generation did:key; required after generation 1 |
+| `issued_at` | u64 | Unix seconds, > 0 |
+| `valid_from` | optional u64 | Not before `valid_until` if both set |
+| `valid_until` | optional u64 | Optional |
+| `key_nonce` | string | 64 lowercase hex characters |
+| `host_root_scheme` | u32 | Must be 1 |
+| `host_fingerprint_provider` | string | Recorded provider ID |
+| `signature` | bytes | 64-byte Ed25519 signature by current HostDID |
+| `rotation_signature` | optional bytes | 64-byte Ed25519 signature by previous HostDID; required after generation 1 |
+
+### Signing input
+
+```text
+HostKeyBinding-v1
+{profile}
+{host_id}
+{host_did}
+{generation}
+{previous_binding_id | -}
+{previous_host_did | -}
+{issued_at}
+{valid_from | -}
+{valid_until | -}
+{key_nonce}
+{host_root_scheme}
+{host_fingerprint_provider}
+```
+
+- `signature` and `rotation_signature` sign this same byte string. No trailing newline is added.
+- `previous_binding_id` is `blake2b:` followed by lowercase hex of
+  `BLAKE2b-256(signing_input)` of the previous HostKeyBinding.
+- A generation-1 binding has no previous fields and no rotation signature.
+- A chain is valid only if it starts at generation 1, has consecutive generations, preserves
+  `host_id`, `host_root_scheme` and `host_fingerprint_provider`, matches each
+  `previous_host_did`/`previous_binding_id`, and both proofs verify.
+- `HostKeyBinding::is_valid_at(now)` checks the optional validity window; callers still validate
+  signatures, chain continuity and currentness separately.
+- `HostKeyBinding` is a signed record, not a chain-owner Anchor. Global currentness is supplied by
+  `HostIdentityAnchor` in chain-owner.
+- Signing input and an initial-binding vector are in
+  `tests/vectors/signing_vectors.json` (`host_key_binding_v1`).
+
+## 5. Host execution proof v1
+
+Profile: `host.execution-proof/v1`.
+
+Every new Host-grounded Credential/Anchor carries a Host execution proof generated from the
+current HostDID. The proof binds a purpose, payload digest and HostKeyBinding state:
+
+| Field | Type | Rules |
+|---|---|---|
+| `profile` | string | `host.execution-proof/v1` |
+| `purpose` | string | Non-empty, single-line action/domain name |
+| `payload_hash` | string | `blake2b:` + lowercase hex of `BLAKE2b-256(exact payload)` |
+| `host_id` | string | HostID |
+| `host_did` | string | Current HostDID (must match HostKeyBinding) |
+| `host_key_binding_hash` | string | Current HostKeyBinding `binding_hash()` |
+| `generation` | u64 | Must match HostKeyBinding generation |
+| `issued_at` | u64 | Unix seconds, > 0 |
+| `nonce` | string | 32 random bytes as 64 lowercase hex characters |
+| `signature` | bytes | 64-byte Ed25519 signature by the HostDID |
+
+Signing input:
+
+```text
+HostExecutionProof-v1
+{profile}
+{purpose}
+{payload_hash}
+{host_id}
+{host_did}
+{host_key_binding_hash}
+{generation}
+{issued_at}
+{nonce}
+```
+
+- `HostContext::sign_execution(purpose, payload)` creates the proof with the context's current
+  HostKeyBinding and current/inherited HostDID. Direct HostRuntime/HostChildSession signing
+  primitives are crate-internal; product code and libraries must use `HostContext`.
+- `HostExecutionProof::verify(payload, binding)` validates field shapes, binding signature,
+  HostID/DID/hash/generation equality, payload hash and proof signature. It does not verify the
+  full HostKeyBinding history beyond the binding itself.
+- `HostExecutionProof::verify_payload(payload)` verifies only shape, payload digest and HostDID
+  signature; callers supply currentness/authority evidence separately.
+- `HostExecutionProof::verify_with_chain(payload, chain)` also verifies a full
+  HostKeyBinding chain and checks the proof against its current member.
+- `HostExecutionProof::host_ref()` returns the compact `HostRef` (HostID, HostDID,
+  HostKeyBinding hash, generation) used by issuerHost/subjectHost and ActorContext fields.
+- Callers/profiles must separately enforce Host currentness (HostIdentityAnchor for global
+  Hosts), issued_at/nonce freshness, replay rules, role/authority, and Anchor/VC lifecycle.
+- This proof is independent from HostKeyBinding's own issuer/rotation signatures. It is not a
+  Principal authorization.
+
+## 6. Runtime and storage layout
+
+Default storage below a canonical host home `H`:
+
+```text
+H/.aimail-host/
+  home.lock            # exclusive main-process lock (OS file lock)
+  host.seed            # HostSeed, private file, 0600 on Unix
+  host-state.json      # HostState version 1, provider, HostID, HostKeyBinding chain
+  host-instance-id     # persisted container per-instance ID, private file, 0600 on Unix
+  sessions/            # child-session lease files
+```
+
+- `initialize_main(H)` requires no existing Host state or HostSeed and fails otherwise.
+  `open_main(H)` never creates a Host; missing state/seed fails closed.
+- `host-instance-id` is required only when the recorded/default chain is the container composite
+  provider. It is generated at explicit initialization; opening a container Host with the file
+  missing or corrupt fails closed.
+- Host home lock is acquired before session/state checks. State and HostSeed use private atomic
+  writes. The default file HostSeedStore interface can be replaced by another protected
+  `HostSeedStore` implementation.
+- On open, state version/scheme, HostID, provider resolution, current Host fingerprint,
+  HostKeyBinding chain, per-generation HostDID derivation, and current key for these HostSeed
+  values are revalidated.
+- State contains only public Host identity/key-binding state; the HostSeed is separate.
+- A Host main lock is not a child-session lease. New main opens check active child leases and fail
+  with `HostHomeInUse` while any child is active.
+
+### HostState v1
+
+```json
+{
+  "version": 1,
+  "host_id": "host_...",
+  "host_root_scheme": 1,
+  "host_key_bindings": ["...serialized HostKeyBinding chain..."]
+}
+```
+
+Additional fields may be added only with a new state version or explicit compatibility review;
+unknown fields are not silently ignored by this implementation.
+
+### Child session
+
+`HostRuntime::issue_child_session` creates a child-session payload carrying:
+
+- host home path;
+- HostRootHash;
+- current HostKeyBinding;
+- current HostDID signing seed;
+- unique session lease path under `sessions/`.
+
+`HostRuntime::from_child_session` validates the binding, root/HostID relation, seed/key relation,
+and lease path, then acquires the session lease. A child runtime can sign with the inherited
+HostDID and cannot rotate. It has no HostSeed and no HostState mutation path. Session transport must
+be protected by the host process tree; the session payload is a signing capability, not a public
+credential. A parent must construct the child runtime before the parent exits; a new main's lease
+scan is the authoritative check for active child sessions.
+
+## 6.1 HostContext
+
+`HostContext` is the process-level capability passed to SDK libraries and product adapters. It can
+only be obtained from a live runtime via `HostRuntime::context()`; it has no public constructor from
+raw fields. It exposes:
+
+- `host_id`, `host_home`, `is_main`, `current_host_key_binding`, `current_generation`, `host_did`;
+- `host_ref` derived from the current HostKeyBinding;
+- `sign_current(payload)` and `sign_execution(purpose, payload)` for Host proofs.
+
+The context also signs HostIdentityAnchor claims through
+`sign_initial_host_identity_anchor` and `sign_host_identity_anchor_update` (see
+`Host-Identity-Anchor-Contract.md`) and provides the authority/bound-Host sides of
+PrincipalHostBinding issuance (see `Principal-Host-Binding-Contract.md`).
+
+It does not expose `rotate`, HostSeed, or HostState mutation. A context created from a child runtime
+signs with the inherited HostDID and reports `is_main() == false`. Libraries receive a context;
+they cannot create a Host or manufacture a Host identity without a runtime. Universal HostContext
+gating of every credential/Anchor API is still an integration requirement; the PrincipalHostBinding
+issuance helpers use the context today.
+
+AIMail's former `aimail_host::HostContext` (now `aimail_host::CarrierContext`) is a transport/carrier
+introspection context and is not this did-sdk process Host identity context; the AIMail Host-identity
+migration must not merge their semantics.
+
+## 7. Public Host core API (did-sdk)
+
+Implemented in `did_sdk::host`:
+
+- `HostRuntime::initialize_main(host_home)` / `HostRuntime::open_main(host_home)`
+- `HostRuntime::host_id`, `host_home`, `is_main`, `current_host_key_binding`,
+  `current_generation`, `host_did`, `host_key_binding_chain`, `current_binding_hash`
+- `HostRuntime::context()` returning `HostContext`; `HostContext::host_id`, `host_home`, `is_main`,
+  `current_host_key_binding`, `current_generation`, `host_did`, `host_ref`, `sign_current`,
+  `sign_execution`
+- `HostExecutionProof::host_ref()` / `HostRef::from_binding`, `from_proof`, `matches_binding`,
+  `matches_proof`
+- `HostRuntime::rotate()`
+- `HostRuntime::issue_child_session()` and `HostRuntime::from_child_session(session)`
+- `HostChildSession::to_bytes()` / `from_bytes()` (explicit, sensitive payload)
+- with Cargo feature `test-host-provider`: `initialize_main_with_providers` and
+  `open_main_with_providers`.
+- `HostFingerprintProvider` with `read`, plus host-home-aware `read_for_host` and
+  `prepare_for_initialize` hooks (stateless providers inherit the defaults).
+- `CONTAINER_INSTANCE_HARDWARE_PROVIDER` and `CONTAINER_HOST_HARDWARE_FILE` exported from
+  `did_sdk::host`.
+
+Errors are additive `DidSdkError` variants for Host fingerprint, home-in-use, state, seed,
+HostKeyBinding, child session, and rotation-not-allowed states.
+
+## 8. Out of scope of this implementation contract
+
+- Credential/VC profile registration, ActorContext, and universal HostContext gating across every
+  credential/Anchor API surface.
+- Advanced/AIMail product Host process integration,
+  chain-owner/proxy authority HostBinding-currentness enforcement beyond the Gateway's local
+  proxy/enrollment checks, and release injection of the built-in chain-owner production trust
+  roots.
+- `HostIdentityAnchor`/`PrincipalHostBinding` protocol details are specified in their own
+  contracts; chain-owner currentness and the Gateway/chain-sdk proxy are implemented separately.
+- Legacy HostID/HostDID compatibility: none.

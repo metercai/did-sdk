@@ -11,7 +11,7 @@ readme = "README.md"
 [workspace]
 # resolver = "3" 启用 MSRV 感知解析。详见 docs/DidSdk-Interface-Contract.md。
 resolver = "3"
-members = [".", "bindings/python", "bindings/node"]
+members = [".", "bindings/python", "bindings/node", "crates/host-platform"]
 default-members = ["."]
 
 [workspace.package]
@@ -20,6 +20,15 @@ edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
 repository = "https://github.com/metercai/did-sdk"
+
+[features]
+default = []
+# Explicitly opt-in test/development injection of Host fingerprint providers and HostSeed stores.
+# Production Hosts use the platform provider chain and protected default storage.
+test-host-provider = []
+# Compile the public chain-owner fixture root into the built-in development trust domain.
+# Production builds must not enable this feature; production roots are release-injected separately.
+development-chain-owner-roots = []
 
 [workspace.dependencies]
 async-trait = "0.1.91"
@@ -88,6 +97,10 @@ hex = { workspace = true }
 # Safe wrapper over libc flock (workspace forbids unsafe code). Used for
 # cross-process FileKeystore index and Self Identity state locking.
 rustix = { version = "1.1", features = ["fs", "use-libc"] }
+
+[target.'cfg(windows)'.dependencies]
+# Small isolated FFI wrapper for SMBIOS and Windows volume GUIDs.
+did-sdk-host-platform = { path = "crates/host-platform" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

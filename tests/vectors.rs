@@ -57,6 +57,32 @@ fn vp_v1_bytes() {
 }
 
 #[test]
+fn host_key_binding_v1_bytes() {
+    let json = vectors();
+    for case in json["host_key_binding_v1"].as_array().expect("array") {
+        let input = &case["input"];
+        let bytes = did_sdk::keyvault_core::signing_input::host_key_binding_v1(
+            input["profile"].as_str().unwrap(),
+            input["host_id"].as_str().unwrap(),
+            input["host_did"].as_str().unwrap(),
+            input["generation"].as_u64().unwrap(),
+            input["previous_binding_id"].as_str(),
+            input["previous_host_did"].as_str(),
+            input["issued_at"].as_u64().unwrap(),
+            input["valid_from"].as_u64(),
+            input["valid_until"].as_u64(),
+            input["key_nonce"].as_str().unwrap(),
+            input["host_root_scheme"].as_u64().unwrap() as u32,
+            input["host_fingerprint_provider"].as_str().unwrap(),
+        );
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            case["expected_bytes_utf8"].as_str().unwrap()
+        );
+    }
+}
+
+#[test]
 fn fixed_seed_signature() {
     let json = vectors();
     for case in json["fixed_seed_signature"].as_array().expect("array") {

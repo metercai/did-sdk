@@ -399,13 +399,24 @@ compatibility shims for the following surfaces:
 | `CredentialIssuer` | Host issuer for host-profile VCs: `issuer_did()`, `verification_method()` (default `<issuer>#key-1`), `sign_credential(signing_input)`. |
 | `CredentialAnchorProvider` | Host anchor policy for host-profile VCs: side-effect-free `anchor_intent()` returns `AnchorIntent`, and `create_anchor(intent, payload_hash)` returns the anchor id after confirmation. |
 | `AnchorIntent` | Host-defined anchor metadata: `anchor_type: Value`, `valid_until`, optional `subject`, `public_payload`, `service_id`, `idempotency_key`. Opaque to did-sdk. |
-| `AnchorType` | `EmailBinding`, `DomainControl`, `DidDocument`, `Warrant`, `Delegation`, `OrgMembership`, `IssuedVc`, `GatewayAccess`, `KeyEncryption`, `Custom(String)`; JSON `{"kind":"..."}` or `{"kind":"Custom","name":"..."}`. |
-| `AnchorSubject` | `Email(String)` or `Domain(String)`; JSON `{"kind":"Email","value":"..."}` / `{"kind":"Domain","value":"..."}`. |
+| `AnchorType` | `EmailBinding`, `DomainControl`, `KeyEncryption`, `HostIdentityAnchor`, `DidDocument`, `Warrant`, `Delegation`, `OrgMembership`, `IssuedVc`, `GatewayAccess`, `Custom(String)`; JSON `{"kind":"..."}` or `{"kind":"Custom","name":"..."}`. |
+| `AnchorProfileClass` | `AnchorType::profile_class()` returns `Core` (`EmailBinding`, `KeyEncryption`, `DomainControl`, `HostIdentityAnchor`), `Extension` (`IssuedVc`), or `Removed` (`DidDocument`, `Warrant`, `Delegation`, `OrgMembership`, `GatewayAccess`, `Custom`). Removed types remain decodable for historical records but are not issuable or default-acceptable. |
+| `AnchorSubject` | `Email(String)`, `Domain(String)` or `Host(String)`; JSON `{"kind":"Email|Domain|Host","value":"..."}`; Host value is a HostID. |
 | `AnchorProof` | `version`, `nonce`, `attested_at`, `signer`, `signature`. |
 | `AttestedAnchor` | `anchor_json` (exact signed UTF-8 anchor JSON) and `proof: AnchorProof`. |
 | `AnchorRecord` | `anchor_id`, `anchor_type`, `submitter_id`, `issuer_did`, `delegated_by_did`, `payload_hash`, `revoked`, `created_at`, `valid_until`, optional `subject`, `public_payload`, `service_id`. |
-| `TrustAnchorStore` | Source-bound map of trusted attestation signer `did:key` values; multiple signers per source; no built-in production roots. |
+| `TrustAnchorStore` | Source-bound map of trusted attestation signer `did:key` values; multiple signers per source; low-level store remains caller-populated for tests/adapters. |
+| `ChainOwnerTrustDomain` | Built-in immutable chain-owner G8 trust domain (source id + root did:keys); production and development constants; no public constructor. |
+| `PreloadedChainOwnerTrust` | Trusted verifier built from a built-in domain; Anchor/VC-anchor/currentness verification wrappers use only those compiled roots. |
 | `AnchorVerificationError` | Stable error enum for proof, nonce, signer, anchor-id, lifecycle, VC-binding, credential and trust-store failures. |
+| `ProfileRegistry` | Static owner-approved core profile catalog. `ProfileRegistry::CORE.profiles()`, `lookup(profile)`, `for_kind(kind)`, `matches(profile, kind)`. Only profiles with implemented host-aware wire forms are registered. |
+| `CredentialProfile` | Registered profile descriptor: exact `profile` string, `kind`, `credential_kind`, `format`, `subject`, `issuer_authority`, `subject_host`. |
+| `CredentialProfileKind` | Core semantic profile identifiers: `HostKeyBinding`, `PrincipalHostBinding`, `EmailBinding`, `KeyEncryption`, `DomainControl`, `HostIdentityAnchor`, `EmailBindingVc`, `HostLicense`, `ServiceIdentityBinding`, `AuthorityDelegation`. A variant does not imply registration. |
+| `CredentialKind` / `CredentialFormat` / `CredentialSubjectKind` / `CredentialIssuerAuthority` / `SubjectHostPolicy` | Profile metadata enums used by registered descriptors; see §6.6. |
+| `ActorContext` | Action context: `principal: PrincipalRef`, optional `role: RoleRef`, `host: HostRef`, optional `principal_host_binding: PrincipalHostBindingRef`; shape validation only in this revision. |
+| `PrincipalRef` | Stable Principal reference: `kind`, `id`; Host principals use `host`, HostedPrincipals use address/service/participant or an authority-defined kind. |
+| `RoleRef` | `role`, optional `scope`, optional `workspace`; mirrors HostBindingClaims constraints. |
+| `PrincipalHostBindingRef` | `binding_hash`, the immutable PrincipalHostBinding claims hash. |
 | `CredentialStatus` | Host status result: `Valid`, `Revoked`, `Unknown`. |
 | `CredentialStatusResolver` | Host async extension `resolve(&VerifiableCredential) -> Result<CredentialStatus, DidSdkError>`; never invoked by base proof verification. |
 | `ServiceCredentialRequest` | `credential_type`, `credential_subject`, `disclosable: Vec<String>`, `expiration_date`, `credential_status`. |
@@ -1477,12 +1488,67 @@ it is not by itself a complete VC acceptance decision.
   enabling explicit root selection;
 - `verify_attested_vc_anchor` performs proof, lifecycle and VC-binding checks for a source.
 
-The store contains no built-in production roots. Production roots are injected by the trusted
-host or deployment (and test fixtures are test-only). A source is a host-defined trust-domain
-label; the store does not discover it from network responses. The current profile verifies the
-G8/`AnchorAttestation-v1` attestation scheme;
+The low-level store is populated by the trusted host or deployment for tests and service
+adapters. Product clients use the built-in `ChainOwnerTrustDomain` preload API:
+
+- `CHAIN_OWNER_PRODUCTION_TRUST_DOMAIN` (`chain-owner.production`) reads
+  `CHAIN_OWNER_PRODUCTION_ROOT_DIDS`, which release engineering must populate; an empty list
+  fails closed.
+- `CHAIN_OWNER_DEVELOPMENT_TRUST_DOMAIN` (`chain-owner.development`) has no roots unless the
+  public fixture root is compiled under `cfg(test)` or the explicit
+  `development-chain-owner-roots` Cargo feature. Production builds must not enable that feature.
+- `built_in_chain_owner_trust_domain(source_id)` resolves only compiled built-in domains; there is
+  no arbitrary root constructor on the preloaded path.
+- `PreloadedChainOwnerTrust` verifies G8 Anchor/VC-anchor/currentness proofs against the compiled
+  roots with any-of semantics. See `ChainOwner-Trust-Bundle.md`.
+
+A source is a host-defined trust-domain label; the store does not discover it from network
+responses. The current profile verifies the G8/`AnchorAttestation-v1` attestation scheme;
 different trust proof schemes (for example future distributed-ledger proofs) require a separate
 verifier behind the same anchor-record/VC-binding boundary.
+
+### 6.5 Host context and HostBinding issuance
+
+`HostContext` is the process-level Host signing capability. It is obtained only from
+`HostRuntime::context()` and exposes the current HostID/HostDID/HostKeyBinding identity, `host_ref`
+and Host execution-proof signing. It does not expose HostSeed, rotation or HostState mutation; a
+context built from a child runtime signs with the inherited key and reports `is_main() == false`.
+It signs initial/update HostIdentityAnchor claims through
+`sign_initial_host_identity_anchor` and `sign_host_identity_anchor_update`.
+
+`accept_principal_host_binding(host, claims)` signs a proposed claim set with the bound Host.
+`issue_principal_host_binding(authority_host, authority, claims, host_acceptance)` signs and
+assembles a `PrincipalHostBinding` using the built-in `did:key-ed25519-v1` authority proof after
+checking issuer/issuerHost, the bound Host acceptance proof and initial-HKB pin structure. Products
+still implement `HostBindingAuthoritySigner`, authority role/registry policy, storage and
+revocation. See `Principal-Host-Binding-Contract.md` and `Host-Identity-Contract.md`.
+
+### 6.6 Credential profile registry
+
+`ProfileRegistry::CORE` is the static catalog of implemented owner-approved core credential
+profiles. It currently registers exactly three host-aware profiles:
+
+- `host.key-binding/v1` — HostKeyBinding, Provider VC, subject Host, issuer authority Host self,
+  subjectHost Required;
+- `host.principal-binding/v1` — PrincipalHostBinding, Provider VC, subject HostedPrincipal, issuer
+  authority Principal authority, subjectHost BoundByHostBinding;
+- `host.identity-anchor/v1` — HostIdentityAnchor, Anchor claim, subject Host, issuer authority Host
+  self, subjectHost Required.
+
+Profiles are registered by exact on-wire profile/version string. `lookup`, `for_kind` and
+`matches` reject unregistered, wrong-version and wrong-kind profile strings. HostKeyBinding,
+PrincipalHostBinding and HostIdentityAnchor verification now check their profile through this
+registry. The remaining core profiles and all extension profiles are not registered; see
+`Credential-Profile-Registry.md` for the catalog and pending host-aware wire work.
+
+### 6.7 Actor context
+
+`ActorContext` carries `principal`, optional `role`, `host` and optional
+`principal_host_binding`. `PrincipalRef` uses the stable `kind`/`id` pair from HostBindingClaims;
+Host principals may omit the binding ref, while HostedPrincipals must carry one. The initial
+implementation provides value types and `ActorContext::validate_shape`; HostContext/HostRef
+equality, HostBinding authority/currentness, Role registry and action-entry enforcement remain
+pending. See `Actor-Context-Contract.md`.
 
 ---
 
@@ -1810,7 +1876,7 @@ local FileCredentialStore are supported single-host local-file components under 
 | No hidden network | Built-in DID resolution, VC verification and VP verification perform no network or chain access. |
 | No chain client | The SDK fetches no anchors, submits no extrinsics, hosts no endpoint and provides no chain or network service; it may verify host-supplied anchor evidence. Key namespaces are host-selected. |
 | Anchor evidence | An `AttestedAnchor` is accepted only after proof, nonce, signer, anchor-id and anchored-JSON verification; lifecycle and VC binding are separate explicit checks; no network fetch or implicit execution is involved. |
-| Anchor trust roots | The `TrustAnchorStore` is source-bound, multi-signer and empty by default; production roots are host-injected and neither the proof nor a network response can select its own trusted root. |
+| Anchor trust roots | Production clients use the compiled built-in chain-owner trust domains; production roots are release-injected, test roots require `cfg(test)`/the explicit development feature, and neither the proof nor a network response can select its own trusted root. The low-level source-bound `TrustAnchorStore` remains for tests/service adapters. |
 | VC confidentiality | VC and disclosures are held in the same `DVCS` encryption envelope. |
 | SD proof binding | `vp_sd_v1` covers the holder, challenge, domain, disclosures hash and every VC hash. |
 | Delegation binding | `DelegationAuthorization-v1` covers `vc_hash`, `delegate_did`, `delegate_operator` and `timestamp`. |

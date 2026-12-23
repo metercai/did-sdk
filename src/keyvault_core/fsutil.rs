@@ -135,6 +135,16 @@ pub(crate) fn acquire_lock(path: &Path, mode: LockMode) -> io::Result<FileLock> 
     }
 }
 
+/// Try to acquire an OS advisory lock without waiting.
+///
+/// A `None` result means another process currently holds a conflicting lock.
+pub(crate) fn try_acquire_lock(path: &Path, mode: LockMode) -> io::Result<Option<FileLock>> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    try_acquire(path, mode)
+}
+
 /// 把阻塞闭包移出 async runtime 工作线程。
 ///
 /// 在 Tokio runtime 内通过 `spawn_blocking` 执行；不在 Tokio runtime 内时

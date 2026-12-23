@@ -3,13 +3,18 @@
 //! - 单一 `DidSdk`：本地密钥、显式 DID 签名、VC 钱包与校验；
 //! - 非原生 DID 通过 `DidResolver` 注入。
 
+pub mod actor;
 pub mod anchor;
+pub mod anchor_claim;
 pub mod config;
 pub mod error;
+pub mod host;
 pub mod host_id;
 pub mod keyvault_core;
+pub mod profile;
 pub mod sd;
 pub mod server_request;
+pub mod trust;
 pub mod types;
 
 mod core;
@@ -26,10 +31,11 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use crate::core::{SdkCore, map_vault_err};
 use crate::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault};
 
+pub use actor::{ActorContext, PrincipalHostBindingRef, PrincipalRef, RoleRef};
 pub use anchor::{
-    AnchorProof, AnchorRecord, AnchorSubject, AnchorType, AnchorVerificationError, AttestedAnchor,
-    TrustAnchorStore, verify_anchor_active, verify_attested_anchor, verify_attested_vc_anchor,
-    verify_vc_anchor_binding,
+    AnchorProfileClass, AnchorProof, AnchorRecord, AnchorSubject, AnchorType,
+    AnchorVerificationError, AttestedAnchor, TrustAnchorStore, verify_anchor_active,
+    verify_attested_anchor, verify_attested_vc_anchor, verify_vc_anchor_binding,
 };
 pub use config::{
     DidSdkConfig, KeyVaultConfig, build_did_sdk, build_did_sdk_with_vault,
@@ -38,6 +44,10 @@ pub use config::{
 };
 pub use error::DidSdkError;
 pub use host_id::{canonical_host_home, derive_host_self_id, machine_fingerprint};
+pub use profile::{
+    CredentialFormat, CredentialIssuerAuthority, CredentialKind, CredentialProfile,
+    CredentialProfileKind, CredentialSubjectKind, ProfileRegistry, SubjectHostPolicy,
+};
 pub use resolver::DidResolver;
 pub use self_identity::{
     FileSelfIdentityStateStore, MemorySelfIdentityStateStore, SelfIdentity,
@@ -47,6 +57,11 @@ pub use self_identity::{
 pub use server_request::{
     AuthorizationRequest, AutoConfirmHandler, RequestHandler, SignatureRequest, VcIssueRequest,
     VpRequest,
+};
+pub use trust::{
+    CHAIN_OWNER_BUILT_IN_TRUST_DOMAINS, CHAIN_OWNER_DEVELOPMENT_TRUST_DOMAIN,
+    CHAIN_OWNER_PRODUCTION_ROOT_DIDS, CHAIN_OWNER_PRODUCTION_TRUST_DOMAIN, ChainOwnerTrustDomain,
+    PreloadedChainOwnerTrust, built_in_chain_owner_trust_domain,
 };
 pub use types::*;
 pub use vc::{

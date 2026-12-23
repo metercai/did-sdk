@@ -87,4 +87,28 @@ pub enum DidSdkError {
     /// Self Identity 持久化版本冲突。
     #[error("Self identity state revision conflict")]
     SelfIdentityStateConflict,
+    /// Host 硬件/系统卷指纹 provider 均不可用。
+    #[error("Host fingerprint provider is unavailable: {0}")]
+    HostFingerprintUnavailable(String),
+    /// Host home 已被另一个 Host 主进程或活动子进程占用。
+    #[error("Host home is already in use: {0}")]
+    HostHomeInUse(String),
+    /// Host state 缺失、损坏、版本不符或与当前环境不一致。
+    #[error("Host state is invalid: {0}")]
+    HostStateInvalid(String),
+    /// HostSeed 缺失或不可用。
+    #[error("Host seed is unavailable: {0}")]
+    HostSeedUnavailable(String),
+    /// HostKeyBinding 字段、签名或 chain 无效。
+    #[error("HostKeyBinding is invalid: {0}")]
+    HostKeyBindingInvalid(String),
+    /// Host 子进程 session 无效。
+    #[error("Host child session is invalid: {0}")]
+    HostChildSessionInvalid(String),
+    /// Host 子进程不能执行轮换或写 Host state。
+    #[error("Host child process cannot rotate Host identity")]
+    HostRotationNotAllowed,
+    /// Host execution proof 字段、签名或 HKB 绑定无效。
+    #[error("Host execution proof is invalid: {0}")]
+    HostProofInvalid(String),
 }
