@@ -6,10 +6,10 @@
 //! string (including version); unknown profiles are not accepted.
 //!
 //! All ten owner-approved core profile IDs/versions are reserved here. The three Host profiles
-//! whose host-aware wire forms are implemented are accepted by [`ProfileRegistry::CORE`]; the
-//! other seven are described by [`PLANNED_CORE_PROFILES`] for metadata and ID reuse and are not
-//! accepted until their issuerHost/host-proof wire formats are implemented. Extension profiles
-//! need separate explicit registration and are not accepted by the core registry.
+//! plus ServiceIdentityBinding are accepted by [`ProfileRegistry::CORE`]; the other six are
+//! described by [`PLANNED_CORE_PROFILES`] for metadata and ID reuse and are not accepted until
+//! their issuerHost/host-proof wire formats are implemented. Extension profiles need separate
+//! explicit registration and are not accepted by the core registry.
 
 use crate::host::{
     HOST_IDENTITY_ANCHOR_PROFILE, HOST_KEY_BINDING_PROFILE, HOST_PRINCIPAL_BINDING_PROFILE,
@@ -144,7 +144,7 @@ pub struct CredentialProfile {
     pub subject_host: SubjectHostPolicy,
 }
 
-static CORE_PROFILES: [CredentialProfile; 3] = [
+static CORE_PROFILES: [CredentialProfile; 4] = [
     CredentialProfile {
         profile: HOST_KEY_BINDING_PROFILE,
         kind: CredentialProfileKind::HostKeyBinding,
@@ -172,14 +172,23 @@ static CORE_PROFILES: [CredentialProfile; 3] = [
         issuer_authority: CredentialIssuerAuthority::HostSelf,
         subject_host: SubjectHostPolicy::Required,
     },
+    CredentialProfile {
+        profile: SERVICE_IDENTITY_BINDING_PROFILE,
+        kind: CredentialProfileKind::ServiceIdentityBinding,
+        credential_kind: CredentialKind::Vc,
+        format: CredentialFormat::ProviderVc,
+        subject: CredentialSubjectKind::Service,
+        issuer_authority: CredentialIssuerAuthority::ChainOwnerAuthority,
+        subject_host: SubjectHostPolicy::AnyActiveHostBinding,
+    },
 ];
 
-/// Metadata for the seven frozen core profiles that are not accepted yet.
+/// Metadata for the six frozen core profiles that are not accepted yet.
 ///
 /// These entries reserve the profile ID/version, authority, format and subjectHost policy. They
 /// are deliberately not part of [`ProfileRegistry::CORE`]: verifiers must reject them until their
 /// wire codecs and host evidence checks are implemented and registered.
-pub static PLANNED_CORE_PROFILES: [CredentialProfile; 7] = [
+pub static PLANNED_CORE_PROFILES: [CredentialProfile; 6] = [
     CredentialProfile {
         profile: EMAIL_BINDING_PROFILE,
         kind: CredentialProfileKind::EmailBinding,
@@ -224,15 +233,6 @@ pub static PLANNED_CORE_PROFILES: [CredentialProfile; 7] = [
         subject: CredentialSubjectKind::Host,
         issuer_authority: CredentialIssuerAuthority::AdvancedService,
         subject_host: SubjectHostPolicy::Required,
-    },
-    CredentialProfile {
-        profile: SERVICE_IDENTITY_BINDING_PROFILE,
-        kind: CredentialProfileKind::ServiceIdentityBinding,
-        credential_kind: CredentialKind::Vc,
-        format: CredentialFormat::ProviderVc,
-        subject: CredentialSubjectKind::Service,
-        issuer_authority: CredentialIssuerAuthority::ChainOwnerAuthority,
-        subject_host: SubjectHostPolicy::AnyActiveHostBinding,
     },
     CredentialProfile {
         profile: AUTHORITY_DELEGATION_PROFILE,
@@ -290,9 +290,9 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn core_registry_contains_only_the_implemented_host_profiles() {
+    fn core_registry_contains_only_implemented_profiles() {
         let profiles = ProfileRegistry::CORE.profiles();
-        assert_eq!(profiles.len(), 3);
+        assert_eq!(profiles.len(), 4);
 
         let host_key = ProfileRegistry::CORE
             .lookup(HOST_KEY_BINDING_PROFILE)
@@ -323,6 +323,22 @@ mod tests {
         assert_eq!(anchor.profile, HOST_IDENTITY_ANCHOR_PROFILE);
         assert_eq!(anchor.credential_kind, CredentialKind::Anchor);
         assert_eq!(anchor.format, CredentialFormat::AnchorClaim);
+
+        let service = ProfileRegistry::CORE
+            .for_kind(CredentialProfileKind::ServiceIdentityBinding)
+            .expect("ServiceIdentityBinding profile");
+        assert_eq!(service.profile, SERVICE_IDENTITY_BINDING_PROFILE);
+        assert_eq!(service.credential_kind, CredentialKind::Vc);
+        assert_eq!(service.format, CredentialFormat::ProviderVc);
+        assert_eq!(service.subject, CredentialSubjectKind::Service);
+        assert_eq!(
+            service.issuer_authority,
+            CredentialIssuerAuthority::ChainOwnerAuthority
+        );
+        assert_eq!(
+            service.subject_host,
+            SubjectHostPolicy::AnyActiveHostBinding
+        );
     }
 
     #[test]
@@ -369,8 +385,8 @@ mod tests {
         }
 
         assert_eq!(profiles.len(), 10);
-        assert_eq!(ProfileRegistry::CORE.profiles().len(), 3);
-        assert_eq!(PLANNED_CORE_PROFILES.len(), 7);
+        assert_eq!(ProfileRegistry::CORE.profiles().len(), 4);
+        assert_eq!(PLANNED_CORE_PROFILES.len(), 6);
 
         let expected_kinds = [
             CredentialProfileKind::HostKeyBinding,
@@ -435,19 +451,6 @@ mod tests {
             CredentialIssuerAuthority::AdvancedService
         );
         assert_eq!(host_license.subject_host, SubjectHostPolicy::Required);
-
-        let service = planned(CredentialProfileKind::ServiceIdentityBinding);
-        assert_eq!(service.profile, SERVICE_IDENTITY_BINDING_PROFILE);
-        assert_eq!(service.format, CredentialFormat::ProviderVc);
-        assert_eq!(service.subject, CredentialSubjectKind::Service);
-        assert_eq!(
-            service.issuer_authority,
-            CredentialIssuerAuthority::ChainOwnerAuthority
-        );
-        assert_eq!(
-            service.subject_host,
-            SubjectHostPolicy::AnyActiveHostBinding
-        );
 
         let delegation = planned(CredentialProfileKind::AuthorityDelegation);
         assert_eq!(delegation.profile, AUTHORITY_DELEGATION_PROFILE);

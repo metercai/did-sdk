@@ -12,6 +12,7 @@ pub mod host;
 pub mod host_id;
 pub mod keyvault_core;
 pub mod profile;
+pub mod provider;
 pub mod sd;
 pub mod server_request;
 pub mod trust;
@@ -49,6 +50,12 @@ pub use profile::{
     CredentialProfile, CredentialProfileKind, CredentialSubjectKind, DOMAIN_CONTROL_PROFILE,
     EMAIL_BINDING_PROFILE, EMAIL_BINDING_VC_PROFILE, HOST_LICENSE_PROFILE, KEY_ENCRYPTION_PROFILE,
     PLANNED_CORE_PROFILES, ProfileRegistry, SERVICE_IDENTITY_BINDING_PROFILE, SubjectHostPolicy,
+};
+pub use provider::{
+    ProviderAuthorityProof, ProviderCredentialError, SERVICE_IDENTITY_BINDING_AUTHORITY_SCHEME,
+    SERVICE_IDENTITY_BINDING_ISSUE_PURPOSE, ServiceIdentityBinding,
+    ServiceIdentityBindingAuthoritySigner, ServiceIdentityBindingClaims, claims_signing_input,
+    issue_service_identity_binding,
 };
 pub use resolver::DidResolver;
 pub use self_identity::{

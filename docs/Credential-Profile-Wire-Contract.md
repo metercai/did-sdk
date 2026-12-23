@@ -4,11 +4,12 @@ Status: initial freeze (2026-12-23). This document is the single canonical catal
 owner-approved core Credential/Anchor profiles. It freezes:
 
 1. the exact wire profile IDs, versions and semantic descriptor of all ten core profiles;
-2. the common Host-evidence requirements for the seven profiles that are not implemented yet;
+2. the common Host-evidence requirements for the remaining profiles that are not implemented yet;
 3. the common Provider VC envelope used by the new Provider-format VCs;
 4. the default-deny extension rule.
 
-The exact profile-specific claims and authority proof schemes for the seven new profiles, the
+ServiceIdentityBinding v1 is now implemented and registered (its exact fields are in §3.1). The
+exact profile-specific claims and authority proof schemes for the remaining six profiles, the
 W3C/anchor Host-evidence encodings, their test vectors and their registration in
 `ProfileRegistry::CORE` remain to be finalized after the AuthorityDelegation v2 decision in §7.
 Until then [`PLANNED_CORE_PROFILES`](../src/profile.rs) reserves their IDs and metadata but they
@@ -42,7 +43,7 @@ one.
 | `anchor.domain-control/v1` | DomainControl | Anchor / AnchorClaim | Resource | GatewayService | Forbidden | no |
 | `credential.email-binding-vc/v1` | EmailBindingVc | VC / W3cVc | Address | GatewayService | BoundByHostBinding | no |
 | `credential.host-license/v1` | HostLicense | VC / ProviderVc | Host | AdvancedService | Required | no |
-| `credential.service-identity-binding/v1` | ServiceIdentityBinding | VC / ProviderVc | Service | ChainOwnerAuthority | AnyActiveHostBinding | no |
+| `credential.service-identity-binding/v1` | ServiceIdentityBinding | VC / ProviderVc | Service | ChainOwnerAuthority | AnyActiveHostBinding | yes |
 | `credential.authority-delegation/v2` | AuthorityDelegation | VC / ProviderVc | HostedPrincipal | ChainOwnerGovernance | AnyActiveHostBinding | no |
 
 The namespaces are part of the frozen IDs: `host.*` for the already-implemented Host profiles,
@@ -52,8 +53,9 @@ are rejected by every verifier.
 
 ## 2. Host evidence for every new profile
 
-The seven profiles that are not implemented yet MUST carry all of the following in their signed
-content. A record that only has an unsigned `issuer_host` field, only a legacy hostless
+The remaining six profiles that are not implemented yet MUST carry all of the following in their
+signed content (ServiceIdentityBinding v1 also follows these rules). A record that only has an
+unsigned `issuer_host` field, only a legacy hostless
 signature, or a hostless assertion is not this profile and is rejected.
 
 1. **issuerHost** — a `HostRef` `{host_id, host_did, host_key_binding_hash, generation}` in the
@@ -61,7 +63,9 @@ signature, or a hostless assertion is not this profile and is rejected.
    key evidence.
 2. **Host execution proof** — a `HostExecutionProof` produced by that issuer Host with:
    - `profile` = `host.execution-proof/v1`;
-   - `purpose` = `<exact profile>.issue`;
+   - `purpose` = the profile's issue purpose: the profile ID with its `/vN` suffix removed,
+     followed by `.issue` (for example `credential.service-identity-binding/v1` becomes
+     `credential.service-identity-binding.issue`);
    - `payload_hash` = `blake2b:` + BLAKE2b-256 of the exact profile signing input specified in
      §3 or the corresponding W3C/anchor section;
    - `host_id`/`host_did`/`host_key_binding_hash`/`generation` equal to the signed `issuer_host`;
@@ -117,12 +121,49 @@ the canonical JSON is part of the signed bytes. `canonical_json` is the determin
 JSON already used by did-sdk's keyvault core (sorted object keys, no insignificant whitespace,
 standard JSON string/number encoding, unsigned integers for all numeric fields, no floats). The
 proof object fields are not in the signed input. `issuer_host_proof.payload_hash` is
-`blake2b:` + lowercase hex of BLAKE2b-256 over exactly these bytes, and its `purpose` is
-`<profile>.issue`.
+`blake2b:` + lowercase hex of BLAKE2b-256 over exactly these bytes, and its `purpose` is the
+profile's issue purpose as defined in §2.
 
 No claim may be added outside this signed input. Fields in `authority_proof.data` or in
 `issuer_host_proof` that alter the meaning of the credential are not signed by the authority
 proof; only the registered proof scheme and the signed claims may be consulted.
+
+### 3.1 ServiceIdentityBinding v1 (implemented)
+
+Profile: `credential.service-identity-binding/v1`. Purpose:
+`credential.service-identity-binding.issue`. Authority proof scheme:
+`chain-account-sr25519-v1`, with `data = { "signer": "<SS58>", "signature": "<lowercase hex>" }`.
+The signer MUST equal `claims.authority`.
+
+`claims` is exactly:
+
+| Field | Type | Rule |
+|---|---|---|
+| `binding_id` | string | non-empty single-line binding nonce/id |
+| `service_id` | string | non-empty stable ServiceID |
+| `subject_did` | string | non-empty ServiceDID or IssuerDID reference |
+| `binding_target` | string | `service_did` or `issuer_did` (replaces the legacy ambiguous `subject_kind`) |
+| `roles` | array of strings | non-empty, unique, lexicographically sorted, single-line, no commas |
+| `scope_kind` | string | `system`, `platform`, or `chain_owner` |
+| `scope_id` | string | non-empty single-line scope identifier |
+| `authority_kind` | string | must be `chain_account` |
+| `authority` | string | SS58 chain-account authority; must equal `authority_proof.data.signer` |
+| `issued_at` | unsigned integer | Unix seconds |
+| `valid_from` | unsigned integer | Unix seconds; must be greater than zero |
+| `valid_until` | unsigned integer, omitted if absent | Unix seconds; omitted or `0` means no expiry |
+| `epoch` | unsigned integer | delegation epoch |
+| `issuer_host` | HostRef | Host that executed the authority's issuance; must equal `issuer_host_proof` |
+
+Validation and timing: proof verification covers the authority signature and the issuer Host proof
+over the claim input. Validity preserves the legacy ServiceIdentityBinding rule: the credential is
+active when `valid_from <= now` and `valid_until` is absent, zero, or `now <= valid_until`. The
+root/platform authority role, the authority's Host currentness, and the Service's active
+PrincipalHostBinding are profile/authority verifier responsibilities, not assumptions of the
+built-in proof check. `subject_host` is absent for this profile (`AnyActiveHostBinding`).
+
+The implementation returns the claim fields in canonical JSON under the §3 envelope; the old
+`SelfIdentityBinding-v1` line preimage, `signature` field and `subject_kind` field are not accepted
+as this profile.
 
 ## 4. W3C and Anchor Host evidence
 
@@ -152,8 +193,9 @@ profiles.
 
 ## 6. Registry behavior before implementation
 
-`ProfileRegistry::CORE` currently contains only the three implemented Host profiles. The other
-seven entries in `PLANNED_CORE_PROFILES` reserve IDs and metadata but are deliberately invisible
+`ProfileRegistry::CORE` currently contains the three implemented Host profiles plus
+ServiceIdentityBinding v1. The other six entries in `PLANNED_CORE_PROFILES` reserve IDs and
+metadata but are deliberately invisible
 to `lookup`, `for_kind` and `matches`. Implementing a profile means adding its claims, signing
 input, authority/host verifier, vectors and descriptor to `CORE` together; reserving the ID is not
 acceptance and must not be treated as one.
@@ -213,9 +255,8 @@ settled.
 
 ## 8. Remaining work to complete the freeze
 
-- Resolve §7, then write the exact claims and authority-proof schemes for HostLicense,
-  ServiceIdentityBinding and AuthorityDelegation v2, including the HostLicense issuer chain over
-  the new Provider VCs.
+- Resolve §7, then write the exact claims and authority-proof schemes for HostLicense and
+  AuthorityDelegation v2, including the HostLicense issuer chain over the new Provider VCs.
 - Write the exact W3C EmailBindingVC body/signing-input extension and the exact Anchor record/G8
   extension for EmailBinding, KeyEncryption and DomainControl.
 - Add deterministic test vectors for each profile (including issuerHost, Host proof purpose/hash,
