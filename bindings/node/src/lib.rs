@@ -962,4 +962,27 @@ impl HostRuntime {
         let binding = self.inner.rotate().map_err(to_napi_err)?;
         to_json(&binding)
     }
+
+    /// Issue a sensitive child-session payload that inherits this Host's current identity.
+    /// The payload contains a HostDID signing seed; transport it only over a protected
+    /// parent-to-child channel.
+    #[napi]
+    pub fn issue_child_session(&self) -> napi::Result<Buffer> {
+        let session = self
+            .inner
+            .issue_child_session()
+            .map_err(to_napi_err)?
+            .to_bytes()
+            .map_err(to_napi_err)?;
+        Ok(Buffer::from(session))
+    }
+
+    /// Construct a child Host runtime from a session issued by its parent.
+    #[napi(factory)]
+    pub fn from_child_session(session: Buffer) -> napi::Result<Self> {
+        let session =
+            did_sdk::host::HostChildSession::from_bytes(session.as_ref()).map_err(to_napi_err)?;
+        let inner = did_sdk::host::HostRuntime::from_child_session(session).map_err(to_napi_err)?;
+        Ok(Self { inner })
+    }
 }

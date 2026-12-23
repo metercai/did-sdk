@@ -118,4 +118,12 @@ export declare class HostRuntime {
   signExecution(purpose: string, payload: Buffer): any
   /** Rotate the Host main process to a new HostKeyBinding generation. */
   rotate(): any
+  /**
+   * Issue a sensitive child-session payload that inherits this Host's current identity.
+   * The payload contains a HostDID signing seed; transport it only over a protected
+   * parent-to-child channel.
+   */
+  issueChildSession(): Buffer
+  /** Construct a child Host runtime from a session issued by its parent. */
+  static fromChildSession(session: Buffer): HostRuntime
 }

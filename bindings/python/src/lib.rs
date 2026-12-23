@@ -1081,4 +1081,22 @@ impl HostRuntime {
         let binding = self.inner.rotate().map_err(to_pyerr)?;
         to_py_object(py, &binding)
     }
+
+    /// Issue a sensitive child-session payload that inherits this Host's current identity.
+    fn issue_child_session(&self, py: Python<'_>) -> PyResult<Py<PyBytes>> {
+        let session = self
+            .inner
+            .issue_child_session()
+            .and_then(|session| session.to_bytes())
+            .map_err(to_pyerr)?;
+        Ok(bytes(py, session))
+    }
+
+    /// Construct a child Host runtime from a session issued by its parent.
+    #[staticmethod]
+    fn from_child_session(py: Python<'_>, session: &[u8]) -> PyResult<Py<HostRuntime>> {
+        let session = did_sdk::host::HostChildSession::from_bytes(session).map_err(to_pyerr)?;
+        let inner = did_sdk::host::HostRuntime::from_child_session(session).map_err(to_pyerr)?;
+        Py::new(py, HostRuntime { inner })
+    }
 }

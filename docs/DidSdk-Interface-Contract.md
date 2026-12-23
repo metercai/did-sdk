@@ -1837,9 +1837,11 @@ The bindings expose the process Host handle with explicit lifecycle: Node
 exposes `hostId`/`host_id`, `hostDid`/`host_did`, `hostHome`/`host_home`, `isMain`/`is_main`,
 `hostRef`/`host_ref`, `info`, `signCurrent`/`sign_current` and
 `signExecution`/`sign_execution`; a Host main handle can also call `rotate()` to advance the
-HostKeyBinding generation. Both factories return an awaitable; missing/corrupt state never creates a
-Host, and no binding constructs a Host implicitly. HostContext-consuming credential issuance
-remains Rust-only.
+HostKeyBinding generation. `issueChildSession`/`issue_child_session` returns the sensitive
+HostDID-seed-bearing child-session payload and `HostRuntime.fromChildSession`/`from_child_session`
+constructs an inheriting child handle (child handles cannot rotate). Both initial factories return
+an awaitable; missing/corrupt state never creates a Host, and no binding constructs a Host
+implicitly. HostContext-consuming credential issuance remains Rust-only.
 
 For Node/TypeScript, `wrapper.js` is the package entry point and the public API. `package.json`
 exports only the package root (and `package.json`), so package-subpath loading of `index.js` is

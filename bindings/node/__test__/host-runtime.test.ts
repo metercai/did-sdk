@@ -65,4 +65,23 @@ describe("HostRuntime", () => {
       runtime.hostRef().host_key_binding_hash
     );
   });
+
+  test("child sessions inherit identity without main rotation rights", async () => {
+    const parent = await HostRuntime.initializeMain(hostHome());
+    const session = parent.issueChildSession();
+    expect(Buffer.isBuffer(session)).toBe(true);
+
+    const child = HostRuntime.fromChildSession(session);
+    expect(child.hostId).toBe(parent.hostId);
+    expect(child.hostDid).toBe(parent.hostDid);
+    expect(child.isMain).toBe(false);
+
+    const proof = child.signExecution(
+      "test.child",
+      Buffer.from("payload")
+    );
+    expect(proof.host_id).toBe(parent.hostId);
+    expect(proof.host_did).toBe(parent.hostDid);
+    expect(() => child.rotate()).toThrow();
+  });
 });

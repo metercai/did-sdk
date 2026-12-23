@@ -47,5 +47,10 @@ async def main():
     binding = host.rotate()
     print(binding["generation"], host.host_ref()["generation"])
 
+    # 子进程通过受保护的父子通道继承当前 Host 身份，不能轮换。
+    child_session = host.issue_child_session()
+    child = HostRuntime.from_child_session(child_session)
+    assert child.host_id == host.host_id and not child.is_main
+
 asyncio.run(main())
 ```

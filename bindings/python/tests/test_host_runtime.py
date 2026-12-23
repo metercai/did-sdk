@@ -70,3 +70,25 @@ def test_host_runtime_rotates_generation():
         )
 
     asyncio.run(run())
+
+
+def test_host_runtime_child_session_inherits_identity():
+    async def run():
+        parent = await HostRuntime.initialize_main(
+            tempfile.mkdtemp(prefix="did-sdk-host-")
+        )
+        session = parent.issue_child_session()
+        assert isinstance(session, bytes)
+
+        child = HostRuntime.from_child_session(session)
+        assert child.host_id == parent.host_id
+        assert child.host_did == parent.host_did
+        assert child.is_main is False
+
+        proof = child.sign_execution("test.child", b"payload")
+        assert proof["host_id"] == parent.host_id
+        assert proof["host_did"] == parent.host_did
+        with pytest.raises(DidSdkError):
+            child.rotate()
+
+    asyncio.run(run())
