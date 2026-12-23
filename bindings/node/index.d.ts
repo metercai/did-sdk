@@ -81,6 +81,8 @@ export declare class DidSdk {
   static gatewayAccessV1Bytes(did: string, agentEmail: string, challenge: string): Buffer
   static vpSdV1Bytes(holder: string, challenge: string, domain: string, disclosuresHash: string, vcHashes: Array<string>): Buffer
   static participantRegistrationV1Bytes(participantId: number, controllerDid: string, operator: string, chainRole: string, businessTypes: Array<string>, authorizedDomains: Array<string>): Buffer
+  static providerCredentialClaimsV1Bytes(profile: string, claims: any): Buffer
+  static anchorHostEvidenceV1Bytes(profile: string, claims: any): Buffer
   static operatorRotationV1Bytes(participantId: number, newOperator: string, timestamp: bigint): Buffer
   static controllerDidRotationV1Bytes(participantId: number, newControllerDid: string, timestamp: bigint): Buffer
   static delegationAuthorizationV1Bytes(vcHash: string, delegateDid: string, delegateOperator: string, timestamp: bigint): Buffer

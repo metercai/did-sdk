@@ -213,5 +213,64 @@
       "expected_hash_hex": "b836c4d80e9d8a1476169fc2af7044da6b947180bf3004a2399d4535bc3e04f2",
       "expected_hash_b64u": "uDbE2A6dihR2Fp_Cr3BE2muUcYC_MASiOZ1FNbw-BPI"
     }
-  ]
+  ],
+  "provider_credential_claims_v1": [
+    {
+        "input": {
+            "profile": "credential.service-identity-binding/v1",
+            "claims": {
+                "binding_id": "binding-1",
+                "service_id": "service:test",
+                "subject_did": "did:key:z6MkTestService",
+                "binding_target": "service_did",
+                "roles": [
+                    "service"
+                ],
+                "scope_kind": "system",
+                "scope_id": "scope",
+                "authority_kind": "chain_account",
+                "authority": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+                "issued_at": 1,
+                "valid_from": 10,
+                "epoch": 1,
+                "issuer_host": {
+                    "host_id": "host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8",
+                    "host_did": "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP",
+                    "host_key_binding_hash": "blake2b:1111111111111111111111111111111111111111111111111111111111111111",
+                    "generation": 1
+                }
+            }
+        },
+        "expected_bytes_utf8": "ProviderCredentialClaims-v1\ncredential.service-identity-binding/v1\n{\"authority\":\"5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY\",\"authority_kind\":\"chain_account\",\"binding_id\":\"binding-1\",\"binding_target\":\"service_did\",\"epoch\":1,\"issued_at\":1,\"issuer_host\":{\"generation\":1,\"host_did\":\"did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP\",\"host_id\":\"host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8\",\"host_key_binding_hash\":\"blake2b:1111111111111111111111111111111111111111111111111111111111111111\"},\"roles\":[\"service\"],\"scope_id\":\"scope\",\"scope_kind\":\"system\",\"service_id\":\"service:test\",\"subject_did\":\"did:key:z6MkTestService\",\"valid_from\":10}\n"
+    }
+],
+  "anchor_host_evidence_v1": [
+    {
+        "input": {
+            "profile": "anchor.email-binding/v1",
+            "claims": {
+                "anchor_type": {
+                    "kind": "EmailBinding"
+                },
+                "issuer_did": "did:key:z6MkIssuer",
+                "payload_hash": "blake2b:2222222222222222222222222222222222222222222222222222222222222222",
+                "subject": {
+                    "kind": "Email",
+                    "value": "alice@example.com"
+                },
+                "subject_host": "host_4444444444444444444444444444444444444444444444444444444444444444",
+                "service_id": "service:test",
+                "delegated_by_did": null,
+                "public_payload": null,
+                "issuer_host": {
+                    "host_id": "host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8",
+                    "host_did": "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP",
+                    "host_key_binding_hash": "blake2b:1111111111111111111111111111111111111111111111111111111111111111",
+                    "generation": 1
+                }
+            }
+        },
+        "expected_bytes_utf8": "AnchorHostEvidence-v1\nanchor.email-binding/v1\n{\"anchor_type\":{\"kind\":\"EmailBinding\"},\"delegated_by_did\":null,\"issuer_did\":\"did:key:z6MkIssuer\",\"issuer_host\":{\"generation\":1,\"host_did\":\"did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP\",\"host_id\":\"host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8\",\"host_key_binding_hash\":\"blake2b:1111111111111111111111111111111111111111111111111111111111111111\"},\"payload_hash\":\"blake2b:2222222222222222222222222222222222222222222222222222222222222222\",\"public_payload\":null,\"service_id\":\"service:test\",\"subject\":{\"kind\":\"Email\",\"value\":\"alice@example.com\"},\"subject_host\":\"host_4444444444444444444444444444444444444444444444444444444444444444\"}\n"
+    }
+]
 }

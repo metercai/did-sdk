@@ -723,6 +723,33 @@ impl DidSdk {
     }
 
     #[staticmethod]
+    #[pyo3(signature = (profile, claims))]
+    fn provider_credential_claims_v1_bytes(
+        py: Python<'_>,
+        profile: &str,
+        claims: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyBytes>> {
+        let claims: serde_json::Value = from_py_object(claims)?;
+        let data = did_sdk::provider::claims_signing_input(profile, &claims)
+            .map_err(|error| PyValueError::new_err(format!("InvalidArgument: {error}")))?;
+        Ok(bytes(py, data))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (profile, claims))]
+    fn anchor_host_evidence_v1_bytes(
+        py: Python<'_>,
+        profile: &str,
+        claims: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyBytes>> {
+        let claims: did_sdk::AnchorHostEvidenceClaims = from_py_object(claims)?;
+        let data = claims
+            .signing_input(profile)
+            .map_err(|error| PyValueError::new_err(format!("InvalidArgument: {error}")))?;
+        Ok(bytes(py, data))
+    }
+
+    #[staticmethod]
     fn operator_rotation_v1_bytes(
         py: Python<'_>,
         participant_id: u32,

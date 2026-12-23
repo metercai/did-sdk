@@ -132,6 +132,14 @@ class DidSdk:
         authorized_domains: List[str],
     ) -> bytes: ...
     @staticmethod
+    def provider_credential_claims_v1_bytes(
+        profile: str, claims: Any
+    ) -> bytes: ...
+    @staticmethod
+    def anchor_host_evidence_v1_bytes(
+        profile: str, claims: Any
+    ) -> bytes: ...
+    @staticmethod
     def operator_rotation_v1_bytes(
         participant_id: int, new_operator: str, timestamp: int
     ) -> bytes: ...

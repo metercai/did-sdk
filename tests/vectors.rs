@@ -83,6 +83,43 @@ fn host_key_binding_v1_bytes() {
 }
 
 #[test]
+fn provider_credential_claims_v1_bytes() {
+    let json = vectors();
+    for case in json["provider_credential_claims_v1"]
+        .as_array()
+        .expect("array")
+    {
+        let input = &case["input"];
+        let bytes = did_sdk::provider::claims_signing_input(
+            input["profile"].as_str().unwrap(),
+            &input["claims"],
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            case["expected_bytes_utf8"].as_str().unwrap()
+        );
+    }
+}
+
+#[test]
+fn anchor_host_evidence_v1_bytes() {
+    let json = vectors();
+    for case in json["anchor_host_evidence_v1"].as_array().expect("array") {
+        let input = &case["input"];
+        let claims: did_sdk::AnchorHostEvidenceClaims =
+            serde_json::from_value(input["claims"].clone()).expect("claims");
+        let bytes = claims
+            .signing_input(input["profile"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            case["expected_bytes_utf8"].as_str().unwrap()
+        );
+    }
+}
+
+#[test]
 fn fixed_seed_signature() {
     let json = vectors();
     for case in json["fixed_seed_signature"].as_array().expect("array") {

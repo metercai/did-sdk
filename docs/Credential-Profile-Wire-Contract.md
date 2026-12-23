@@ -13,7 +13,9 @@ implemented and registered (their exact fields are in §3.1, §4.1 and §4.2). T
 profile-specific claims and authority proof schemes for the remaining two profiles (HostLicense
 and AuthorityDelegation) and their test vectors remain to be finalized after the
 AuthorityDelegation v2 decision in §7. Anchor producers in chain-owner/Gateway still need to
-adopt the new AnchorRecord host fields.
+adopt the new AnchorRecord host fields. Cross-language golden vectors for the
+`ProviderCredentialClaims-v1` signing input and the `AnchorHostEvidence-v1` signing input are in
+`tests/vectors/signing_vectors.json`.
 Until then [`PLANNED_CORE_PROFILES`](../src/profile.rs) reserves their IDs and metadata but they
 are not accepted by the registry.
 
@@ -327,8 +329,9 @@ settled.
   AuthorityDelegation v2, including the HostLicense issuer chain over the new Provider VCs.
 - Adopt the new AnchorRecord host fields and Host evidence in chain-owner/Gateway producers;
   until then, no current host-grounded Anchor profile can be produced end to end.
-- Add deterministic test vectors for each profile (including issuerHost, Host proof purpose/hash,
-  subjectHost and authority proof), register each profile only with its implementation, and add
-  negative vectors for hostless, wrong-profile, wrong-authority and stale-Host-key cases.
+- Add deterministic profile-specific test vectors (including example claims, issuerHost, Host
+  proof purpose/hash, subjectHost and authority proof) and negative vectors for hostless,
+  wrong-profile, wrong-authority and stale-Host-key cases. The Provider-claims and
+  Anchor-host-evidence signing inputs now have cross-language golden vectors.
 - Keep `ProfileRegistry::CORE` as the only acceptance set; do not publish/tag/version-bump before
   final release approval.

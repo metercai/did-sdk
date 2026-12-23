@@ -1821,6 +1821,14 @@ exposed by either binding:
 - host `CredentialStore` injection. Bindings use the built-in local file credential store; only
   the Rust API exposes store injection.
 
+The bindings additionally expose deterministic Host/profile signing-input helpers used by the
+cross-language golden vectors: Node `DidSdk.providerCredentialClaimsV1Bytes(profile, claims)` and
+`DidSdk.anchorHostEvidenceV1Bytes(profile, claims)`; Python
+`DidSdk.provider_credential_claims_v1_bytes(profile, claims)` and
+`DidSdk.anchor_host_evidence_v1_bytes(profile, claims)`. They call the Rust canonical signing-input
+implementations and authenticate no Host or issuer. Host/profile issuance and verification remain
+Rust-only.
+
 For Node/TypeScript, `wrapper.js` is the package entry point and the public API. `package.json`
 exports only the package root (and `package.json`), so package-subpath loading of `index.js` is
 blocked. Directly loading the native `index.js` by file path still bypasses the safe handler

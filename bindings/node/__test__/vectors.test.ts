@@ -62,6 +62,26 @@ describe("golden vectors", () => {
     }
   });
 
+  test("provider_credential_claims_v1", () => {
+    for (const vector of VECTORS.provider_credential_claims_v1) {
+      const output = DidSdk.providerCredentialClaimsV1Bytes(
+        vector.input.profile,
+        vector.input.claims
+      );
+      expect(output.toString("utf8")).toBe(vector.expected_bytes_utf8);
+    }
+  });
+
+  test("anchor_host_evidence_v1", () => {
+    for (const vector of VECTORS.anchor_host_evidence_v1) {
+      const output = DidSdk.anchorHostEvidenceV1Bytes(
+        vector.input.profile,
+        vector.input.claims
+      );
+      expect(output.toString("utf8")).toBe(vector.expected_bytes_utf8);
+    }
+  });
+
   test("vp_sd_v1", () => {
     for (const vector of VECTORS.vp_sd_v1) {
       const input = vector.input;

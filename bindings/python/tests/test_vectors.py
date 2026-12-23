@@ -47,6 +47,24 @@ def test_gateway_access_v1_bytes():
         assert out.decode() == case["expected_bytes_utf8"]
 
 
+def test_provider_credential_claims_v1_bytes():
+    for case in VECTORS["provider_credential_claims_v1"]:
+        data = case["input"]
+        out = DidSdk.provider_credential_claims_v1_bytes(
+            data["profile"], data["claims"]
+        )
+        assert out.decode() == case["expected_bytes_utf8"]
+
+
+def test_anchor_host_evidence_v1_bytes():
+    for case in VECTORS["anchor_host_evidence_v1"]:
+        data = case["input"]
+        out = DidSdk.anchor_host_evidence_v1_bytes(
+            data["profile"], data["claims"]
+        )
+        assert out.decode() == case["expected_bytes_utf8"]
+
+
 def test_vp_sd_v1_bytes():
     for case in VECTORS["vp_sd_v1"]:
         data = case["input"]

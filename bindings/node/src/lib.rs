@@ -773,6 +773,29 @@ impl DidSdk {
         )
     }
 
+    #[napi(js_name = "providerCredentialClaimsV1Bytes")]
+    pub fn provider_credential_claims_v1_bytes(
+        profile: String,
+        claims: serde_json::Value,
+    ) -> napi::Result<Buffer> {
+        did_sdk::provider::claims_signing_input(&profile, &claims)
+            .map(Buffer::from)
+            .map_err(|error| napi::Error::from_reason(format!("InvalidArgument: {error}")))
+    }
+
+    #[napi(js_name = "anchorHostEvidenceV1Bytes")]
+    pub fn anchor_host_evidence_v1_bytes(
+        profile: String,
+        claims: serde_json::Value,
+    ) -> napi::Result<Buffer> {
+        let claims: did_sdk::AnchorHostEvidenceClaims = serde_json::from_value(claims)
+            .map_err(|error| napi::Error::from_reason(format!("InvalidArgument: {error}")))?;
+        claims
+            .signing_input(&profile)
+            .map(Buffer::from)
+            .map_err(|error| napi::Error::from_reason(format!("InvalidArgument: {error}")))
+    }
+
     #[napi(js_name = "operatorRotationV1Bytes")]
     pub fn operator_rotation_v1_bytes(
         participant_id: u32,
