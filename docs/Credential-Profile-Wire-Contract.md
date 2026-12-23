@@ -247,7 +247,9 @@ Domain for DomainControl); Address profiles require a valid `subject_host`, Doma
 it. `verify_hosted_anchor_claim` verifies the profile, subject rules, Host proof and type-level
 claim; the caller first verifies G8 and then issuer authority, Host-key currentness and the
 subject Address's active PrincipalHostBinding. The historical `verify_anchor_type_claim` remains
-for hostless legacy records; new current acceptance MUST use `verify_hosted_anchor_claim`.
+for hostless legacy records; when `record.profile` is present it automatically runs the same Host
+evidence checks and fails closed. New current acceptance MUST still use
+`verify_hosted_anchor_claim`.
 Chain-owner/Gateway must adopt the new `AnchorRecord` fields before they can produce current
 profile records.
 

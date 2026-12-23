@@ -58,6 +58,9 @@ pub enum AnchorClaimError {
     /// The supplied HostIdentityAnchor claim could not be validated.
     #[error("invalid HostIdentityAnchor anchor claim: {0}")]
     InvalidHostIdentityAnchor(String),
+    /// A profile-bearing AnchorRecord failed Host/profile evidence verification.
+    #[error("invalid Anchor host evidence: {0}")]
+    HostEvidence(String),
 }
 
 /// Evidence required to rebuild one type-level Anchor claim.
@@ -179,8 +182,20 @@ pub fn payload_hash(preimage: &[u8]) -> String {
 ///
 /// The caller must have already verified the record's G8 envelope and lifecycle. This function
 /// checks the record type, rebuilds the type-specific payload hash, and (for DomainControl)
-/// checks the supplied DNS TXT evidence.
+/// checks the supplied DNS TXT evidence. When `record.profile` is present, it also enforces the
+/// exact registered host-grounded profile, issuer Host proof, subjectHost rule and record subject.
 pub fn verify_anchor_type_claim(
+    record: &AnchorRecord,
+    context: &AnchorClaimContext<'_>,
+) -> Result<(), AnchorClaimError> {
+    if record.profile.is_some() {
+        crate::anchor_host::verify_host_evidence_only(record, context)
+            .map_err(|error| AnchorClaimError::HostEvidence(error.to_string()))?;
+    }
+    verify_anchor_type_claim_only(record, context)
+}
+
+pub(crate) fn verify_anchor_type_claim_only(
     record: &AnchorRecord,
     context: &AnchorClaimContext<'_>,
 ) -> Result<(), AnchorClaimError> {

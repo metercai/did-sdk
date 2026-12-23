@@ -10,7 +10,7 @@ use thiserror::Error;
 use crate::anchor::{AnchorRecord, AnchorSubject, AnchorType};
 use crate::anchor_claim::{
     AnchorClaimContext, AnchorClaimError, canonical_domain, canonical_email,
-    verify_anchor_type_claim,
+    verify_anchor_type_claim_only,
 };
 use crate::host::HostRef;
 use crate::host::identity::validate_host_id_shape;
@@ -154,13 +154,13 @@ impl AnchorHostEvidenceClaims {
     }
 }
 
-/// Verify one host-grounded core Anchor claim (type-level claim plus Host evidence).
+/// Verify the Host evidence of one host-grounded core Anchor record.
 ///
 /// The caller must already verify the chain-owner G8 envelope and lifecycle. This function checks
-/// the exact profile, immutable evidence, issuer Host proof, profile-specific subject Host rule,
-/// record subject and type-level claim. Issuer authority role/currentness, Host-key currentness and
-/// Address HostBinding currentness remain the caller/profile verifier responsibilities.
-pub fn verify_hosted_anchor_claim(
+/// the exact profile, immutable evidence, issuer Host proof, profile-specific subject Host rule
+/// and record subject. Issuer authority role/currentness, Host-key currentness and Address
+/// HostBinding currentness remain the caller/profile verifier responsibilities.
+pub(crate) fn verify_host_evidence_only(
     record: &AnchorRecord,
     context: &AnchorClaimContext<'_>,
 ) -> Result<(), HostedAnchorClaimError> {
@@ -226,7 +226,20 @@ pub fn verify_hosted_anchor_claim(
     if proof.host_ref() != *issuer_host {
         return Err(HostedAnchorClaimError::IssuerHostMismatch);
     }
-    verify_anchor_type_claim(record, context)?;
+    Ok(())
+}
+
+/// Verify one host-grounded core Anchor claim (type-level claim plus Host evidence).
+///
+/// The caller must already verify the chain-owner G8 envelope and lifecycle. Issuer authority
+/// role/currentness, Host-key currentness and Address HostBinding currentness remain the
+/// caller/profile verifier responsibilities.
+pub fn verify_hosted_anchor_claim(
+    record: &AnchorRecord,
+    context: &AnchorClaimContext<'_>,
+) -> Result<(), HostedAnchorClaimError> {
+    verify_host_evidence_only(record, context)?;
+    verify_anchor_type_claim_only(record, context)?;
     Ok(())
 }
 
@@ -500,6 +513,30 @@ mod tests {
         assert!(matches!(
             verify_hosted_anchor_claim(&wrong_kind, &context),
             Err(HostedAnchorClaimError::Claim(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn type_claim_verifier_enforces_profile_host_evidence() {
+        let (runtime, _dir) = initialize_test_main().await;
+        let host = runtime.context();
+        let context = AnchorClaimContext::EmailBinding {
+            did: DID,
+            email: EMAIL,
+        };
+        let valid = sign_host(
+            email_record(EMAIL_BINDING_PROFILE),
+            EMAIL_BINDING_PROFILE,
+            ANCHOR_EMAIL_BINDING_ISSUE_PURPOSE,
+            &host,
+        );
+        crate::anchor_claim::verify_anchor_type_claim(&valid, &context).unwrap();
+
+        let mut missing_proof = valid;
+        missing_proof.issuer_host_proof = None;
+        assert!(matches!(
+            crate::anchor_claim::verify_anchor_type_claim(&missing_proof, &context),
+            Err(crate::anchor_claim::AnchorClaimError::HostEvidence(_))
         ));
     }
 }

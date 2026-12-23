@@ -31,7 +31,10 @@ Host-grounded core Anchor profiles (`anchor.email-binding/v1`, `anchor.key-encry
 
 `verify_anchor_type_claim` remains the historical type-level verifier for hostless records.
 Current acceptance of the three host-grounded profiles must use `verify_hosted_anchor_claim` and
-must not downgrade to the legacy function.
+must not downgrade to the legacy function. As a fail-closed guard, when `record.profile` is
+present, `verify_anchor_type_claim` automatically enforces the same registered Host/profile
+evidence before the type-level check and reports a failure as `AnchorClaimError::HostEvidence`; a
+profile-bearing record cannot bypass Host evidence through the legacy entry point.
 
 ## API
 
@@ -65,15 +68,18 @@ Preimage bytes end in a trailing newline. Email is trimmed/lowercased and must c
 - for HostIdentityAnchor, requires `record.public_payload`, verifies the embedded host proof, checks
   `record.issuer_did` and the `Host` subject, rebuilds the claim hash, and verifies update
   continuity when previous context is supplied.
+- when `record.profile` is present, requires the exact registered host-grounded profile, its
+  Host evidence and subjectHost rule before checking the type-level claim.
 
 The caller must perform envelope/G8 verification and lifecycle checks (`verify_attested_anchor`,
 `verify_anchor_active`) before relying on the result.
 
 ### Lifetime / status separation
 
-`AnchorClaimError` covers malformed evidence and claim mismatch. It intentionally does not cover
-G8 proof signatures, nonces, trust roots, revoked/expired state, or VC issuer authorization.
-Those remain in `anchor`/profile/application validators.
+`AnchorClaimError` covers malformed evidence, claim mismatch and, for profile-bearing records,
+Host-evidence failure. It intentionally does not cover G8 proof signatures, nonces, trust roots,
+revoked/expired state, or VC issuer authorization. Those remain in `anchor`/profile/application
+validators.
 
 ### DomainControl TXT evidence
 

@@ -1496,7 +1496,9 @@ verifies the exact registered profile, subjectHost rule, record subject, Host pr
 type-level claim. The caller first verifies G8 with `verify_attested_anchor`, then verifies issuer
 authority, Host-key currentness and Address HostBinding currentness. Existing hostless legacy
 records are verified by `verify_anchor_type_claim`; current acceptance of the three new profiles
-must use `verify_hosted_anchor_claim` and must not downgrade to the legacy function.
+must use `verify_hosted_anchor_claim` and must not downgrade to the legacy function. For
+profile-bearing records, `verify_anchor_type_claim` also automatically enforces the profile Host
+evidence and fails closed, so the legacy path cannot bypass it.
 
 Callers must verify VC proof and any issuer/service policy separately. A successful anchor
 verification means only that the host-supplied anchor evidence is authentic and bound to the VC;
