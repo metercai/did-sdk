@@ -1,0 +1,225 @@
+# Credential Profile Wire Contract — Initial Freeze
+
+Status: initial freeze (2026-12-23). This document is the single canonical catalogue for the
+owner-approved core Credential/Anchor profiles. It freezes:
+
+1. the exact wire profile IDs, versions and semantic descriptor of all ten core profiles;
+2. the common Host-evidence requirements for the seven profiles that are not implemented yet;
+3. the common Provider VC envelope used by the new Provider-format VCs;
+4. the default-deny extension rule.
+
+The exact profile-specific claims and authority proof schemes for the seven new profiles, the
+W3C/anchor Host-evidence encodings, their test vectors and their registration in
+`ProfileRegistry::CORE` remain to be finalized after the AuthorityDelegation v2 decision in §7.
+Until then [`PLANNED_CORE_PROFILES`](../src/profile.rs) reserves their IDs and metadata but they
+are not accepted by the registry.
+
+The source of the profile IDs and descriptors is `did_sdk::profile`; this document mirrors that
+code. A change to an ID/version or policy is a new profile version, not an edit to an existing
+one.
+
+## 1. Frozen core profile catalogue
+
+`format` is AnchorClaim, W3cVc or ProviderVc. `subjectHost` values are:
+
+- **Required** — the signed claims carry a `subject_host`. For a Host subject it is the same Host
+  (the claims record `subject_host`, `host_id` and the Host execution proof's HostID must agree).
+- **BoundByHostBinding** — the signed claims carry a `subject_host`, and it must match the Host
+  named by the subject's active PrincipalHostBinding.
+- **AnyActiveHostBinding** — no fixed `subject_host`; the subject is a Service/Participant/
+  authority-defined HostedPrincipal and verification requires at least one active
+  PrincipalHostBinding for it. The Host executing the specific action is proven by that action's
+  Host proof.
+- **Forbidden** — no `subject_host`; the subject is a Resource.
+
+| Profile ID (exact) | Semantic kind | Category / format | Subject | Issuer authority | subjectHost | In CORE now |
+|---|---|---|---|---|---|---|
+| `host.key-binding/v1` | HostKeyBinding | VC / ProviderVc | Host | HostSelf | Required | yes |
+| `host.principal-binding/v1` | PrincipalHostBinding | VC / ProviderVc | HostedPrincipal | PrincipalAuthority | BoundByHostBinding | yes |
+| `host.identity-anchor/v1` | HostIdentityAnchor | Anchor / AnchorClaim | Host | HostSelf | Required | yes |
+| `anchor.email-binding/v1` | EmailBinding | Anchor / AnchorClaim | Address | GatewayService | BoundByHostBinding | no |
+| `anchor.key-encryption/v1` | KeyEncryption | Anchor / AnchorClaim | Address | GatewayService | BoundByHostBinding | no |
+| `anchor.domain-control/v1` | DomainControl | Anchor / AnchorClaim | Resource | GatewayService | Forbidden | no |
+| `credential.email-binding-vc/v1` | EmailBindingVc | VC / W3cVc | Address | GatewayService | BoundByHostBinding | no |
+| `credential.host-license/v1` | HostLicense | VC / ProviderVc | Host | AdvancedService | Required | no |
+| `credential.service-identity-binding/v1` | ServiceIdentityBinding | VC / ProviderVc | Service | ChainOwnerAuthority | AnyActiveHostBinding | no |
+| `credential.authority-delegation/v2` | AuthorityDelegation | VC / ProviderVc | HostedPrincipal | ChainOwnerGovernance | AnyActiveHostBinding | no |
+
+The namespaces are part of the frozen IDs: `host.*` for the already-implemented Host profiles,
+`anchor.*` for chain-owner Anchor claims, `credential.*` for VCs. There is no alias lookup; a
+lookup is exact including the version suffix. Unknown profiles and unregistered planned profiles
+are rejected by every verifier.
+
+## 2. Host evidence for every new profile
+
+The seven profiles that are not implemented yet MUST carry all of the following in their signed
+content. A record that only has an unsigned `issuer_host` field, only a legacy hostless
+signature, or a hostless assertion is not this profile and is rejected.
+
+1. **issuerHost** — a `HostRef` `{host_id, host_did, host_key_binding_hash, generation}` in the
+   signed claims. The stable HostID is the identity; the HostDID/generation/hash are the execution
+   key evidence.
+2. **Host execution proof** — a `HostExecutionProof` produced by that issuer Host with:
+   - `profile` = `host.execution-proof/v1`;
+   - `purpose` = `<exact profile>.issue`;
+   - `payload_hash` = `blake2b:` + BLAKE2b-256 of the exact profile signing input specified in
+     §3 or the corresponding W3C/anchor section;
+   - `host_id`/`host_did`/`host_key_binding_hash`/`generation` equal to the signed `issuer_host`;
+   - signature verified by the HostDID and the Host key currentness checked by the caller's
+     profile/authority validator.
+3. **Authority proof** — the profile's authority proof, separate from the Host proof. It signs the
+   same complete profile signing input and therefore covers issuerHost and, when present,
+   `subject_host`. The authority is never inferred from the Host proof. The issuer authority,
+   role, registry and HostBinding checks remain profile-owned; there is no issuer allowlist.
+4. **subjectHost** — required, bound, any-active or forbidden exactly as the catalogue says. It
+   is a stable HostID and never a HostDID. HostDID belongs only in Host references/proofs.
+
+The issuer authority and the Host proof are independently verified. A valid Host proof does not
+make an unauthorized authority valid, and a valid authority signature does not excuse a missing or
+stale Host proof.
+
+## 3. Common Provider VC envelope
+
+The new Provider-format VCs (`credential.host-license/v1`,
+`credential.service-identity-binding/v1` and `credential.authority-delegation/v2`) use this
+envelope. The already frozen `host.key-binding/v1` and `host.principal-binding/v1` keep their
+implemented v1 wire forms; they are not rewritten by this document.
+
+```json
+{
+  "profile": "<exact profile ID/version>",
+  "claims": { "...": "profile-specific fields, including issuer_host" },
+  "authority_proof": { "scheme": "<profile-defined>", "data": { "...": "profile-defined" } },
+  "issuer_host_proof": { "...": "HostExecutionProof" }
+}
+```
+
+- `profile` MUST equal the exact profile selected by the verifier.
+- `claims` is a JSON object containing the profile-specific claims, the signed `issuer_host`
+  HostRef, `subject_host` when the profile's policy requires it, the profile's authority/subject
+  fields, and all profile lifecycle fields. Unknown fields are rejected, not ignored.
+- `authority_proof` is a typed `{scheme, data}` object. The scheme fixes the signature algorithm
+  and key decoding; data MUST include the signer reference and the signature. The signer MUST be
+  the authority named by the signed claims. The scheme algorithm/signer rules are frozen with the
+  profile's claims; the provider verifier owns authority role/currentness lookup.
+- `issuer_host_proof` is the HostExecutionProof of §2.
+
+The exact signed bytes for both `authority_proof` and `issuer_host_proof` are:
+
+```text
+ProviderCredentialClaims-v1
+<exact profile ID/version>
+<canonical_json(claims)>
+```
+
+The domain line, profile line and canonical claims each end with a single LF. The trailing LF after
+the canonical JSON is part of the signed bytes. `canonical_json` is the deterministic canonical
+JSON already used by did-sdk's keyvault core (sorted object keys, no insignificant whitespace,
+standard JSON string/number encoding, unsigned integers for all numeric fields, no floats). The
+proof object fields are not in the signed input. `issuer_host_proof.payload_hash` is
+`blake2b:` + lowercase hex of BLAKE2b-256 over exactly these bytes, and its `purpose` is
+`<profile>.issue`.
+
+No claim may be added outside this signed input. Fields in `authority_proof.data` or in
+`issuer_host_proof` that alter the meaning of the credential are not signed by the authority
+proof; only the registered proof scheme and the signed claims may be consulted.
+
+## 4. W3C and Anchor Host evidence
+
+`credential.email-binding-vc/v1` is a W3C VC. Its unsigned body MUST add the exact profile ID,
+the `issuer_host` HostRef and, per the catalogue, the `subject_host` HostID; the issuer `proof`
+and a separate Host execution proof both cover the body that includes those fields. The exact
+JSON field placement and the existing W3C signing-input extension are frozen with the profile's
+own section before this profile is registered.
+
+The three Anchor profiles keep their type-level claims in chain-owner, but every new record MUST
+include the profile ID, `issuer_host`, the Host execution proof and (where required)
+`subject_host` in the signed, G8-attested record. The host proof signs the profile signing input
+that covers the complete type-level claim and host evidence; G8 covers the whole stored record.
+The exact anchor field order, G8 envelope extension and claim payload are frozen with the anchor
+profiles before registration. Old hostless anchor records are not this profile; they are not
+silently upgraded.
+
+## 5. Extension rule
+
+The core registry accepts only the ten exact profiles above once each is registered. Extension or
+authority-defined profiles are rejected by default. Accepting an extension requires an explicit
+registered descriptor with its exact ID/version, authority, format, subjectHost policy and
+verifier; no "unknown type" or "registered in chain-owner" fallback is acceptance. Retired
+profiles (including generic host-profile VCs, SD/selective VCs, IssuedVc, VP/selective-disclosure,
+SelfAssertedCredential and Custom/unknown anchors) are not accepted by the new host-grounded
+profiles.
+
+## 6. Registry behavior before implementation
+
+`ProfileRegistry::CORE` currently contains only the three implemented Host profiles. The other
+seven entries in `PLANNED_CORE_PROFILES` reserve IDs and metadata but are deliberately invisible
+to `lookup`, `for_kind` and `matches`. Implementing a profile means adding its claims, signing
+input, authority/host verifier, vectors and descriptor to `CORE` together; reserving the ID is not
+acceptance and must not be treated as one.
+
+## 7. Open decision — AuthorityDelegation v2 merge
+
+Two incompatible `PlatformAuthorityDelegation-v1` formats exist:
+
+- chain-owner: `version`, `authority` (root governance signer), `operator` (delegated operator
+  SS58), `service_kind`, `scope_id`, `signature`; no intrinsic validity, active state is the
+  service authority record;
+- Advanced: `version`, `delegation_id`, `signed_by` (root signer), `authority` (delegated
+  authority SS58), `service_id`, `valid_from`, `valid_until`, `epoch`, `signature`; validity and
+  epoch are part of the credential.
+
+`authority` therefore means the issuer in one format and the delegate in the other. The final
+design also describes the AuthorityDelegation subject as a HostedPrincipal with an active
+HostBinding, while both legacy formats delegate an SS58 role/operator key and do not require that
+key to be a PrincipalHostBinding subject. A pure format merge and a stable-participant upgrade
+have different issuance and verification semantics.
+
+This decision is required before the v2 fields and verifier are frozen.
+
+**Problem.** Which delegate identity and lifetime/revocation shape does v2 expose while merging
+the two v1 formats?
+
+**Impact.** All AuthorityDelegation issuance/verification, the HostLicense issuer chain, root/
+governance authority validation, Advanced/chain-owner interoperability, required claims, and
+whether legacy operator delegations can be represented.
+
+**Options.**
+
+- **A — pure format merge with an explicit mode.** Freeze `issuer` = root/governance SS58,
+  `delegate` = the legacy operator/authority SS58 (an authority-defined HostedPrincipal kind
+  `operator`), and a `delegation_mode` of `platform_record` or `validity`. `platform_record`
+  requires `service_kind`/`scope_id`; `validity` requires `delegation_id`/`service_id` and
+  `valid_from`/`valid_until`/`epoch`. The existing active-record and validity/epoch revocation
+  rules are preserved; no new PrincipalHostBinding requirement is placed on the delegate beyond
+  the authority's current rules.
+- **B — stable participant upgrade.** Same issuer/revocation rules, but v2 requires
+  `delegate_participant_id` as the HostedPrincipal subject, verifies that it maps to the delegate
+  SS58, and requires an active PrincipalHostBinding. This aligns v2 with the final design's
+  stable-Principal surface but changes issuance/validation requirements and how legacy
+  delegations are represented.
+- **C — keep two profiles.** Keep both v1 formats and do not merge; this contradicts the approved
+  single AuthorityDelegation core profile and leaves HostLicense with two issuer-chain formats.
+
+**Trade-off.** A preserves authority/revocation semantics exactly and is the lowest-risk merge; it
+does not yet expose a stable participant ID for the delegate. B gives the cleaner long-term
+Principal/HostBinding model while creating a semantic upgrade that is not part of a pure format
+merge. C avoids the decision but does not meet the approved core-profile merge.
+
+**Recommendation.** A for v2 now (pure format merge, explicit mode, no semantic change), with B
+as a later v3 only after the participant↔operator registry mapping and HostBinding requirements
+are explicitly approved. The v2 profile ID/version stays reserved and unregistered until this is
+settled.
+
+## 8. Remaining work to complete the freeze
+
+- Resolve §7, then write the exact claims and authority-proof schemes for HostLicense,
+  ServiceIdentityBinding and AuthorityDelegation v2, including the HostLicense issuer chain over
+  the new Provider VCs.
+- Write the exact W3C EmailBindingVC body/signing-input extension and the exact Anchor record/G8
+  extension for EmailBinding, KeyEncryption and DomainControl.
+- Add deterministic test vectors for each profile (including issuerHost, Host proof purpose/hash,
+  subjectHost and authority proof), register each profile only with its implementation, and add
+  negative vectors for hostless, wrong-profile, wrong-authority and stale-Host-key cases.
+- Keep `ProfileRegistry::CORE` as the only acceptance set; do not publish/tag/version-bump before
+  final release approval.

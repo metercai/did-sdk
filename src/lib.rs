@@ -45,8 +45,10 @@ pub use config::{
 pub use error::DidSdkError;
 pub use host_id::{canonical_host_home, derive_host_self_id, machine_fingerprint};
 pub use profile::{
-    CredentialFormat, CredentialIssuerAuthority, CredentialKind, CredentialProfile,
-    CredentialProfileKind, CredentialSubjectKind, ProfileRegistry, SubjectHostPolicy,
+    AUTHORITY_DELEGATION_PROFILE, CredentialFormat, CredentialIssuerAuthority, CredentialKind,
+    CredentialProfile, CredentialProfileKind, CredentialSubjectKind, DOMAIN_CONTROL_PROFILE,
+    EMAIL_BINDING_PROFILE, EMAIL_BINDING_VC_PROFILE, HOST_LICENSE_PROFILE, KEY_ENCRYPTION_PROFILE,
+    PLANNED_CORE_PROFILES, ProfileRegistry, SERVICE_IDENTITY_BINDING_PROFILE, SubjectHostPolicy,
 };
 pub use resolver::DidResolver;
 pub use self_identity::{

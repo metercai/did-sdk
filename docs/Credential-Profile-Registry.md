@@ -8,6 +8,11 @@ statically registers only profiles whose host-aware wire form and verification a
 Registration is by the exact on-wire profile string, including its version. Unknown and
 unregistered profiles are not accepted by a registered-profile verifier.
 
+The IDs, versions and descriptors of all ten core profiles are frozen in
+[Credential Profile Wire Contract — Initial Freeze](Credential-Profile-Wire-Contract.md). The
+seven not yet implemented are exposed as `PLANNED_CORE_PROFILES` for metadata and cross-repo ID
+reuse; that catalogue is not an acceptance list.
+
 ## Currently registered
 
 | Core profile | Exact profile string | Representation | Subject | Issuer authority | subjectHost |
@@ -16,17 +21,17 @@ unregistered profiles are not accepted by a registered-profile verifier.
 | PrincipalHostBinding | `host.principal-binding/v1` | Provider VC | HostedPrincipal | Principal authority | BoundByHostBinding |
 | HostIdentityAnchor | `host.identity-anchor/v1` | Anchor claim | Host | Host self | Required |
 
-Other owner-approved core profiles are not registered yet:
+Other owner-approved core profiles are reserved but not registered yet:
 
-| Core profile | Not registered because |
-|---|---|
-| EmailBinding | Anchor wire format lacks the required issuerHost/Host proof |
-| KeyEncryption | same |
-| DomainControl | same |
-| EmailBindingVC | VC wire format lacks host evidence/profile version |
-| HostLicense | host evidence/issuer-chain upgrade is pending |
-| ServiceIdentityBinding | the SelfIdentityBinding-v1 rename/host-aware upgrade is pending |
-| AuthorityDelegation | the two legacy PlatformAuthorityDelegation-v1 formats have not been merged into v2 |
+| Core profile | Reserved exact profile string | Not registered because |
+|---|---|---|
+| EmailBinding | `anchor.email-binding/v1` | Anchors still need the issuerHost/Host proof wire extension |
+| KeyEncryption | `anchor.key-encryption/v1` | same |
+| DomainControl | `anchor.domain-control/v1` | same |
+| EmailBindingVC | `credential.email-binding-vc/v1` | W3C body/signing-input host extension is not frozen yet |
+| HostLicense | `credential.host-license/v1` | host evidence and the new issuer-chain profile are pending |
+| ServiceIdentityBinding | `credential.service-identity-binding/v1` | the SelfIdentityBinding-v1 rename/host-aware upgrade is pending |
+| AuthorityDelegation | `credential.authority-delegation/v2` | the two legacy PlatformAuthorityDelegation-v1 formats await the merge decision |
 
 Extension profiles (`IssuedVc`, generic host-profile VC, SD/selective VC, self-asserted/VP forms)
 are not part of the core registry. They require a separate explicit profile/authority/version
@@ -41,6 +46,8 @@ opt-in and are not accepted by default.
 - `ProfileRegistry::CORE.matches(profile, kind)` — exact registration plus semantic-kind check.
 - `CredentialProfile` — registered descriptor fields: `profile`, `kind`, `credential_kind`,
   `format`, `subject`, `issuer_authority`, `subject_host`.
+- `PLANNED_CORE_PROFILES` — the seven frozen descriptors that are not accepted yet. Its entries
+  are metadata only; they are not lookup-able through `ProfileRegistry::CORE`.
 
 The semantic `CredentialProfileKind`, `CredentialKind`, `CredentialFormat`,
 `CredentialSubjectKind`, `CredentialIssuerAuthority`, and `SubjectHostPolicy` enums describe the
@@ -60,6 +67,8 @@ unknown profile strings still fail with the existing unsupported-profile errors.
 
 ## Pending
 
+- Resolve the AuthorityDelegation v2 merge decision, then finish the exact claims/proof schemes
+  and Host-evidence encodings for the remaining seven profiles.
 - Register the remaining seven core profiles after their host-aware wire formats and issuerHost/
   Host-proof requirements are implemented.
 - Define the explicit extension-profile registration/acceptance path.

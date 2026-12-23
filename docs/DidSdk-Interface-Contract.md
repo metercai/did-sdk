@@ -410,6 +410,7 @@ compatibility shims for the following surfaces:
 | `PreloadedChainOwnerTrust` | Trusted verifier built from a built-in domain; Anchor/VC-anchor/currentness verification wrappers use only those compiled roots. |
 | `AnchorVerificationError` | Stable error enum for proof, nonce, signer, anchor-id, lifecycle, VC-binding, credential and trust-store failures. |
 | `ProfileRegistry` | Static owner-approved core profile catalog. `ProfileRegistry::CORE.profiles()`, `lookup(profile)`, `for_kind(kind)`, `matches(profile, kind)`. Only profiles with implemented host-aware wire forms are registered. |
+| `PLANNED_CORE_PROFILES` | Frozen metadata for the seven core profiles not yet implemented. It reserves exact IDs/versions and policies but is not accepted by `ProfileRegistry::CORE`. |
 | `CredentialProfile` | Registered profile descriptor: exact `profile` string, `kind`, `credential_kind`, `format`, `subject`, `issuer_authority`, `subject_host`. |
 | `CredentialProfileKind` | Core semantic profile identifiers: `HostKeyBinding`, `PrincipalHostBinding`, `EmailBinding`, `KeyEncryption`, `DomainControl`, `HostIdentityAnchor`, `EmailBindingVc`, `HostLicense`, `ServiceIdentityBinding`, `AuthorityDelegation`. A variant does not imply registration. |
 | `CredentialKind` / `CredentialFormat` / `CredentialSubjectKind` / `CredentialIssuerAuthority` / `SubjectHostPolicy` | Profile metadata enums used by registered descriptors; see §6.6. |
@@ -1538,8 +1539,11 @@ profiles. It currently registers exactly three host-aware profiles:
 Profiles are registered by exact on-wire profile/version string. `lookup`, `for_kind` and
 `matches` reject unregistered, wrong-version and wrong-kind profile strings. HostKeyBinding,
 PrincipalHostBinding and HostIdentityAnchor verification now check their profile through this
-registry. The remaining core profiles and all extension profiles are not registered; see
-`Credential-Profile-Registry.md` for the catalog and pending host-aware wire work.
+registry. The IDs/versions and metadata of all ten core profiles are frozen in
+`Credential-Profile-Wire-Contract.md` and `PLANNED_CORE_PROFILES`; the remaining seven profiles
+and all extension profiles are not registered. The AuthorityDelegation v2 merge still needs the
+explicit decision tracked in that wire contract. See `Credential-Profile-Registry.md` for the
+catalog and pending host-aware wire work.
 
 ### 6.7 Actor context
 

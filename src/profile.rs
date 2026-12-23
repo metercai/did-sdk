@@ -5,14 +5,30 @@
 //! therefore be recognized by verifiers. Profiles are registered by their exact wire profile
 //! string (including version); unknown profiles are not accepted.
 //!
-//! The registry currently contains the three Host profiles whose host-aware wire forms are
-//! implemented: [`ProfileRegistry::CORE`]. The remaining core profiles are added only when their
-//! issuerHost/host-proof wire formats are implemented. Extension profiles need separate explicit
-//! registration and are not accepted by the core registry.
+//! All ten owner-approved core profile IDs/versions are reserved here. The three Host profiles
+//! whose host-aware wire forms are implemented are accepted by [`ProfileRegistry::CORE`]; the
+//! other seven are described by [`PLANNED_CORE_PROFILES`] for metadata and ID reuse and are not
+//! accepted until their issuerHost/host-proof wire formats are implemented. Extension profiles
+//! need separate explicit registration and are not accepted by the core registry.
 
 use crate::host::{
     HOST_IDENTITY_ANCHOR_PROFILE, HOST_KEY_BINDING_PROFILE, HOST_PRINCIPAL_BINDING_PROFILE,
 };
+
+/// Frozen wire profile for EmailBinding Anchor claims.
+pub const EMAIL_BINDING_PROFILE: &str = "anchor.email-binding/v1";
+/// Frozen wire profile for KeyEncryption Anchor claims.
+pub const KEY_ENCRYPTION_PROFILE: &str = "anchor.key-encryption/v1";
+/// Frozen wire profile for DomainControl Anchor claims.
+pub const DOMAIN_CONTROL_PROFILE: &str = "anchor.domain-control/v1";
+/// Frozen wire profile for EmailBindingVC.
+pub const EMAIL_BINDING_VC_PROFILE: &str = "credential.email-binding-vc/v1";
+/// Frozen wire profile for HostLicense.
+pub const HOST_LICENSE_PROFILE: &str = "credential.host-license/v1";
+/// Frozen wire profile for ServiceIdentityBinding.
+pub const SERVICE_IDENTITY_BINDING_PROFILE: &str = "credential.service-identity-binding/v1";
+/// Frozen wire profile for the merged AuthorityDelegation v2.
+pub const AUTHORITY_DELEGATION_PROFILE: &str = "credential.authority-delegation/v2";
 
 /// Broad credential category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -109,7 +125,7 @@ pub enum CredentialProfileKind {
     AuthorityDelegation,
 }
 
-/// Metadata for one implemented credential profile.
+/// Metadata for one owner-approved core credential profile, implemented or planned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CredentialProfile {
     /// Exact registered profile string, including version.
@@ -158,6 +174,77 @@ static CORE_PROFILES: [CredentialProfile; 3] = [
     },
 ];
 
+/// Metadata for the seven frozen core profiles that are not accepted yet.
+///
+/// These entries reserve the profile ID/version, authority, format and subjectHost policy. They
+/// are deliberately not part of [`ProfileRegistry::CORE`]: verifiers must reject them until their
+/// wire codecs and host evidence checks are implemented and registered.
+pub static PLANNED_CORE_PROFILES: [CredentialProfile; 7] = [
+    CredentialProfile {
+        profile: EMAIL_BINDING_PROFILE,
+        kind: CredentialProfileKind::EmailBinding,
+        credential_kind: CredentialKind::Anchor,
+        format: CredentialFormat::AnchorClaim,
+        subject: CredentialSubjectKind::Address,
+        issuer_authority: CredentialIssuerAuthority::GatewayService,
+        subject_host: SubjectHostPolicy::BoundByHostBinding,
+    },
+    CredentialProfile {
+        profile: KEY_ENCRYPTION_PROFILE,
+        kind: CredentialProfileKind::KeyEncryption,
+        credential_kind: CredentialKind::Anchor,
+        format: CredentialFormat::AnchorClaim,
+        subject: CredentialSubjectKind::Address,
+        issuer_authority: CredentialIssuerAuthority::GatewayService,
+        subject_host: SubjectHostPolicy::BoundByHostBinding,
+    },
+    CredentialProfile {
+        profile: DOMAIN_CONTROL_PROFILE,
+        kind: CredentialProfileKind::DomainControl,
+        credential_kind: CredentialKind::Anchor,
+        format: CredentialFormat::AnchorClaim,
+        subject: CredentialSubjectKind::Resource,
+        issuer_authority: CredentialIssuerAuthority::GatewayService,
+        subject_host: SubjectHostPolicy::Forbidden,
+    },
+    CredentialProfile {
+        profile: EMAIL_BINDING_VC_PROFILE,
+        kind: CredentialProfileKind::EmailBindingVc,
+        credential_kind: CredentialKind::Vc,
+        format: CredentialFormat::W3cVc,
+        subject: CredentialSubjectKind::Address,
+        issuer_authority: CredentialIssuerAuthority::GatewayService,
+        subject_host: SubjectHostPolicy::BoundByHostBinding,
+    },
+    CredentialProfile {
+        profile: HOST_LICENSE_PROFILE,
+        kind: CredentialProfileKind::HostLicense,
+        credential_kind: CredentialKind::Vc,
+        format: CredentialFormat::ProviderVc,
+        subject: CredentialSubjectKind::Host,
+        issuer_authority: CredentialIssuerAuthority::AdvancedService,
+        subject_host: SubjectHostPolicy::Required,
+    },
+    CredentialProfile {
+        profile: SERVICE_IDENTITY_BINDING_PROFILE,
+        kind: CredentialProfileKind::ServiceIdentityBinding,
+        credential_kind: CredentialKind::Vc,
+        format: CredentialFormat::ProviderVc,
+        subject: CredentialSubjectKind::Service,
+        issuer_authority: CredentialIssuerAuthority::ChainOwnerAuthority,
+        subject_host: SubjectHostPolicy::AnyActiveHostBinding,
+    },
+    CredentialProfile {
+        profile: AUTHORITY_DELEGATION_PROFILE,
+        kind: CredentialProfileKind::AuthorityDelegation,
+        credential_kind: CredentialKind::Vc,
+        format: CredentialFormat::ProviderVc,
+        subject: CredentialSubjectKind::HostedPrincipal,
+        issuer_authority: CredentialIssuerAuthority::ChainOwnerGovernance,
+        subject_host: SubjectHostPolicy::AnyActiveHostBinding,
+    },
+];
+
 /// Statically registered credential profiles.
 #[derive(Debug, Clone, Copy)]
 pub struct ProfileRegistry {
@@ -200,6 +287,7 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn core_registry_contains_only_the_implemented_host_profiles() {
@@ -258,5 +346,127 @@ mod tests {
                 .for_kind(CredentialProfileKind::EmailBinding)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn frozen_profile_catalog_has_ten_unique_profiles_and_descriptors() {
+        let mut profiles = Vec::new();
+        let mut ids = HashSet::new();
+        let mut kinds = HashSet::new();
+
+        for entry in ProfileRegistry::CORE
+            .profiles()
+            .iter()
+            .chain(PLANNED_CORE_PROFILES.iter())
+        {
+            assert!(
+                ids.insert(entry.profile),
+                "duplicate profile {}",
+                entry.profile
+            );
+            assert!(kinds.insert(entry.kind), "duplicate kind {:?}", entry.kind);
+            profiles.push(entry);
+        }
+
+        assert_eq!(profiles.len(), 10);
+        assert_eq!(ProfileRegistry::CORE.profiles().len(), 3);
+        assert_eq!(PLANNED_CORE_PROFILES.len(), 7);
+
+        let expected_kinds = [
+            CredentialProfileKind::HostKeyBinding,
+            CredentialProfileKind::PrincipalHostBinding,
+            CredentialProfileKind::EmailBinding,
+            CredentialProfileKind::KeyEncryption,
+            CredentialProfileKind::DomainControl,
+            CredentialProfileKind::HostIdentityAnchor,
+            CredentialProfileKind::EmailBindingVc,
+            CredentialProfileKind::HostLicense,
+            CredentialProfileKind::ServiceIdentityBinding,
+            CredentialProfileKind::AuthorityDelegation,
+        ];
+        for kind in expected_kinds {
+            assert!(kinds.contains(&kind), "missing kind {kind:?}");
+        }
+    }
+
+    #[test]
+    fn planned_profiles_are_not_accepted_yet_and_match_the_approved_metadata() {
+        for entry in &PLANNED_CORE_PROFILES {
+            assert!(ProfileRegistry::CORE.lookup(entry.profile).is_none());
+            assert!(ProfileRegistry::CORE.for_kind(entry.kind).is_none());
+        }
+
+        let email = planned(CredentialProfileKind::EmailBinding);
+        assert_eq!(email.profile, EMAIL_BINDING_PROFILE);
+        assert_eq!(email.credential_kind, CredentialKind::Anchor);
+        assert_eq!(email.format, CredentialFormat::AnchorClaim);
+        assert_eq!(email.subject, CredentialSubjectKind::Address);
+        assert_eq!(
+            email.issuer_authority,
+            CredentialIssuerAuthority::GatewayService
+        );
+        assert_eq!(email.subject_host, SubjectHostPolicy::BoundByHostBinding);
+
+        let key_encryption = planned(CredentialProfileKind::KeyEncryption);
+        assert_eq!(key_encryption.profile, KEY_ENCRYPTION_PROFILE);
+        assert_eq!(key_encryption.subject, CredentialSubjectKind::Address);
+        assert_eq!(
+            key_encryption.subject_host,
+            SubjectHostPolicy::BoundByHostBinding
+        );
+
+        let domain = planned(CredentialProfileKind::DomainControl);
+        assert_eq!(domain.profile, DOMAIN_CONTROL_PROFILE);
+        assert_eq!(domain.subject, CredentialSubjectKind::Resource);
+        assert_eq!(domain.subject_host, SubjectHostPolicy::Forbidden);
+
+        let email_vc = planned(CredentialProfileKind::EmailBindingVc);
+        assert_eq!(email_vc.profile, EMAIL_BINDING_VC_PROFILE);
+        assert_eq!(email_vc.format, CredentialFormat::W3cVc);
+        assert_eq!(email_vc.subject, CredentialSubjectKind::Address);
+        assert_eq!(email_vc.subject_host, SubjectHostPolicy::BoundByHostBinding);
+
+        let host_license = planned(CredentialProfileKind::HostLicense);
+        assert_eq!(host_license.profile, HOST_LICENSE_PROFILE);
+        assert_eq!(host_license.format, CredentialFormat::ProviderVc);
+        assert_eq!(host_license.subject, CredentialSubjectKind::Host);
+        assert_eq!(
+            host_license.issuer_authority,
+            CredentialIssuerAuthority::AdvancedService
+        );
+        assert_eq!(host_license.subject_host, SubjectHostPolicy::Required);
+
+        let service = planned(CredentialProfileKind::ServiceIdentityBinding);
+        assert_eq!(service.profile, SERVICE_IDENTITY_BINDING_PROFILE);
+        assert_eq!(service.format, CredentialFormat::ProviderVc);
+        assert_eq!(service.subject, CredentialSubjectKind::Service);
+        assert_eq!(
+            service.issuer_authority,
+            CredentialIssuerAuthority::ChainOwnerAuthority
+        );
+        assert_eq!(
+            service.subject_host,
+            SubjectHostPolicy::AnyActiveHostBinding
+        );
+
+        let delegation = planned(CredentialProfileKind::AuthorityDelegation);
+        assert_eq!(delegation.profile, AUTHORITY_DELEGATION_PROFILE);
+        assert_eq!(delegation.format, CredentialFormat::ProviderVc);
+        assert_eq!(delegation.subject, CredentialSubjectKind::HostedPrincipal);
+        assert_eq!(
+            delegation.issuer_authority,
+            CredentialIssuerAuthority::ChainOwnerGovernance
+        );
+        assert_eq!(
+            delegation.subject_host,
+            SubjectHostPolicy::AnyActiveHostBinding
+        );
+    }
+
+    fn planned(kind: CredentialProfileKind) -> &'static CredentialProfile {
+        PLANNED_CORE_PROFILES
+            .iter()
+            .find(|entry| entry.kind == kind)
+            .expect("planned profile")
     }
 }
