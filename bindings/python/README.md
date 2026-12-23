@@ -159,3 +159,11 @@ verification = await sdk.verify_vc(issued["credential"])
 返回 `{credential, disclosures, anchor_id, anchor_payload_hash}`。issuer authority、subject Host
 的 active PrincipalHostBinding、anchor 状态与 EmailBindingVC 的 verifier 检查仍是调用方责任。
 HostLicense v1 的 HostContext 签发仍在 Rust，等待 HostLicense 产品流程确认。
+
+## ActorContext 校验
+
+`HostRuntime.verify_actor_context(actor, binding, authority_did, role_authorizer)` 以当前 live Host
+校验 ActorContext 与已签名 PrincipalHostBinding；`role_authorizer` 收到
+`{principal, role, host, binding}` 并返回 bool。`DidSdk.principal_host_binding_hash` 可计算
+ActorContext 所需的 binding hash。binding 的 authority 仅按 did:key 校验，chain-owner 的
+authority 生命周期、registry 策略与全局 Host currentness 仍需调用方检查。

@@ -48,6 +48,13 @@ class HostRuntime:
         host_acceptance: Dict[str, Any],
         signer: Callable[[bytes], Union[bytes, str]],
     ) -> Any: ...
+    def verify_actor_context(
+        self,
+        actor: Dict[str, Any],
+        binding: Optional[Dict[str, Any]],
+        authority_did: str,
+        role_authorizer: Callable[[Dict[str, Any]], bool],
+    ) -> Any: ...
     def issue_service_identity_binding(
         self,
         authority: str,
@@ -268,6 +275,8 @@ class DidSdk:
     def is_service_identity_binding_active(
         binding: Dict[str, Any], now: int
     ) -> bool: ...
+    @staticmethod
+    def principal_host_binding_hash(binding: Dict[str, Any]) -> str: ...
     @staticmethod
     def verify_principal_host_binding(
         binding: Dict[str, Any], authority_did: str

@@ -1863,7 +1863,11 @@ claims; `signInitialHostIdentityAnchor`/`sign_initial_host_identity_anchor` and
 `signHostIdentityAnchorUpdate`/`sign_host_identity_anchor_update` produce HostIdentityAnchor
 bodies. Authority-side HostBinding issuance is exposed through
 `issuePrincipalHostBinding`/`issue_principal_host_binding`; authority role/registry checks,
-authority lifecycle and chain-owner submission remain caller responsibilities.
+authority lifecycle and chain-owner submission remain caller responsibilities. ActorContext
+verification is exposed through `HostRuntime.verifyActorContext` /
+`verify_actor_context` with a live Host handle and a role callback, and
+`DidSdk.principalHostBindingHash` / `principal_host_binding_hash` returns the immutable binding
+hash used by the ActorContext reference.
 
 Anchor verification is available as signer-pinned helpers:
 

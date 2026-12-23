@@ -101,6 +101,8 @@ export declare class DidSdk {
   static verifyHostedAnchorClaim(anchor: any, context: any): void
   static verifyServiceIdentityBinding(binding: any): void
   static isServiceIdentityBindingActive(binding: any, now: bigint): boolean
+  /** Compute the immutable PrincipalHostBinding claims hash used by ActorContext. */
+  static principalHostBindingHash(binding: any): string
   /**
    * Verify a PrincipalHostBinding's structure, authority proof and both Host proofs.
    *
@@ -167,6 +169,15 @@ export declare class HostRuntime {
    * the caller's responsibility.
    */
   issuePrincipalHostBinding(issuerDid: string, claims: any, hostAcceptance: any, signer: (arg: string) => any): Promise<any>
+  /**
+   * Verify an ActorContext against this live Host and a signed PrincipalHostBinding.
+   *
+   * The supplied binding's did:key authority proof is checked against `authorityDid`;
+   * authority lifecycle/registry policy and global Host currentness remain caller duties.
+   * `roleAuthorizer` receives `{principal, role, host, binding}` and returns a boolean or
+   * `{ approved }`.
+   */
+  verifyActorContext(actor: any, binding: any | undefined | null, authorityDid: string, roleAuthorizer: (arg: any) => any): Promise<any>
   /**
    * Issue a ServiceIdentityBinding v1 as the authority Host.
    *

@@ -51,3 +51,14 @@ authorize HostBinding authority lifecycle or a Role registry by itself.
 - Global Host currentness (HostIdentityAnchor) and action-specific credentials/Anchors are caller
   duties.
 - Requiring `ActorContext` at product and authority action entry points.
+
+## Bindings
+
+Python and Node expose the same verification helper as
+`HostRuntime.verify_actor_context(actor, binding, authority_did, role_authorizer)` and
+`HostRuntime.verifyActorContext(actor, binding, authorityDid, roleAuthorizer)`. The role callback
+receives `{principal, role, host, binding}` and returns a boolean (Node also accepts
+`{approved}`). The binding authority is checked as an Ed25519 did:key; chain-owner authority
+lifecycle, registry policy and global Host currentness remain outside this helper. The bindings
+also expose `DidSdk.principal_host_binding_hash` / `principalHostBindingHash` for the ActorContext
+binding reference.

@@ -121,6 +121,11 @@ role and Host currentness policy remain the caller's responsibility.
 `EmailBindingVC` through an issuer Host handle and issuer signer callback; the installed
 request handler must approve the issuance, and an existing EmailBinding anchor is referenced
 through `credentialStatus` (no new anchor is created).
+`HostRuntime.verify_actor_context` / `verifyActorContext` verifies an ActorContext against the
+live Host and a signed PrincipalHostBinding, with a role callback; the binding authority is a
+did:key, so chain-owner authority lifecycle and Host currentness remain caller duties.
+`DidSdk.principal_host_binding_hash` / `principalHostBindingHash` supplies the immutable binding
+hash used by the ActorContext reference.
 `SelfIdentityManager`, `SelfIdentityStateStore` and Self Identity lifecycle operations are
 **Rust-only** and are not available through either binding. Custom host `KeyVault` and
 `DidResolver` injection is also a Rust-only extension subset; bindings use the built-in keystore
