@@ -1,0 +1,49 @@
+"""Python binding tests: explicit Host runtime initialization and signing."""
+
+import asyncio
+import tempfile
+
+import pytest
+
+from did_sdk import DidSdkError, HostRuntime
+
+
+def test_host_runtime_initializes_and_signs():
+    async def run():
+        host = await HostRuntime.initialize_main(
+            tempfile.mkdtemp(prefix="did-sdk-host-")
+        )
+
+        assert host.host_id.startswith("host_")
+        assert host.host_did.startswith("did:key:")
+        assert host.host_home
+        assert host.is_main is True
+
+        host_ref = host.host_ref()
+        assert host_ref["host_id"] == host.host_id
+        assert host_ref["host_did"] == host.host_did
+        assert host_ref["generation"] == 1
+
+        info = host.info()
+        assert info["host_id"] == host.host_id
+        assert info["host_did"] == host.host_did
+        assert info["is_main"] is True
+
+        assert len(host.sign_current(b"hello")) == 64
+
+        proof = host.sign_execution("test.execution", b"payload")
+        assert proof["purpose"] == "test.execution"
+        assert proof["host_id"] == host.host_id
+        assert proof["host_did"] == host.host_did
+
+    asyncio.run(run())
+
+
+def test_host_runtime_missing_home_fails():
+    async def run():
+        with pytest.raises(DidSdkError):
+            await HostRuntime.open_main(
+                tempfile.mkdtemp(prefix="missing-host-") + "/absent"
+            )
+
+    asyncio.run(run())

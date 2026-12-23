@@ -1831,6 +1831,15 @@ cross-language golden vectors: Node `DidSdk.providerCredentialClaimsV1Bytes(prof
 implementations and authenticate no Host or issuer. Host/profile issuance and verification remain
 Rust-only.
 
+The bindings expose the process Host handle with explicit lifecycle: Node
+`HostRuntime.initializeMain(hostHome)` / `HostRuntime.openMain(hostHome)` and Python
+`HostRuntime.initialize_main(host_home)` / `HostRuntime.open_main(host_home)`. The returned handle
+exposes `hostId`/`host_id`, `hostDid`/`host_did`, `hostHome`/`host_home`, `isMain`/`is_main`,
+`hostRef`/`host_ref`, `info`, `signCurrent`/`sign_current` and
+`signExecution`/`sign_execution`. Both factories return an awaitable; missing/corrupt state never
+creates a Host, and no binding constructs a Host implicitly. HostContext-consuming credential
+issuance remains Rust-only.
+
 For Node/TypeScript, `wrapper.js` is the package entry point and the public API. `package.json`
 exports only the package root (and `package.json`), so package-subpath loading of `index.js` is
 blocked. Directly loading the native `index.js` by file path still bypasses the safe handler

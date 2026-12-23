@@ -858,3 +858,101 @@ impl DidSdk {
         ))
     }
 }
+
+/// Process-level Host runtime handle. State is never created implicitly: callers must
+/// explicitly initialize a new Host home or open an existing one.
+#[napi]
+pub struct HostRuntime {
+    inner: did_sdk::host::HostRuntime,
+}
+
+#[napi]
+impl HostRuntime {
+    /// Initialize a new Host in an explicit Host home.
+    #[napi(factory)]
+    pub async fn initialize_main(host_home: String) -> napi::Result<Self> {
+        let inner = did_sdk::host::HostRuntime::initialize_main(host_home)
+            .await
+            .map_err(to_napi_err)?;
+        Ok(Self { inner })
+    }
+
+    /// Open an existing Host in an explicit Host home. Missing/corrupt state never
+    /// triggers implicit Host creation.
+    #[napi(factory)]
+    pub async fn open_main(host_home: String) -> napi::Result<Self> {
+        let inner = did_sdk::host::HostRuntime::open_main(host_home)
+            .await
+            .map_err(to_napi_err)?;
+        Ok(Self { inner })
+    }
+
+    /// Stable Host identifier.
+    #[napi(getter)]
+    pub fn host_id(&self) -> String {
+        self.inner.host_id().to_string()
+    }
+
+    /// Current HostDID.
+    #[napi(getter)]
+    pub fn host_did(&self) -> String {
+        self.inner.host_did()
+    }
+
+    /// Canonical Host home.
+    #[napi(getter)]
+    pub fn host_home(&self) -> String {
+        self.inner.host_home().display().to_string()
+    }
+
+    /// Whether this runtime is the Host main process handle.
+    #[napi(getter)]
+    pub fn is_main(&self) -> bool {
+        self.inner.is_main()
+    }
+
+    /// Current HostRef (HostID, HostDID, current HostKeyBinding hash and generation).
+    #[napi]
+    pub fn host_ref(&self) -> napi::Result<serde_json::Value> {
+        to_json(&self.inner.context().host_ref())
+    }
+
+    /// Current Host metadata.
+    #[napi]
+    pub fn info(&self) -> napi::Result<serde_json::Value> {
+        let host_ref = self.inner.context().host_ref();
+        Ok(serde_json::json!({
+            "host_id": host_ref.host_id,
+            "host_did": host_ref.host_did,
+            "host_home": self.inner.host_home().display().to_string(),
+            "is_main": self.inner.is_main(),
+            "generation": host_ref.generation,
+            "host_ref": host_ref,
+        }))
+    }
+
+    /// Sign arbitrary bytes with the current HostDID.
+    #[napi]
+    pub fn sign_current(&self, payload: Buffer) -> napi::Result<Buffer> {
+        self.inner
+            .context()
+            .sign_current(payload.as_ref())
+            .map(Buffer::from)
+            .map_err(to_napi_err)
+    }
+
+    /// Sign a Host execution proof for a purpose and exact payload.
+    #[napi]
+    pub fn sign_execution(
+        &self,
+        purpose: String,
+        payload: Buffer,
+    ) -> napi::Result<serde_json::Value> {
+        let proof = self
+            .inner
+            .context()
+            .sign_execution(&purpose, payload.as_ref())
+            .map_err(to_napi_err)?;
+        to_json(&proof)
+    }
+}

@@ -332,6 +332,9 @@ Implemented in `did_sdk::host`:
   `matches_proof`
 - `HostRuntime::rotate()`
 - `HostRuntime::issue_child_session()` and `HostRuntime::from_child_session(session)`
+- Node/Python bindings expose the explicit `HostRuntime.initialize_main` / `open_main` lifecycle,
+  identity getters, `host_ref`, `info`, `sign_current` and `sign_execution` for Host main
+  processes; credential/HostBinding issuance through those bindings remains Rust-only.
 - `HostChildSession::to_bytes()` / `from_bytes()` (explicit, sensitive payload)
 - with Cargo feature `test-host-provider`: `initialize_main_with_providers` and
   `open_main_with_providers`.

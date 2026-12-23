@@ -4,6 +4,7 @@
 // `err.code`，与 Rust/Python 的 UserRejected / NotFound / InvalidArgument 对齐。
 const native = require("./index.js");
 const NativeDidSdk = native.DidSdk;
+const NativeHostRuntime = native.HostRuntime;
 
 const CONFIG_OVERRIDE_KEYS = new Set([
   "vcStoragePath",
@@ -224,4 +225,40 @@ Object.defineProperty(NativeDidSdk.prototype, "constructor", {
   enumerable: false,
 });
 
-module.exports = { ...native, DidSdk };
+for (const name of Object.getOwnPropertyNames(NativeHostRuntime.prototype)) {
+  if (name === "constructor") continue;
+  const descriptor = Object.getOwnPropertyDescriptor(NativeHostRuntime.prototype, name);
+  if (descriptor && typeof descriptor.value === "function") {
+    NativeHostRuntime.prototype[name] = wrap(descriptor.value);
+  }
+}
+
+function HostRuntimeFacade() {
+  throw new TypeError("Class constructor HostRuntime cannot be invoked without 'new'");
+}
+HostRuntimeFacade.prototype = NativeHostRuntime.prototype;
+
+const HostRuntime = new Proxy(HostRuntimeFacade, {
+  construct(target, args, newTarget) {
+    return Reflect.construct(NativeHostRuntime, args, newTarget);
+  },
+  get(target, property, receiver) {
+    if (property === "prototype") return NativeHostRuntime.prototype;
+    const descriptor = Object.getOwnPropertyDescriptor(NativeHostRuntime, property);
+    if (descriptor) {
+      const value = Reflect.get(NativeHostRuntime, property, NativeHostRuntime);
+      if (typeof value === "function") return wrap(value.bind(NativeHostRuntime));
+      return value;
+    }
+    return Reflect.get(target, property, receiver);
+  },
+});
+
+Object.defineProperty(NativeHostRuntime.prototype, "constructor", {
+  value: HostRuntime,
+  configurable: true,
+  writable: true,
+  enumerable: false,
+});
+
+module.exports = { ...native, DidSdk, HostRuntime };

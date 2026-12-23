@@ -1,0 +1,48 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { describe, expect, test } from "vitest";
+
+import { HostRuntime } from "../wrapper.js";
+
+function hostHome(): string {
+  return mkdtempSync(join(tmpdir(), "did-sdk-host-"));
+}
+
+describe("HostRuntime", () => {
+  test("initializes an explicit Host and exposes signing helpers", async () => {
+    const runtime = await HostRuntime.initializeMain(hostHome());
+
+    expect(runtime.hostId).toMatch(/^host_[0-9a-f]{64}$/);
+    expect(runtime.hostDid).toMatch(/^did:key:/);
+    expect(runtime.hostHome.length).toBeGreaterThan(0);
+    expect(runtime.isMain).toBe(true);
+
+    const hostRef = runtime.hostRef();
+    expect(hostRef.host_id).toBe(runtime.hostId);
+    expect(hostRef.host_did).toBe(runtime.hostDid);
+    expect(hostRef.generation).toBe(1);
+
+    const info = runtime.info();
+    expect(info.host_id).toBe(runtime.hostId);
+    expect(info.host_did).toBe(runtime.hostDid);
+    expect(info.is_main).toBe(true);
+
+    expect(runtime.signCurrent(Buffer.from("hello")).length).toBe(64);
+
+    const proof = runtime.signExecution(
+      "test.execution",
+      Buffer.from("payload")
+    );
+    expect(proof.purpose).toBe("test.execution");
+    expect(proof.host_id).toBe(runtime.hostId);
+    expect(proof.host_did).toBe(runtime.hostDid);
+  });
+
+  test("opening a missing Host home fails instead of creating a Host", async () => {
+    await expect(
+      HostRuntime.openMain(join(tmpdir(), `missing-host-${process.pid}`))
+    ).rejects.toMatchObject({ code: "DidSdkError" });
+  });
+});

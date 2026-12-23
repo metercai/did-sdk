@@ -25,3 +25,23 @@ asyncio.run(main())
 ```
 
 完整文档见仓库根目录 [`README.md`](../../README.md)。
+
+## 显式 Host runtime
+
+Host state 不会自动创建；首次启动必须显式 initialize，后续进程显式 open 同一个 Host home。
+
+```python
+import asyncio
+import tempfile
+from did_sdk import HostRuntime
+
+async def main():
+    host = await HostRuntime.initialize_main(tempfile.mkdtemp())
+    print(host.host_id, host.host_did)
+
+    host_ref = host.host_ref()
+    proof = host.sign_execution("example.execution", b"payload")
+    print(host_ref, proof)
+
+asyncio.run(main())
+```

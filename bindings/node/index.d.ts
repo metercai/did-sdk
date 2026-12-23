@@ -88,3 +88,32 @@ export declare class DidSdk {
   static delegationAuthorizationV1Bytes(vcHash: string, delegateDid: string, delegateOperator: string, timestamp: bigint): Buffer
   static ed25519SignWithSeed(seedHex: string, payload: Buffer): Buffer
 }
+/**
+ * Process-level Host runtime handle. State is never created implicitly: callers must
+ * explicitly initialize a new Host home or open an existing one.
+ */
+export declare class HostRuntime {
+  /** Initialize a new Host in an explicit Host home. */
+  static initializeMain(hostHome: string): Promise<HostRuntime>
+  /**
+   * Open an existing Host in an explicit Host home. Missing/corrupt state never
+   * triggers implicit Host creation.
+   */
+  static openMain(hostHome: string): Promise<HostRuntime>
+  /** Stable Host identifier. */
+  get hostId(): string
+  /** Current HostDID. */
+  get hostDid(): string
+  /** Canonical Host home. */
+  get hostHome(): string
+  /** Whether this runtime is the Host main process handle. */
+  get isMain(): boolean
+  /** Current HostRef (HostID, HostDID, current HostKeyBinding hash and generation). */
+  hostRef(): any
+  /** Current Host metadata. */
+  info(): any
+  /** Sign arbitrary bytes with the current HostDID. */
+  signCurrent(payload: Buffer): Buffer
+  /** Sign a Host execution proof for a purpose and exact payload. */
+  signExecution(purpose: string, payload: Buffer): any
+}

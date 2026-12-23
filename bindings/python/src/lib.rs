@@ -924,6 +924,7 @@ impl DidSdk {
 #[pymodule]
 fn _did_sdk(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<DidSdk>()?;
+    module.add_class::<HostRuntime>()?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     module.add("DidSdkError", py.get_type::<DidSdkError>())?;
     module.add("UserRejectedError", py.get_type::<UserRejectedError>())?;
@@ -970,4 +971,108 @@ fn _did_sdk(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
         py.get_type::<InvalidArgumentError>(),
     )?;
     Ok(())
+}
+
+/// Process-level Host runtime handle. State is never created implicitly: callers must
+/// explicitly initialize a new Host home or open an existing one.
+#[pyclass]
+pub struct HostRuntime {
+    inner: did_sdk::host::HostRuntime,
+}
+
+#[pymethods]
+impl HostRuntime {
+    /// Initialize a new Host in an explicit Host home.
+    #[staticmethod]
+    fn initialize_main<'py>(py: Python<'py>, host_home: String) -> PyResult<Bound<'py, PyAny>> {
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let inner = did_sdk::host::HostRuntime::initialize_main(host_home)
+                .await
+                .map_err(to_pyerr)?;
+            Python::with_gil(|py| {
+                let runtime = HostRuntime { inner };
+                Ok(Py::new(py, runtime)?.into_any())
+            })
+        })
+    }
+
+    /// Open an existing Host in an explicit Host home. Missing/corrupt state never
+    /// triggers implicit Host creation.
+    #[staticmethod]
+    fn open_main<'py>(py: Python<'py>, host_home: String) -> PyResult<Bound<'py, PyAny>> {
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let inner = did_sdk::host::HostRuntime::open_main(host_home)
+                .await
+                .map_err(to_pyerr)?;
+            Python::with_gil(|py| {
+                let runtime = HostRuntime { inner };
+                Ok(Py::new(py, runtime)?.into_any())
+            })
+        })
+    }
+
+    /// Stable Host identifier.
+    #[getter]
+    fn host_id(&self) -> String {
+        self.inner.host_id().to_string()
+    }
+
+    /// Current HostDID.
+    #[getter]
+    fn host_did(&self) -> String {
+        self.inner.host_did()
+    }
+
+    /// Canonical Host home.
+    #[getter]
+    fn host_home(&self) -> String {
+        self.inner.host_home().display().to_string()
+    }
+
+    /// Whether this runtime is the Host main process handle.
+    #[getter]
+    fn is_main(&self) -> bool {
+        self.inner.is_main()
+    }
+
+    /// Current HostRef (HostID, HostDID, current HostKeyBinding hash and generation).
+    fn host_ref(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        to_py_object(py, &self.inner.context().host_ref())
+    }
+
+    /// Current Host metadata.
+    fn info(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let host_ref = self.inner.context().host_ref();
+        to_py_object(
+            py,
+            &serde_json::json!({
+                "host_id": host_ref.host_id,
+                "host_did": host_ref.host_did,
+                "host_home": self.inner.host_home().display().to_string(),
+                "is_main": self.inner.is_main(),
+                "generation": host_ref.generation,
+                "host_ref": host_ref,
+            }),
+        )
+    }
+
+    /// Sign arbitrary bytes with the current HostDID.
+    fn sign_current(&self, py: Python<'_>, payload: &[u8]) -> PyResult<Py<PyBytes>> {
+        let signature = self
+            .inner
+            .context()
+            .sign_current(payload)
+            .map_err(to_pyerr)?;
+        Ok(bytes(py, signature))
+    }
+
+    /// Sign a Host execution proof for a purpose and exact payload.
+    fn sign_execution(&self, py: Python<'_>, purpose: &str, payload: &[u8]) -> PyResult<Py<PyAny>> {
+        let proof = self
+            .inner
+            .context()
+            .sign_execution(purpose, payload)
+            .map_err(to_pyerr)?;
+        to_py_object(py, &proof)
+    }
 }
