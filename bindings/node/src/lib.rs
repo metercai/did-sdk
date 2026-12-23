@@ -6,6 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use napi::Env;
 use napi::bindgen_prelude::{BigInt, Buffer};
 use napi::threadsafe_function::{ErrorStrategy, ThreadsafeFunction};
@@ -982,6 +983,26 @@ impl DidSdk {
         Ok(binding.is_active_at(now))
     }
 
+    /// Verify a PrincipalHostBinding's structure, authority proof and both Host proofs.
+    ///
+    /// `authority_did` must name the expected Ed25519 did:key authority. Chain-owner
+    /// authority lifecycle and Host key/identity currentness are outside this check.
+    #[napi(js_name = "verifyPrincipalHostBinding")]
+    pub async fn verify_principal_host_binding(
+        binding: serde_json::Value,
+        authority_did: String,
+    ) -> napi::Result<()> {
+        let binding: did_sdk::host::PrincipalHostBinding = parse_json(binding)?;
+        let verifier = ExpectedHostBindingAuthority {
+            issuer_did: authority_did,
+        };
+        binding
+            .verify_claims(&verifier)
+            .await
+            .map_err(invalid_argument)?;
+        Ok(())
+    }
+
     #[napi(js_name = "ed25519SignWithSeed")]
     pub fn ed25519_sign_with_seed(seed_hex: String, payload: Buffer) -> napi::Result<Buffer> {
         let seed = hex::decode(seed_hex)
@@ -992,6 +1013,75 @@ impl DidSdk {
         Ok(Buffer::from(
             did_sdk::keyvault_core::crypto::ed25519::sign_with_seed(&seed, payload.as_ref()),
         ))
+    }
+}
+
+struct JsHostBindingAuthoritySigner {
+    issuer_did: String,
+    callback: ThreadsafeFunction<String, ErrorStrategy::Fatal>,
+}
+
+#[async_trait]
+impl did_sdk::host::HostBindingAuthoritySigner for JsHostBindingAuthoritySigner {
+    fn issuer_did(&self) -> &str {
+        &self.issuer_did
+    }
+
+    async fn sign_host_binding_claims(&self, claims_input: &[u8]) -> Result<Vec<u8>, CoreError> {
+        let input = hex::encode(claims_input);
+        let value: serde_json::Value = self.callback.call_async(input).await.map_err(|error| {
+            CoreError::SigningFailed(format!("HostBinding authority signer failed: {error}"))
+        })?;
+        let signature_hex = match &value {
+            serde_json::Value::String(signature) => signature.clone(),
+            serde_json::Value::Object(map) => map
+                .get("signatureHex")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    CoreError::SigningFailed(
+                        "HostBinding authority signer returned an object without signatureHex"
+                            .into(),
+                    )
+                })?,
+            _ => {
+                return Err(CoreError::SigningFailed(
+                    "HostBinding authority signer must return a hex string or {signatureHex}"
+                        .into(),
+                ));
+            }
+        };
+        let signature = hex::decode(signature_hex).map_err(|error| {
+            CoreError::SigningFailed(format!(
+                "HostBinding authority signer returned invalid hex: {error}"
+            ))
+        })?;
+        if signature.len() != 64 {
+            return Err(CoreError::SigningFailed(
+                "HostBinding authority signer must return 64 signature bytes".into(),
+            ));
+        }
+        Ok(signature)
+    }
+}
+
+struct ExpectedHostBindingAuthority {
+    issuer_did: String,
+}
+
+#[async_trait]
+impl did_sdk::host::HostBindingAuthorityVerifier for ExpectedHostBindingAuthority {
+    async fn verify(
+        &self,
+        binding: &did_sdk::host::PrincipalHostBinding,
+        claims_input: &[u8],
+    ) -> Result<(), did_sdk::host::HostBindingError> {
+        if binding.claims.issuer != self.issuer_did {
+            return Err(did_sdk::host::HostBindingError::AuthorityRejected(
+                "binding issuer is not the expected authority".into(),
+            ));
+        }
+        binding.verify_did_key_authority_signature(claims_input)
     }
 }
 
@@ -1132,6 +1222,34 @@ impl HostRuntime {
         let proof = did_sdk::host::accept_principal_host_binding(&self.inner.context(), &claims)
             .map_err(invalid_argument)?;
         to_json(&proof)
+    }
+
+    /// Issue a PrincipalHostBinding as the authority Host.
+    ///
+    /// `signer` receives the canonical HostBinding claims hex and returns the authority
+    /// Ed25519 signature as a hex string (or `{ signatureHex }`). The authority DID must
+    /// be a did:key. Chain-owner authority lifecycle and Host currentness policy remain
+    /// the caller's responsibility.
+    #[napi(js_name = "issuePrincipalHostBinding")]
+    pub async fn issue_principal_host_binding(
+        &self,
+        issuer_did: String,
+        claims: serde_json::Value,
+        host_acceptance: serde_json::Value,
+        signer: ThreadsafeFunction<String, ErrorStrategy::Fatal>,
+    ) -> napi::Result<serde_json::Value> {
+        let claims: did_sdk::host::HostBindingClaims = parse_json(claims)?;
+        let host_acceptance: did_sdk::host::HostExecutionProof = parse_json(host_acceptance)?;
+        let host = self.inner.context().clone();
+        let signer = JsHostBindingAuthoritySigner {
+            issuer_did,
+            callback: signer,
+        };
+        let binding =
+            did_sdk::host::issue_principal_host_binding(&host, &signer, claims, host_acceptance)
+                .await
+                .map_err(invalid_argument)?;
+        to_json(&binding)
     }
 
     /// Sign the first HostIdentityAnchor for this Host using supplied initial authority bindings.

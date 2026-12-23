@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -931,6 +932,29 @@ impl DidSdk {
         Ok(binding.is_active_at(now))
     }
 
+    /// Verify a PrincipalHostBinding's structure, authority proof and both Host proofs.
+    ///
+    /// `authority_did` must name the expected Ed25519 did:key authority. Chain-owner
+    /// authority lifecycle and Host key/identity currentness are outside this check.
+    #[staticmethod]
+    fn verify_principal_host_binding<'py>(
+        py: Python<'py>,
+        binding: &Bound<'_, PyAny>,
+        authority_did: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let binding: did_sdk::host::PrincipalHostBinding = parse_py_object(binding)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let verifier = ExpectedHostBindingAuthority {
+                issuer_did: authority_did,
+            };
+            binding
+                .verify_claims(&verifier)
+                .await
+                .map_err(invalid_argument)?;
+            Ok(())
+        })
+    }
+
     #[staticmethod]
     fn ed25519_sign_with_seed(
         py: Python<'_>,
@@ -1103,6 +1127,69 @@ fn _did_sdk(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
+struct PyHostBindingAuthoritySigner {
+    issuer_did: String,
+    signer: Py<PyAny>,
+}
+
+#[async_trait]
+impl did_sdk::host::HostBindingAuthoritySigner for PyHostBindingAuthoritySigner {
+    fn issuer_did(&self) -> &str {
+        &self.issuer_did
+    }
+
+    async fn sign_host_binding_claims(&self, claims_input: &[u8]) -> Result<Vec<u8>, CoreError> {
+        Python::with_gil(|py| -> PyResult<Vec<u8>> {
+            let result = self
+                .signer
+                .bind(py)
+                .call1((PyBytes::new(py, claims_input),))?;
+            let signature = if let Ok(bytes) = result.extract::<Vec<u8>>() {
+                bytes
+            } else if let Ok(hex_value) = result.extract::<String>() {
+                hex::decode(hex_value).map_err(|error| {
+                    PyValueError::new_err(format!(
+                        "HostBinding authority signer returned invalid hex: {error}"
+                    ))
+                })?
+            } else {
+                return Err(PyTypeError::new_err(
+                    "HostBinding authority signer must return bytes or a hex string",
+                ));
+            };
+            if signature.len() != 64 {
+                return Err(PyValueError::new_err(
+                    "HostBinding authority signer must return 64 signature bytes",
+                ));
+            }
+            Ok(signature)
+        })
+        .map_err(|error| {
+            CoreError::SigningFailed(format!("HostBinding authority signer failed: {error}"))
+        })
+    }
+}
+
+struct ExpectedHostBindingAuthority {
+    issuer_did: String,
+}
+
+#[async_trait]
+impl did_sdk::host::HostBindingAuthorityVerifier for ExpectedHostBindingAuthority {
+    async fn verify(
+        &self,
+        binding: &did_sdk::host::PrincipalHostBinding,
+        claims_input: &[u8],
+    ) -> Result<(), did_sdk::host::HostBindingError> {
+        if binding.claims.issuer != self.issuer_did {
+            return Err(did_sdk::host::HostBindingError::AuthorityRejected(
+                "binding issuer is not the expected authority".into(),
+            ));
+        }
+        binding.verify_did_key_authority_signature(claims_input)
+    }
+}
+
 /// Process-level Host runtime handle. State is never created implicitly: callers must
 /// explicitly initialize a new Host home or open an existing one.
 #[pyclass]
@@ -1240,6 +1327,37 @@ impl HostRuntime {
         let proof = did_sdk::host::accept_principal_host_binding(&self.inner.context(), &claims)
             .map_err(invalid_argument)?;
         to_py_object(py, &proof)
+    }
+
+    /// Issue a PrincipalHostBinding as the authority Host.
+    ///
+    /// `signer` receives the canonical HostBinding claims bytes and returns the authority
+    /// Ed25519 signature (64 bytes or a hex string). The authority DID must be a did:key.
+    /// This signs the authority Host proof and claims proof; chain-owner authority lifecycle
+    /// and Host currentness policy remain the caller's responsibility.
+    fn issue_principal_host_binding<'py>(
+        &self,
+        py: Python<'py>,
+        issuer_did: String,
+        claims: &Bound<'_, PyAny>,
+        host_acceptance: &Bound<'_, PyAny>,
+        signer: Py<PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let claims: did_sdk::host::HostBindingClaims = parse_py_object(claims)?;
+        let host_acceptance: did_sdk::host::HostExecutionProof = parse_py_object(host_acceptance)?;
+        let host = self.inner.context().clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let signer = PyHostBindingAuthoritySigner { issuer_did, signer };
+            let binding = did_sdk::host::issue_principal_host_binding(
+                &host,
+                &signer,
+                claims,
+                host_acceptance,
+            )
+            .await
+            .map_err(invalid_argument)?;
+            Python::with_gil(|py| to_py_object(py, &binding))
+        })
     }
 
     /// Sign the first HostIdentityAnchor for this Host using supplied initial authority bindings.

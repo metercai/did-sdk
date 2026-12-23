@@ -108,6 +108,12 @@ policy handler that implements all four `RequestHandler` callbacks, including `o
 
 The Python and Node bindings expose the DID, VC wallet, selective-disclosure, verification,
 authorization and `register_did_document` / `registerDidDocument` APIs, plus handler callbacks.
+They also expose `HostRuntime` authority-side PrincipalHostBinding issuance
+(`issue_principal_host_binding` / `issuePrincipalHostBinding`) and cryptographic verification
+(`verify_principal_host_binding` / `verifyPrincipalHostBinding`). The signer callback receives
+the canonical HostBinding claims (bytes in Python, hex in Node) and returns the Ed25519 did:key
+authority signature. These helpers verify the binding proofs; chain-owner authority lifecycle and
+Host currentness policy remain the caller's responsibility.
 `SelfIdentityManager`, `SelfIdentityStateStore` and Self Identity lifecycle operations are
 **Rust-only** and are not available through either binding. Custom host `KeyVault` and
 `DidResolver` injection is also a Rust-only extension subset; bindings use the built-in keystore

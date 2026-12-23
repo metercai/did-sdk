@@ -9,6 +9,7 @@ license.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
+async-trait = { workspace = true }
 did-sdk = { path = "../.." }
 napi = { workspace = true }
 napi-derive = { workspace = true }

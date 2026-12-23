@@ -54,3 +54,54 @@ async def main():
 
 asyncio.run(main())
 ```
+
+## 授权侧 PrincipalHostBinding 签发
+
+`HostRuntime` 也可以作为 authority Host 签发 `PrincipalHostBinding`，并提供签名校验。签发
+需要 authority Host（`issuer_host`）和绑定 Host 的 acceptance proof；authority 私钥通过
+callback 提供，签名字为 Ed25519 did:key，callback 返回 64 字节签名（`bytes` 或十六进制字符串）。
+
+```python
+import asyncio
+import tempfile
+from did_sdk import DidSdk, HostRuntime
+
+AUTHORITY_DID = "did:key:..."
+SEED = "..."  # Ed25519 authority seed; production signer should call a KeyVault/HSM instead
+
+
+async def main():
+    authority = await HostRuntime.initialize_main(tempfile.mkdtemp())
+    bound = await HostRuntime.initialize_main(tempfile.mkdtemp())
+    bound_ref = bound.host_ref()
+    claims = {
+        "issuer": AUTHORITY_DID,
+        "subject_kind": "participant",
+        "subject_id": "participant:1",
+        "host_id": bound.host_id,
+        "role": "operator",
+        "scope": None,
+        "workspace": None,
+        "valid_from": 1_700_000_000,
+        "valid_until": None,
+        "binding_state": "active",
+        "initial_host_key_binding_hash": bound_ref["host_key_binding_hash"],
+        "initial_hkb_generation": bound_ref["generation"],
+        "issuer_host": authority.host_ref(),
+    }
+    acceptance = bound.accept_principal_host_binding(claims)
+    binding = await authority.issue_principal_host_binding(
+        AUTHORITY_DID,
+        claims,
+        acceptance,
+        lambda input_bytes: DidSdk.ed25519_sign_with_seed(SEED, input_bytes),
+    )
+    await DidSdk.verify_principal_host_binding(binding, AUTHORITY_DID)
+
+
+asyncio.run(main())
+```
+
+签名校验覆盖 HostBinding 结构、authority proof 和两个 Host proof；chain-owner 的 authority
+生命周期、Host key 与 identity currentness 策略仍由调用方/chain-owner 验证。当前只暴露
+HostBinding 的授权侧签发；其它 Provider VC/Anchor 的授权侧签发仍在 Rust。

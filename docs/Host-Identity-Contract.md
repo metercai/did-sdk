@@ -335,9 +335,13 @@ Implemented in `did_sdk::host`:
 - Node/Python bindings expose the explicit `HostRuntime.initialize_main` / `open_main` lifecycle,
   identity getters, `host_ref`, `info`, `sign_current` and `sign_execution` for Host main
   processes, plus Host main `rotate()` and sensitive child-session
-  (`issue_child_session` / `from_child_session`) inheritance; credential/HostBinding issuance
-  by authorities through those bindings remains Rust-only. The bindings expose Host-side
-  PrincipalHostBinding acceptance and initial/update HostIdentityAnchor signing.
+  (`issue_child_session` / `from_child_session`) inheritance. The bindings expose Host-side
+  PrincipalHostBinding acceptance, authority-side PrincipalHostBinding issuance
+  (`issue_principal_host_binding` / `issuePrincipalHostBinding`), and initial/update
+  HostIdentityAnchor signing; PrincipalHostBinding proof verification is also exposed
+  (`verify_principal_host_binding` / `verifyPrincipalHostBinding`). These helper checks do not
+  replace chain-owner authority lifecycle or Host currentness policy. Other authority-side
+  credential issuance remains Rust-only.
 - `HostChildSession::to_bytes()` / `from_bytes()` (explicit, sensitive payload)
 - with Cargo feature `test-host-provider`: `initialize_main_with_providers` and
   `open_main_with_providers`.

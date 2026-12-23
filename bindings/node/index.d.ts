@@ -93,6 +93,13 @@ export declare class DidSdk {
   static verifyHostedAnchorClaim(anchor: any, context: any): void
   static verifyServiceIdentityBinding(binding: any): void
   static isServiceIdentityBindingActive(binding: any, now: bigint): boolean
+  /**
+   * Verify a PrincipalHostBinding's structure, authority proof and both Host proofs.
+   *
+   * `authority_did` must name the expected Ed25519 did:key authority. Chain-owner
+   * authority lifecycle and Host key/identity currentness are outside this check.
+   */
+  static verifyPrincipalHostBinding(binding: any, authorityDid: string): Promise<void>
   static ed25519SignWithSeed(seedHex: string, payload: Buffer): Buffer
 }
 /**
@@ -135,6 +142,15 @@ export declare class HostRuntime {
   static fromChildSession(session: Buffer): HostRuntime
   /** Sign a proposed PrincipalHostBinding claim set with this Host's current key. */
   acceptPrincipalHostBinding(claims: any): any
+  /**
+   * Issue a PrincipalHostBinding as the authority Host.
+   *
+   * `signer` receives the canonical HostBinding claims hex and returns the authority
+   * Ed25519 signature as a hex string (or `{ signatureHex }`). The authority DID must
+   * be a did:key. Chain-owner authority lifecycle and Host currentness policy remain
+   * the caller's responsibility.
+   */
+  issuePrincipalHostBinding(issuerDid: string, claims: any, hostAcceptance: any, signer: (arg: string) => any): Promise<any>
   /** Sign the first HostIdentityAnchor for this Host using supplied initial authority bindings. */
   signInitialHostIdentityAnchor(initialAuthorityHostBindings: Array<any>): any
   /** Sign a HostIdentityAnchor update continuing from `previous_anchor_id`. */

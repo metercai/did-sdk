@@ -41,6 +41,13 @@ class HostRuntime:
     def accept_principal_host_binding(
         self, claims: Dict[str, Any]
     ) -> Dict[str, Any]: ...
+    def issue_principal_host_binding(
+        self,
+        issuer_did: str,
+        claims: Dict[str, Any],
+        host_acceptance: Dict[str, Any],
+        signer: Callable[[bytes], Union[bytes, str]],
+    ) -> Any: ...
     def sign_initial_host_identity_anchor(
         self, initial_authority_host_bindings: List[Dict[str, Any]]
     ) -> Dict[str, Any]: ...
@@ -242,5 +249,9 @@ class DidSdk:
     def is_service_identity_binding_active(
         binding: Dict[str, Any], now: int
     ) -> bool: ...
+    @staticmethod
+    def verify_principal_host_binding(
+        binding: Dict[str, Any], authority_did: str
+    ) -> Any: ...
     @staticmethod
     def ed25519_sign_with_seed(seed_hex: str, payload: bytes) -> bytes: ...
