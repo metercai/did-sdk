@@ -358,8 +358,8 @@ HostKeyBinding, child session, and rotation-not-allowed states.
 
 ## 8. Out of scope of this implementation contract
 
-- Credential/VC profile registration, ActorContext, and universal HostContext gating across every
-  credential/Anchor API surface.
+- Credential/VC profile registration, ActorContext product action-entry enforcement and universal
+  HostContext gating across every credential/Anchor API surface.
 - Advanced/AIMail product Host process integration,
   chain-owner/proxy authority HostBinding-currentness enforcement beyond the Gateway's local
   proxy/enrollment checks, and release injection of the built-in chain-owner production trust

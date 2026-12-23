@@ -435,7 +435,7 @@ compatibility shims for the following surfaces:
 | `AnchorHostEvidenceClaims` | Immutable issuer-Host-signed Anchor claims: `anchor_type`, `issuer_did`, `payload_hash`, `subject`, `subject_host`, `service_id`, `delegated_by_did`, `public_payload`, `issuer_host`; `signing_input(profile)` uses `AnchorHostEvidence-v1`. |
 | `verify_hosted_anchor_claim` / `HostedAnchorClaimError` | Verifies the three host-grounded Anchor profiles: exact profile registration, subjectHost rules, Host proof, record subject and type-level claim. G8, issuer authority and currentness remain caller steps. |
 | `ProviderCredentialError` | Stable error enum for Provider-format credential shape, proof and signing failures. |
-| `ActorContext` | Action context: `principal: PrincipalRef`, optional `role: RoleRef`, `host: HostRef`, optional `principal_host_binding: PrincipalHostBindingRef`; shape validation only in this revision. |
+| `ActorContext` | Action context: `principal: PrincipalRef`, optional `role: RoleRef`, `host: HostRef`, optional `principal_host_binding: PrincipalHostBindingRef`; shape validation plus the `verify` helper with supplied authority/role callbacks. |
 | `PrincipalRef` | Stable Principal reference: `kind`, `id`; Host principals use `host`, HostedPrincipals use address/service/participant or an authority-defined kind. |
 | `RoleRef` | `role`, optional `scope`, optional `workspace`; mirrors HostBindingClaims constraints. |
 | `PrincipalHostBindingRef` | `binding_hash`, the immutable PrincipalHostBinding claims hash. |
@@ -1601,10 +1601,12 @@ participant upgrade) and the wire is frozen in §3.2; the HostLicense wire is fr
 
 `ActorContext` carries `principal`, optional `role`, `host` and optional
 `principal_host_binding`. `PrincipalRef` uses the stable `kind`/`id` pair from HostBindingClaims;
-Host principals may omit the binding ref, while HostedPrincipals must carry one. The initial
-implementation provides value types and `ActorContext::validate_shape`; HostContext/HostRef
-equality, HostBinding authority/currentness, Role registry and action-entry enforcement remain
-pending. See `Actor-Context-Contract.md`.
+Host principals may omit the binding ref, while HostedPrincipals must carry one. The SDK provides
+value types, shape validation and `ActorContext::verify`, which checks live HostRef equality,
+binding subject/host/hash/active/role constraints through a supplied
+`HostBindingAuthorityVerifier`, and calls an `ActorRoleAuthorizer`. Global Host currentness,
+authority lifecycle policy, product action-entry enforcement and action-specific evidence remain
+caller/product responsibilities. See `Actor-Context-Contract.md`.
 
 ---
 

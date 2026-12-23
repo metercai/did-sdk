@@ -1,7 +1,8 @@
 # ActorContext Contract
 
-Status: initial implementation in did-sdk. The context value types and shape validation exist;
-authority/Role verification and enforcement at business-action entry points are not yet wired.
+Status: value types, shape validation and an async did-sdk verification helper are implemented.
+Authority proof/lifecycle policy and role-registry decisions are supplied by the authority through
+traits; requiring ActorContext at business-action entry points is still product integration work.
 
 `ActorContext` is the action context for one state-changing action or credential issuance. It
 carries the acting Principal, optional Role, executing Host and (for a HostedPrincipal) the
@@ -26,11 +27,27 @@ JSON uses snake_case field names; absent optional fields are omitted.
 - A Host principal (`kind = "host"`) acts as itself and may omit `principal_host_binding`.
 - Any other kind is a HostedPrincipal and must carry `principal_host_binding`.
 
-## Not yet implemented here
+## Verification helper
 
-- HostContext/HostRef equality checks.
-- PrincipalHostBinding proof/authority currentness, active/expiry checks and role/scope matching.
-- Role registry authorization.
+`ActorContext::verify(host, principal_host_binding, binding_verifier, role_authorizer, now)` returns
+`VerifiedActor { actor, principal_host_binding }` or an `ActorContextError`. It performs:
+
+- shape validation and `ActorContext.host == live HostContext.host_ref()`;
+- Host-principal id equality and the no-binding Host path;
+- optional Host self-binding and HostedPrincipal binding verification through the supplied
+  `HostBindingAuthorityVerifier`;
+- active/time-window checks, subject and HostID matching, binding-hash reference matching, and
+  PrincipalHostBinding role/scope/workspace constraints;
+- the authority/role callback through `ActorRoleAuthorizer`.
+
+The action still has to require the ActorContext, verify global Host currentness through
+HostIdentityAnchor, and verify action-specific credential/Anchor evidence. The helper does not
+authorize HostBinding authority lifecycle or a Role registry by itself.
+
+## Still outside this helper
+
+- Authority HostBinding proof/lifecycle, registry policy and role-registry decisions are delegated
+  to the supplied verifier/authorizer.
+- Global Host currentness (HostIdentityAnchor) and action-specific credentials/Anchors are caller
+  duties.
 - Requiring `ActorContext` at product and authority action entry points.
-
-Those belong to authority/profile verifiers and the action integration work.

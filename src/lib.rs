@@ -34,7 +34,10 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use crate::core::{SdkCore, map_vault_err};
 use crate::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault};
 
-pub use actor::{ActorContext, PrincipalHostBindingRef, PrincipalRef, RoleRef};
+pub use actor::{
+    ActorContext, ActorContextError, ActorRoleAuthorizer, PrincipalHostBindingRef, PrincipalRef,
+    RoleRef, VerifiedActor,
+};
 pub use anchor::{
     AnchorProfileClass, AnchorProof, AnchorRecord, AnchorSubject, AnchorType,
     AnchorVerificationError, AttestedAnchor, TrustAnchorStore, verify_anchor_active,
