@@ -174,4 +174,29 @@ class DidSdk:
         vc_hash: str, delegate_did: str, delegate_operator: str, timestamp: int
     ) -> bytes: ...
     @staticmethod
+    def verify_attested_anchor(
+        attested: Dict[str, Any],
+        expected_anchor_id: str,
+        expected_nonce: str,
+        expected_signer: str,
+    ) -> Dict[str, Any]: ...
+    @staticmethod
+    def verify_anchor_active(anchor: Dict[str, Any], now: int) -> None: ...
+    @staticmethod
+    def verify_vc_anchor_binding(
+        vc: Dict[str, Any], anchor: Dict[str, Any]
+    ) -> None: ...
+    @staticmethod
+    def verify_attested_vc_anchor(
+        attested: Dict[str, Any],
+        vc: Dict[str, Any],
+        expected_nonce: str,
+        expected_signer: str,
+        now: int,
+    ) -> Dict[str, Any]: ...
+    @staticmethod
+    def verify_hosted_anchor_claim(
+        anchor: Dict[str, Any], context: Dict[str, Any]
+    ) -> None: ...
+    @staticmethod
     def ed25519_sign_with_seed(seed_hex: str, payload: bytes) -> bytes: ...

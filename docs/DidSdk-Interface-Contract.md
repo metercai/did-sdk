@@ -1817,9 +1817,8 @@ exposed by either binding:
   `set_credential_status_resolver` and `check_credential_status`. Bindings expose self-asserted,
   selective and verification APIs, but host-profile issuance and host status resolution are
   Rust-only.
-- anchor verification (`AnchorRecord`, `AttestedAnchor`, `TrustAnchorStore`, VC-to-anchor
-  binding and the anchor verification functions). These are Rust-only; bindings do not
-  expose host-supplied anchor evidence verification yet.
+- anchor trust-store management (`TrustAnchorStore`, prebuilt trust domains) and issuer/authority
+  policy. Bindings expose stateless signer-pinned verification helpers instead.
 - host `CredentialStore` injection. Bindings use the built-in local file credential store; only
   the Rust API exposes store injection.
 
@@ -1842,6 +1841,21 @@ HostDID-seed-bearing child-session payload and `HostRuntime.fromChildSession`/`f
 constructs an inheriting child handle (child handles cannot rotate). Both initial factories return
 an awaitable; missing/corrupt state never creates a Host, and no binding constructs a Host
 implicitly. HostContext-consuming credential issuance remains Rust-only.
+
+Anchor verification is available as signer-pinned helpers:
+
+- Node `DidSdk.verifyAttestedAnchor`, `verifyAnchorActive`, `verifyVcAnchorBinding`,
+  `verifyAttestedVcAnchor`, `verifyHostedAnchorClaim`;
+- Python `DidSdk.verify_attested_anchor`, `verify_anchor_active`, `verify_vc_anchor_binding`,
+  `verify_attested_vc_anchor`, `verify_hosted_anchor_claim`.
+
+They accept anchor/attestation/VC JSON and, for `verifyHostedAnchorClaim`, a context object:
+`{"kind":"EmailBinding","did":"...","email":"..."}`,
+`{"kind":"KeyEncryption","did":"...","email":"...","enc_pub_b64":"..."}` or
+`{"kind":"DomainControl","domain":"...","txt_records":[...]}`. Verification failure throws
+`InvalidArgument` (Node error code `InvalidArgument`; Python `InvalidArgumentError`). These helpers
+do not manage trust roots, issuer authority/currentness or lifecycle receipts on behalf of the
+caller; the caller supplies the expected signer and checks currentness.
 
 For Node/TypeScript, `wrapper.js` is the package entry point and the public API. `package.json`
 exports only the package root (and `package.json`), so package-subpath loading of `index.js` is

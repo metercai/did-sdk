@@ -24,6 +24,58 @@ use did_sdk::{
 
 type Sdk = did_sdk::DidSdk;
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+enum AnchorClaimContextInput {
+    EmailBinding {
+        did: String,
+        email: String,
+    },
+    KeyEncryption {
+        did: String,
+        email: String,
+        enc_pub_b64: String,
+    },
+    DomainControl {
+        domain: String,
+        txt_records: Vec<String>,
+    },
+}
+
+impl AnchorClaimContextInput {
+    fn as_claim_context(&self) -> did_sdk::anchor_claim::AnchorClaimContext<'_> {
+        match self {
+            Self::EmailBinding { did, email } => {
+                did_sdk::anchor_claim::AnchorClaimContext::EmailBinding { did, email }
+            }
+            Self::KeyEncryption {
+                did,
+                email,
+                enc_pub_b64,
+            } => did_sdk::anchor_claim::AnchorClaimContext::KeyEncryption {
+                did,
+                email,
+                enc_pub_b64,
+            },
+            Self::DomainControl {
+                domain,
+                txt_records,
+            } => did_sdk::anchor_claim::AnchorClaimContext::DomainControl {
+                domain,
+                txt_records,
+            },
+        }
+    }
+}
+
+fn invalid_argument(error: impl std::fmt::Display) -> napi::Error {
+    napi::Error::from_reason(format!("InvalidArgument: {error}"))
+}
+
+fn parse_json<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> napi::Result<T> {
+    serde_json::from_value(value).map_err(invalid_argument)
+}
+
 /// JS 构造参数。
 #[napi(object)]
 pub struct JsConfigOverrides {
@@ -844,6 +896,74 @@ impl DidSdk {
                 timestamp,
             ),
         ))
+    }
+
+    #[napi(js_name = "verifyAttestedAnchor")]
+    pub fn verify_attested_anchor(
+        attested: serde_json::Value,
+        expected_anchor_id: String,
+        expected_nonce: String,
+        expected_signer: String,
+    ) -> napi::Result<serde_json::Value> {
+        let attested: did_sdk::AttestedAnchor = parse_json(attested)?;
+        let record = did_sdk::verify_attested_anchor(
+            &attested,
+            &expected_anchor_id,
+            &expected_nonce,
+            &expected_signer,
+        )
+        .map_err(invalid_argument)?;
+        to_json(&record)
+    }
+
+    #[napi(js_name = "verifyAnchorActive")]
+    pub fn verify_anchor_active(anchor: serde_json::Value, now: BigInt) -> napi::Result<()> {
+        let anchor: did_sdk::AnchorRecord = parse_json(anchor)?;
+        let now = bigint_to_u64(&now, "now")?;
+        did_sdk::verify_anchor_active(&anchor, now).map_err(invalid_argument)
+    }
+
+    #[napi(js_name = "verifyVcAnchorBinding")]
+    pub fn verify_vc_anchor_binding(
+        vc: serde_json::Value,
+        anchor: serde_json::Value,
+    ) -> napi::Result<()> {
+        let vc: VerifiableCredential = parse_json(vc)?;
+        let anchor: did_sdk::AnchorRecord = parse_json(anchor)?;
+        did_sdk::verify_vc_anchor_binding(&vc, &anchor).map_err(invalid_argument)
+    }
+
+    #[napi(js_name = "verifyAttestedVcAnchor")]
+    pub fn verify_attested_vc_anchor(
+        attested: serde_json::Value,
+        vc: serde_json::Value,
+        expected_nonce: String,
+        expected_signer: String,
+        now: BigInt,
+    ) -> napi::Result<serde_json::Value> {
+        let attested: did_sdk::AttestedAnchor = parse_json(attested)?;
+        let vc: VerifiableCredential = parse_json(vc)?;
+        let now = bigint_to_u64(&now, "now")?;
+        let record = did_sdk::verify_attested_vc_anchor(
+            &attested,
+            &vc,
+            &expected_nonce,
+            &expected_signer,
+            now,
+        )
+        .map_err(invalid_argument)?;
+        to_json(&record)
+    }
+
+    #[napi(js_name = "verifyHostedAnchorClaim")]
+    pub fn verify_hosted_anchor_claim(
+        anchor: serde_json::Value,
+        context: serde_json::Value,
+    ) -> napi::Result<()> {
+        let anchor: did_sdk::AnchorRecord = parse_json(anchor)?;
+        let context: AnchorClaimContextInput = parse_json(context)?;
+        did_sdk::verify_hosted_anchor_claim(&anchor, &context.as_claim_context())
+            .map_err(invalid_argument)
     }
 
     #[napi(js_name = "ed25519SignWithSeed")]

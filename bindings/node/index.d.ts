@@ -86,6 +86,11 @@ export declare class DidSdk {
   static operatorRotationV1Bytes(participantId: number, newOperator: string, timestamp: bigint): Buffer
   static controllerDidRotationV1Bytes(participantId: number, newControllerDid: string, timestamp: bigint): Buffer
   static delegationAuthorizationV1Bytes(vcHash: string, delegateDid: string, delegateOperator: string, timestamp: bigint): Buffer
+  static verifyAttestedAnchor(attested: any, expectedAnchorId: string, expectedNonce: string, expectedSigner: string): any
+  static verifyAnchorActive(anchor: any, now: bigint): void
+  static verifyVcAnchorBinding(vc: any, anchor: any): void
+  static verifyAttestedVcAnchor(attested: any, vc: any, expectedNonce: string, expectedSigner: string, now: bigint): any
+  static verifyHostedAnchorClaim(anchor: any, context: any): void
   static ed25519SignWithSeed(seedHex: string, payload: Buffer): Buffer
 }
 /**

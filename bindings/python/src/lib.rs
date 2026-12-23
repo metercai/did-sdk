@@ -78,6 +78,58 @@ fn from_py_object<T: DeserializeOwned>(value: &Bound<'_, PyAny>) -> PyResult<T> 
     pythonize::depythonize(value).map_err(PyErr::from)
 }
 
+fn invalid_argument(error: impl std::fmt::Display) -> PyErr {
+    InvalidArgumentError::new_err(error.to_string())
+}
+
+fn parse_py_object<T: DeserializeOwned>(value: &Bound<'_, PyAny>) -> PyResult<T> {
+    from_py_object(value).map_err(|error| InvalidArgumentError::new_err(error.to_string()))
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+enum AnchorClaimContextInput {
+    EmailBinding {
+        did: String,
+        email: String,
+    },
+    KeyEncryption {
+        did: String,
+        email: String,
+        enc_pub_b64: String,
+    },
+    DomainControl {
+        domain: String,
+        txt_records: Vec<String>,
+    },
+}
+
+impl AnchorClaimContextInput {
+    fn as_claim_context(&self) -> did_sdk::anchor_claim::AnchorClaimContext<'_> {
+        match self {
+            Self::EmailBinding { did, email } => {
+                did_sdk::anchor_claim::AnchorClaimContext::EmailBinding { did, email }
+            }
+            Self::KeyEncryption {
+                did,
+                email,
+                enc_pub_b64,
+            } => did_sdk::anchor_claim::AnchorClaimContext::KeyEncryption {
+                did,
+                email,
+                enc_pub_b64,
+            },
+            Self::DomainControl {
+                domain,
+                txt_records,
+            } => did_sdk::anchor_claim::AnchorClaimContext::DomainControl {
+                domain,
+                txt_records,
+            },
+        }
+    }
+}
+
 fn bytes(py: Python<'_>, data: Vec<u8>) -> Py<PyBytes> {
     PyBytes::new(py, &data).unbind()
 }
@@ -800,6 +852,71 @@ impl DidSdk {
                 timestamp,
             ),
         )
+    }
+
+    #[staticmethod]
+    fn verify_attested_anchor(
+        py: Python<'_>,
+        attested: &Bound<'_, PyAny>,
+        expected_anchor_id: &str,
+        expected_nonce: &str,
+        expected_signer: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let attested: did_sdk::AttestedAnchor = parse_py_object(attested)?;
+        let record = did_sdk::verify_attested_anchor(
+            &attested,
+            expected_anchor_id,
+            expected_nonce,
+            expected_signer,
+        )
+        .map_err(invalid_argument)?;
+        to_py_object(py, &record)
+    }
+
+    #[staticmethod]
+    fn verify_anchor_active(anchor: &Bound<'_, PyAny>, now: u64) -> PyResult<()> {
+        let anchor: did_sdk::AnchorRecord = parse_py_object(anchor)?;
+        did_sdk::verify_anchor_active(&anchor, now).map_err(invalid_argument)
+    }
+
+    #[staticmethod]
+    fn verify_vc_anchor_binding(vc: &Bound<'_, PyAny>, anchor: &Bound<'_, PyAny>) -> PyResult<()> {
+        let vc: VerifiableCredential = parse_py_object(vc)?;
+        let anchor: did_sdk::AnchorRecord = parse_py_object(anchor)?;
+        did_sdk::verify_vc_anchor_binding(&vc, &anchor).map_err(invalid_argument)
+    }
+
+    #[staticmethod]
+    fn verify_attested_vc_anchor(
+        py: Python<'_>,
+        attested: &Bound<'_, PyAny>,
+        vc: &Bound<'_, PyAny>,
+        expected_nonce: &str,
+        expected_signer: &str,
+        now: u64,
+    ) -> PyResult<Py<PyAny>> {
+        let attested: did_sdk::AttestedAnchor = parse_py_object(attested)?;
+        let vc: VerifiableCredential = parse_py_object(vc)?;
+        let record = did_sdk::verify_attested_vc_anchor(
+            &attested,
+            &vc,
+            expected_nonce,
+            expected_signer,
+            now,
+        )
+        .map_err(invalid_argument)?;
+        to_py_object(py, &record)
+    }
+
+    #[staticmethod]
+    fn verify_hosted_anchor_claim(
+        anchor: &Bound<'_, PyAny>,
+        context: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let anchor: did_sdk::AnchorRecord = parse_py_object(anchor)?;
+        let context: AnchorClaimContextInput = parse_py_object(context)?;
+        did_sdk::verify_hosted_anchor_claim(&anchor, &context.as_claim_context())
+            .map_err(invalid_argument)
     }
 
     #[staticmethod]
