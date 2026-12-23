@@ -131,4 +131,10 @@ export declare class HostRuntime {
   issueChildSession(): Buffer
   /** Construct a child Host runtime from a session issued by its parent. */
   static fromChildSession(session: Buffer): HostRuntime
+  /** Sign a proposed PrincipalHostBinding claim set with this Host's current key. */
+  acceptPrincipalHostBinding(claims: any): any
+  /** Sign the first HostIdentityAnchor for this Host using supplied initial authority bindings. */
+  signInitialHostIdentityAnchor(initialAuthorityHostBindings: Array<any>): any
+  /** Sign a HostIdentityAnchor update continuing from `previous_anchor_id`. */
+  signHostIdentityAnchorUpdate(previousAnchorId: string): any
 }

@@ -84,4 +84,40 @@ describe("HostRuntime", () => {
     expect(proof.host_did).toBe(parent.hostDid);
     expect(() => child.rotate()).toThrow();
   });
+
+  test("accepts HostBinding claims and signs HostIdentityAnchor claims", async () => {
+    const host = await HostRuntime.initializeMain(hostHome());
+    const hostRef = host.hostRef();
+    const claims = {
+      issuer: "did:key:z6MkTestAuthority",
+      subject_kind: "address",
+      subject_id: "alice@example.com",
+      host_id: host.hostId,
+      role: null,
+      scope: null,
+      workspace: null,
+      valid_from: 1_700_000_000,
+      valid_until: null,
+      binding_state: "active",
+      initial_host_key_binding_hash: hostRef.host_key_binding_hash,
+      initial_hkb_generation: hostRef.generation,
+      issuer_host: hostRef,
+    };
+
+    const acceptance = host.acceptPrincipalHostBinding(claims);
+    expect(acceptance.purpose).toBe("host.principal-binding.accept");
+    expect(acceptance.host_id).toBe(host.hostId);
+    expect(acceptance.host_did).toBe(host.hostDid);
+    expect(acceptance.host_key_binding_hash).toBe(
+      hostRef.host_key_binding_hash
+    );
+
+    const anchor = host.signHostIdentityAnchorUpdate("anchor:previous");
+    expect(anchor.claim.profile).toBe("host.identity-anchor/v1");
+    expect(anchor.claim.host_key_binding.host_id).toBe(host.hostId);
+    expect(anchor.claim.previous_anchor_id).toBe("anchor:previous");
+    expect(anchor.host_proof.purpose).toBe("host.identity-anchor");
+
+    expect(() => host.signInitialHostIdentityAnchor([])).toThrow();
+  });
 });

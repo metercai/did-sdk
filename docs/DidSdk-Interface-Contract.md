@@ -1842,6 +1842,13 @@ constructs an inheriting child handle (child handles cannot rotate). Both initia
 an awaitable; missing/corrupt state never creates a Host, and no binding constructs a Host
 implicitly. HostContext-consuming credential issuance remains Rust-only.
 
+HostRuntime handles also expose the Host-side acceptance and currentness proofs:
+`acceptPrincipalHostBinding`/`accept_principal_host_binding` signs proposed PrincipalHostBinding
+claims; `signInitialHostIdentityAnchor`/`sign_initial_host_identity_anchor` and
+`signHostIdentityAnchorUpdate`/`sign_host_identity_anchor_update` produce HostIdentityAnchor
+bodies. Authority role/registry checks, HostBinding issuance by authorities and chain-owner
+submission remain caller responsibilities.
+
 Anchor verification is available as signer-pinned helpers:
 
 - Node `DidSdk.verifyAttestedAnchor`, `verifyAnchorActive`, `verifyVcAnchorBinding`,

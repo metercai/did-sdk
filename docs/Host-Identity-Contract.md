@@ -336,7 +336,8 @@ Implemented in `did_sdk::host`:
   identity getters, `host_ref`, `info`, `sign_current` and `sign_execution` for Host main
   processes, plus Host main `rotate()` and sensitive child-session
   (`issue_child_session` / `from_child_session`) inheritance; credential/HostBinding issuance
-  through those bindings remains Rust-only.
+  by authorities through those bindings remains Rust-only. The bindings expose Host-side
+  PrincipalHostBinding acceptance and initial/update HostIdentityAnchor signing.
 - `HostChildSession::to_bytes()` / `from_bytes()` (explicit, sensitive payload)
 - with Cargo feature `test-host-provider`: `initialize_main_with_providers` and
   `open_main_with_providers`.

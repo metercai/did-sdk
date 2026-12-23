@@ -1216,4 +1216,46 @@ impl HostRuntime {
         let inner = did_sdk::host::HostRuntime::from_child_session(session).map_err(to_pyerr)?;
         Py::new(py, HostRuntime { inner })
     }
+
+    /// Sign a proposed PrincipalHostBinding claim set with this Host's current key.
+    fn accept_principal_host_binding(
+        &self,
+        py: Python<'_>,
+        claims: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let claims: did_sdk::host::HostBindingClaims = parse_py_object(claims)?;
+        let proof = did_sdk::host::accept_principal_host_binding(&self.inner.context(), &claims)
+            .map_err(invalid_argument)?;
+        to_py_object(py, &proof)
+    }
+
+    /// Sign the first HostIdentityAnchor for this Host using supplied initial authority bindings.
+    fn sign_initial_host_identity_anchor(
+        &self,
+        py: Python<'_>,
+        initial_authority_host_bindings: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let bindings: Vec<did_sdk::host::PrincipalHostBinding> =
+            parse_py_object(initial_authority_host_bindings)?;
+        let anchor = self
+            .inner
+            .context()
+            .sign_initial_host_identity_anchor(bindings)
+            .map_err(invalid_argument)?;
+        to_py_object(py, &anchor)
+    }
+
+    /// Sign a HostIdentityAnchor update continuing from `previous_anchor_id`.
+    fn sign_host_identity_anchor_update(
+        &self,
+        py: Python<'_>,
+        previous_anchor_id: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let anchor = self
+            .inner
+            .context()
+            .sign_host_identity_anchor_update(previous_anchor_id)
+            .map_err(invalid_argument)?;
+        to_py_object(py, &anchor)
+    }
 }

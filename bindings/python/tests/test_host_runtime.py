@@ -5,7 +5,7 @@ import tempfile
 
 import pytest
 
-from did_sdk import DidSdkError, HostRuntime
+from did_sdk import DidSdkError, HostRuntime, InvalidArgumentError
 
 
 def test_host_runtime_initializes_and_signs():
@@ -90,5 +90,48 @@ def test_host_runtime_child_session_inherits_identity():
         assert proof["host_did"] == parent.host_did
         with pytest.raises(DidSdkError):
             child.rotate()
+
+    asyncio.run(run())
+
+
+def test_host_runtime_accepts_binding_and_signs_host_identity_anchor():
+    async def run():
+        host = await HostRuntime.initialize_main(
+            tempfile.mkdtemp(prefix="did-sdk-host-")
+        )
+        host_ref = host.host_ref()
+        claims = {
+            "issuer": "did:key:z6MkTestAuthority",
+            "subject_kind": "address",
+            "subject_id": "alice@example.com",
+            "host_id": host.host_id,
+            "role": None,
+            "scope": None,
+            "workspace": None,
+            "valid_from": 1_700_000_000,
+            "valid_until": None,
+            "binding_state": "active",
+            "initial_host_key_binding_hash": host_ref["host_key_binding_hash"],
+            "initial_hkb_generation": host_ref["generation"],
+            "issuer_host": host_ref,
+        }
+
+        acceptance = host.accept_principal_host_binding(claims)
+        assert acceptance["purpose"] == "host.principal-binding.accept"
+        assert acceptance["host_id"] == host.host_id
+        assert acceptance["host_did"] == host.host_did
+        assert (
+            acceptance["host_key_binding_hash"]
+            == host_ref["host_key_binding_hash"]
+        )
+
+        anchor = host.sign_host_identity_anchor_update("anchor:previous")
+        assert anchor["claim"]["profile"] == "host.identity-anchor/v1"
+        assert anchor["claim"]["host_key_binding"]["host_id"] == host.host_id
+        assert anchor["claim"]["previous_anchor_id"] == "anchor:previous"
+        assert anchor["host_proof"]["purpose"] == "host.identity-anchor"
+
+        with pytest.raises(InvalidArgumentError):
+            host.sign_initial_host_identity_anchor([])
 
     asyncio.run(run())

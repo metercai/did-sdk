@@ -1105,4 +1105,48 @@ impl HostRuntime {
         let inner = did_sdk::host::HostRuntime::from_child_session(session).map_err(to_napi_err)?;
         Ok(Self { inner })
     }
+
+    /// Sign a proposed PrincipalHostBinding claim set with this Host's current key.
+    #[napi]
+    pub fn accept_principal_host_binding(
+        &self,
+        claims: serde_json::Value,
+    ) -> napi::Result<serde_json::Value> {
+        let claims: did_sdk::host::HostBindingClaims = parse_json(claims)?;
+        let proof = did_sdk::host::accept_principal_host_binding(&self.inner.context(), &claims)
+            .map_err(invalid_argument)?;
+        to_json(&proof)
+    }
+
+    /// Sign the first HostIdentityAnchor for this Host using supplied initial authority bindings.
+    #[napi]
+    pub fn sign_initial_host_identity_anchor(
+        &self,
+        initial_authority_host_bindings: Vec<serde_json::Value>,
+    ) -> napi::Result<serde_json::Value> {
+        let bindings = initial_authority_host_bindings
+            .into_iter()
+            .map(parse_json::<did_sdk::host::PrincipalHostBinding>)
+            .collect::<napi::Result<Vec<_>>>()?;
+        let anchor = self
+            .inner
+            .context()
+            .sign_initial_host_identity_anchor(bindings)
+            .map_err(invalid_argument)?;
+        to_json(&anchor)
+    }
+
+    /// Sign a HostIdentityAnchor update continuing from `previous_anchor_id`.
+    #[napi]
+    pub fn sign_host_identity_anchor_update(
+        &self,
+        previous_anchor_id: String,
+    ) -> napi::Result<serde_json::Value> {
+        let anchor = self
+            .inner
+            .context()
+            .sign_host_identity_anchor_update(previous_anchor_id)
+            .map_err(invalid_argument)?;
+        to_json(&anchor)
+    }
 }
