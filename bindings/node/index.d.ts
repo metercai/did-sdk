@@ -100,6 +100,20 @@ export declare class DidSdk {
   static verifyAttestedVcAnchor(attested: any, vc: any, expectedNonce: string, expectedSigner: string, now: bigint): any
   static verifyHostedAnchorClaim(anchor: any, context: any): void
   static verifyServiceIdentityBinding(binding: any): void
+  /**
+   * Verify a HostLicense v1's own proofs (authority, Host, embedded issuer chain).
+   *
+   * Root-chain relationships, expiry and authority/Host currentness remain verifier policy.
+   */
+  static verifyHostLicenseProofs(license: any): void
+  /**
+   * Author a transferable HostLicense v1 grant as the Advanced Service issuer.
+   *
+   * `signer` receives the canonical claims hex and returns the Ed25519 signature
+   * (hex or `{ signatureHex }`). The licensed Host later completes the grant; this side
+   * never receives the licensed Host key.
+   */
+  static authorHostLicenseGrant(issuerDid: string, claims: any, signer: (arg: string) => any): Promise<any>
   static isServiceIdentityBindingActive(binding: any, now: bigint): boolean
   /** Compute the immutable PrincipalHostBinding claims hash used by ActorContext. */
   static principalHostBindingHash(binding: any): string
@@ -191,6 +205,8 @@ export declare class HostRuntime {
    * `signer` receives the canonical claims hex and returns the issuer Sr25519 signature.
    */
   issueAuthorityDelegation(issuer: string, claims: any, signer: (arg: string) => any): Promise<any>
+  /** Complete a platform-authored HostLicense grant with this Host's proof. */
+  completeHostLicenseGrant(grant: any): any
   /** Sign the first HostIdentityAnchor for this Host using supplied initial authority bindings. */
   signInitialHostIdentityAnchor(initialAuthorityHostBindings: Array<any>): any
   /** Sign a HostIdentityAnchor update continuing from `previous_anchor_id`. */

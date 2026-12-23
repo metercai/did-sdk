@@ -15,9 +15,10 @@ pub use authority_delegation::{
     AuthorityDelegationVerificationContext, issue_authority_delegation,
 };
 pub use host_license::{
-    HOST_LICENSE_AUTHORITY_SCHEME, HOST_LICENSE_ISSUE_PURPOSE, HostLicense, HostLicenseClaims,
-    HostLicenseIssuerChain, HostLicenseIssuerSigner, HostLicenseVerificationContext,
-    issue_host_license,
+    HOST_LICENSE_AUTHORITY_SCHEME, HOST_LICENSE_GRANT_PROFILE, HOST_LICENSE_ISSUE_PURPOSE,
+    HostLicense, HostLicenseClaims, HostLicenseGrant, HostLicenseIssuerChain,
+    HostLicenseIssuerSigner, HostLicenseVerificationContext, author_host_license_grant,
+    complete_host_license_grant, issue_host_license,
 };
 pub use service_identity_binding::{
     SERVICE_IDENTITY_BINDING_AUTHORITY_SCHEME, SERVICE_IDENTITY_BINDING_ISSUE_PURPOSE,

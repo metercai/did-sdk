@@ -25,6 +25,12 @@ use super::{
 pub const HOST_LICENSE_ISSUE_PURPOSE: &str = "credential.host-license.issue";
 /// Authority proof scheme for the Advanced Service issuer DID.
 pub const HOST_LICENSE_AUTHORITY_SCHEME: &str = super::DID_KEY_ED25519_AUTHORITY_SCHEME;
+/// Exact wire profile of the transferable HostLicense grant envelope.
+///
+/// A grant is an issuance carrier, not a credential accepted by verifiers: it carries the
+/// platform-authored claims and authority proof, while the licensed Host still supplies the
+/// required `issuer_host_proof` through `complete_host_license_grant`.
+pub const HOST_LICENSE_GRANT_PROFILE: &str = "credential.host-license-grant/v1";
 
 /// Advanced Service issuer authority chain: ServiceIdentityBinding plus optional
 /// AuthorityDelegation v2 from root/governance.
@@ -196,6 +202,75 @@ pub struct HostLicense {
     pub authority_proof: ProviderAuthorityProof,
     /// Licensed Host execution proof over the same claims.
     pub issuer_host_proof: HostExecutionProof,
+}
+
+/// Platform-authored HostLicense grant for the licensed Host to complete.
+///
+/// The authority proof signs the same canonical claims input as the eventual HostLicense. The
+/// licensed Host verifies that proof and adds its own Host execution proof; the platform never
+/// needs the licensed Host's key. Carrying the grant as this distinct profile prevents an
+/// incomplete license from being mistaken for a verifiable HostLicense.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostLicenseGrant {
+    /// Exact grant profile identifier.
+    pub profile: String,
+    /// Signed claims the licensed Host must co-sign.
+    pub claims: HostLicenseClaims,
+    /// Advanced Service issuer DID authority proof over `claims`.
+    pub authority_proof: ProviderAuthorityProof,
+}
+
+impl HostLicenseGrant {
+    /// Validate the grant envelope and claim shapes without verifying signatures.
+    pub fn validate_shape(&self) -> Result<(), ProviderCredentialError> {
+        if self.profile != HOST_LICENSE_GRANT_PROFILE {
+            return Err(ProviderCredentialError::UnsupportedProfile(
+                self.profile.clone(),
+            ));
+        }
+        self.claims.validate()?;
+        if self.authority_proof.scheme != HOST_LICENSE_AUTHORITY_SCHEME {
+            return Err(ProviderCredentialError::AuthorityRejected(format!(
+                "authority proof scheme must be {HOST_LICENSE_AUTHORITY_SCHEME}"
+            )));
+        }
+        if !self.authority_proof.data.is_object() {
+            return Err(ProviderCredentialError::AuthorityRejected(
+                "authority proof data must be an object".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Canonical signing input for the platform authority proof.
+    pub fn signing_input(&self) -> Result<Vec<u8>, ProviderCredentialError> {
+        self.claims.signing_input()
+    }
+
+    /// Verify the Advanced Service issuer DID authority proof.
+    pub fn verify_authority_signature(
+        &self,
+        signing_input: &[u8],
+    ) -> Result<(), ProviderCredentialError> {
+        verify_did_key_ed25519_authority_proof(
+            &self.authority_proof,
+            &self.claims.issuer,
+            signing_input,
+        )
+    }
+
+    /// Validate the grant, verify its authority proof and the embedded issuer-chain proofs.
+    ///
+    /// Root-chain relationships, issuer/Host currentness and the license expiry remain the
+    /// verifier's authority-policy step, exactly as for [`HostLicense`].
+    pub fn verify_proofs(&self) -> Result<(), ProviderCredentialError> {
+        self.validate_shape()?;
+        let input = self.signing_input()?;
+        self.verify_authority_signature(&input)?;
+        self.claims.issuer_chain.verify_proofs()?;
+        Ok(())
+    }
 }
 
 /// Trust context required to validate the HostLicense issuer chain.
@@ -395,6 +470,75 @@ pub async fn issue_host_license(
                 "signature": hex::encode(signature),
             }),
         },
+        issuer_host_proof,
+    };
+    license.verify_proofs()?;
+    Ok(license)
+}
+
+/// Author a transferable HostLicense grant for a licensed Host to complete.
+///
+/// Unlike [`issue_host_license`], this side never sees the licensed Host key. The claims must
+/// already name the licensed Host (`subject_host`, `host_id` and `issuer_host`). The licensed
+/// Host verifies this grant and signs its Host proof with
+/// [`complete_host_license_grant`].
+pub async fn author_host_license_grant(
+    authority: &dyn HostLicenseIssuerSigner,
+    claims: HostLicenseClaims,
+) -> Result<HostLicenseGrant, ProviderCredentialError> {
+    claims.validate()?;
+    if claims.issuer != authority.issuer_did() {
+        return Err(ProviderCredentialError::AuthorityRejected(
+            "issuer claim does not match the Advanced Service issuer signer".into(),
+        ));
+    }
+    claims.issuer_chain.verify_proofs()?;
+    let input = claims.signing_input()?;
+    let signature = authority
+        .sign_host_license_claims(&input)
+        .await
+        .map_err(|error| ProviderCredentialError::SigningFailed(error.to_string()))?;
+    let grant = HostLicenseGrant {
+        profile: HOST_LICENSE_GRANT_PROFILE.into(),
+        claims,
+        authority_proof: ProviderAuthorityProof {
+            scheme: HOST_LICENSE_AUTHORITY_SCHEME.into(),
+            data: serde_json::json!({
+                "signer": authority.issuer_did(),
+                "signature": hex::encode(signature),
+            }),
+        },
+    };
+    grant.verify_proofs()?;
+    Ok(grant)
+}
+
+/// Complete a platform-authored grant with the licensed Host's proof.
+///
+/// The licensed Host verifies the platform authority proof and embedded issuer-chain proofs,
+/// requires the grant to name this Host, then signs the same canonical claims input. Root-chain
+/// currentness and expiry remain verifier checks on the resulting [`HostLicense`].
+pub fn complete_host_license_grant(
+    licensed_host: &HostContext,
+    grant: HostLicenseGrant,
+) -> Result<HostLicense, ProviderCredentialError> {
+    grant.verify_proofs()?;
+    if grant.claims.issuer_host != licensed_host.host_ref() {
+        return Err(ProviderCredentialError::IssuerHostMismatch);
+    }
+    if grant.claims.host_id != licensed_host.host_id() {
+        return Err(ProviderCredentialError::AuthorityRejected(
+            "HostLicense host_id does not match the licensed Host Context".into(),
+        ));
+    }
+    let input = grant.claims.signing_input()?;
+    let issuer_host_proof = licensed_host
+        .sign_execution(HOST_LICENSE_ISSUE_PURPOSE, &input)
+        .map_err(|error| ProviderCredentialError::SigningFailed(error.to_string()))?;
+    let license = HostLicense {
+        profile: HOST_LICENSE_PROFILE.into(),
+        claims: grant.claims,
+        authority_proof: grant.authority_proof,
         issuer_host_proof,
     };
     license.verify_proofs()?;
@@ -694,6 +838,76 @@ mod tests {
         };
         assert!(matches!(
             license.verify_with_context(&expired),
+            Err(ProviderCredentialError::AuthorityRejected(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn grant_is_completed_by_the_licensed_host() {
+        let (runtime, _dir) = initialize_test_main().await;
+        let host = runtime.context();
+        let root = ChainKeySigner::new().await;
+        let issuer = LicenseIssuer::new().await;
+        let binding = issuer_binding(&host, &root, &issuer.issuer_did, None).await;
+        let claims = license_claims(
+            &issuer.issuer_did,
+            &host,
+            HostLicenseIssuerChain {
+                authority_delegation: None,
+                issuer_binding: binding,
+            },
+        );
+
+        let grant = author_host_license_grant(&issuer, claims.clone())
+            .await
+            .unwrap();
+        assert_eq!(grant.profile, HOST_LICENSE_GRANT_PROFILE);
+        assert!(grant.verify_proofs().is_ok());
+
+        let license = complete_host_license_grant(&host, grant).unwrap();
+        assert_eq!(license.profile, HOST_LICENSE_PROFILE);
+        assert_eq!(license.claims, claims);
+        license.verify_proofs().unwrap();
+        license
+            .verify_with_context(&HostLicenseVerificationContext {
+                root_ss58: &root.authority,
+                now: 100,
+                authority_delegation: None,
+            })
+            .unwrap();
+
+        // A Host that is not the named licensee cannot complete the grant.
+        let (other_runtime, _other_dir) = initialize_test_main().await;
+        let other = other_runtime.context();
+        let other_grant = author_host_license_grant(
+            &issuer,
+            license_claims(
+                &issuer.issuer_did,
+                &host,
+                license.claims.issuer_chain.clone(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            complete_host_license_grant(&other, other_grant),
+            Err(ProviderCredentialError::IssuerHostMismatch)
+        ));
+
+        // The platform proof binds the complete claims; tampering must be rejected.
+        let mut tampered = author_host_license_grant(
+            &issuer,
+            license_claims(
+                &issuer.issuer_did,
+                &host,
+                license.claims.issuer_chain.clone(),
+            ),
+        )
+        .await
+        .unwrap();
+        tampered.claims.hostname = "other.example.test".into();
+        assert!(matches!(
+            tampered.verify_proofs(),
             Err(ProviderCredentialError::AuthorityRejected(_))
         ));
     }

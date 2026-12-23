@@ -265,6 +265,36 @@ SIB validity window, root/delegation linkage and the AD `verify_with_context` B-
 Host-key/authority-role currentness of the embedded SIB/AD Host proofs remains the caller's
 authority policy step.
 
+#### 3.3.1 HostLicense grant carrier (implemented)
+
+Profile: `credential.host-license-grant/v1`. This is an **issuance carrier**, not a credential
+accepted by verifiers; it is not registered in `ProfileRegistry::CORE`. It exists so the Advanced
+Service platform can author the claims and authority proof without receiving the licensed Host
+key, and the licensed Host can add its required `issuer_host_proof` later:
+
+| Field | Type | Rule |
+|---|---|---|
+| `profile` | string | exactly `credential.host-license-grant/v1` |
+| `claims` | object | exactly the HostLicense v1 claims described in §3.3 |
+| `authority_proof` | object | the same Advanced issuer DID proof that will appear on the HostLicense |
+
+The platform side calls `author_host_license_grant(authority, claims)`, which validates the
+claims and issuer chain, signs the common Provider claims input with the configured Ed25519
+issuer, and returns the grant JSON. The platform never needs the licensed Host key. The customer
+licensed Host calls `complete_host_license_grant(licensed_host, grant)`: it validates the grant
+profile and claims, verifies the platform authority proof and embedded SIB/AD proofs, requires
+`claims.issuer_host` and `claims.host_id` to name this Host, then signs the same claims input
+with purpose `credential.host-license.issue`. The result is a normal
+`credential.host-license/v1` HostLicense with the grant's authority proof plus the Host proof.
+
+The grant can be transported as any JSON document/API response; the carrier profile prevents an
+incomplete license from being mistaken for a verifiable HostLicense. Root/delegation linkage,
+expiry, authority/Host currentness and the final HostLicense verification remain verifier policy
+steps. The Rust API is `author_host_license_grant` / `complete_host_license_grant` /
+`HostLicenseGrant`; Python and Node expose `author_host_license_grant` /
+`authorHostLicenseGrant`, `HostRuntime.complete_host_license_grant` /
+`completeHostLicenseGrant`, and `verify_host_license_proofs` / `verifyHostLicenseProofs`.
+
 ## 4. W3C and Anchor Host evidence
 
 ### 4.1 EmailBindingVC v1 (implemented)

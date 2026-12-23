@@ -959,6 +959,37 @@ impl DidSdk {
         binding.verify_proofs().map_err(invalid_argument)
     }
 
+    /// Verify a HostLicense v1's own proofs (authority, Host, embedded issuer chain).
+    ///
+    /// Root-chain relationships, expiry and authority/Host currentness remain verifier policy.
+    #[staticmethod]
+    fn verify_host_license_proofs(license: &Bound<'_, PyAny>) -> PyResult<()> {
+        let license: did_sdk::HostLicense = parse_py_object(license)?;
+        license.verify_proofs().map_err(invalid_argument)
+    }
+
+    /// Author a transferable HostLicense v1 grant as the Advanced Service issuer.
+    ///
+    /// `signer` receives the canonical claims bytes and returns the Ed25519 signature
+    /// (64 bytes or a hex string). The licensed Host later completes the grant with its own
+    /// Host proof; this side never receives the licensed Host key.
+    #[staticmethod]
+    fn author_host_license_grant<'py>(
+        py: Python<'py>,
+        issuer_did: String,
+        claims: &Bound<'_, PyAny>,
+        signer: Py<PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let claims: did_sdk::HostLicenseClaims = parse_py_object(claims)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let signer = PyHostLicenseIssuer { issuer_did, signer };
+            let grant = did_sdk::author_host_license_grant(&signer, claims)
+                .await
+                .map_err(invalid_argument)?;
+            Python::with_gil(|py| to_py_object(py, &grant))
+        })
+    }
+
     #[staticmethod]
     fn is_service_identity_binding_active(binding: &Bound<'_, PyAny>, now: u64) -> PyResult<bool> {
         let binding: did_sdk::ServiceIdentityBinding = parse_py_object(binding)?;
@@ -1279,6 +1310,24 @@ impl did_sdk::AuthorityDelegationAuthoritySigner for PySr25519AuthoritySigner {
 struct PyEmailBindingIssuer {
     issuer_did: String,
     signer: Py<PyAny>,
+}
+
+struct PyHostLicenseIssuer {
+    issuer_did: String,
+    signer: Py<PyAny>,
+}
+
+#[async_trait]
+impl did_sdk::HostLicenseIssuerSigner for PyHostLicenseIssuer {
+    fn issuer_did(&self) -> &str {
+        &self.issuer_did
+    }
+
+    async fn sign_host_license_claims(&self, signing_input: &[u8]) -> Result<Vec<u8>, CoreError> {
+        call_authority_signer(&self.signer, signing_input).map_err(|error| {
+            CoreError::SigningFailed(format!("HostLicense issuer signer failed: {error}"))
+        })
+    }
 }
 
 #[async_trait]
@@ -1641,6 +1690,18 @@ impl HostRuntime {
                 .map_err(invalid_argument)?;
             Python::with_gil(|py| to_py_object(py, &binding))
         })
+    }
+
+    /// Complete a platform-authored HostLicense grant with this Host's proof.
+    fn complete_host_license_grant(
+        &self,
+        py: Python<'_>,
+        grant: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let grant: did_sdk::HostLicenseGrant = parse_py_object(grant)?;
+        let license = did_sdk::complete_host_license_grant(&self.inner.context(), grant)
+            .map_err(invalid_argument)?;
+        to_py_object(py, &license)
     }
 
     /// Sign the first HostIdentityAnchor for this Host using supplied initial authority bindings.

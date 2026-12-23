@@ -1005,6 +1005,37 @@ impl DidSdk {
         binding.verify_proofs().map_err(invalid_argument)
     }
 
+    /// Verify a HostLicense v1's own proofs (authority, Host, embedded issuer chain).
+    ///
+    /// Root-chain relationships, expiry and authority/Host currentness remain verifier policy.
+    #[napi(js_name = "verifyHostLicenseProofs")]
+    pub fn verify_host_license_proofs(license: serde_json::Value) -> napi::Result<()> {
+        let license: did_sdk::HostLicense = parse_json(license)?;
+        license.verify_proofs().map_err(invalid_argument)
+    }
+
+    /// Author a transferable HostLicense v1 grant as the Advanced Service issuer.
+    ///
+    /// `signer` receives the canonical claims hex and returns the Ed25519 signature
+    /// (hex or `{ signatureHex }`). The licensed Host later completes the grant; this side
+    /// never receives the licensed Host key.
+    #[napi(js_name = "authorHostLicenseGrant")]
+    pub async fn author_host_license_grant(
+        issuer_did: String,
+        claims: serde_json::Value,
+        signer: ThreadsafeFunction<String, ErrorStrategy::Fatal>,
+    ) -> napi::Result<serde_json::Value> {
+        let claims: did_sdk::HostLicenseClaims = parse_json(claims)?;
+        let signer = JsHostLicenseIssuer {
+            issuer_did,
+            callback: signer,
+        };
+        let grant = did_sdk::author_host_license_grant(&signer, claims)
+            .await
+            .map_err(invalid_argument)?;
+        to_json(&grant)
+    }
+
     #[napi(js_name = "isServiceIdentityBindingActive")]
     pub fn is_service_identity_binding_active(
         binding: serde_json::Value,
@@ -1182,6 +1213,26 @@ impl did_sdk::AuthorityDelegationAuthoritySigner for JsSr25519AuthoritySigner {
 struct JsEmailBindingIssuer {
     issuer_did: String,
     callback: ThreadsafeFunction<String, ErrorStrategy::Fatal>,
+}
+
+struct JsHostLicenseIssuer {
+    issuer_did: String,
+    callback: ThreadsafeFunction<String, ErrorStrategy::Fatal>,
+}
+
+#[async_trait]
+impl did_sdk::HostLicenseIssuerSigner for JsHostLicenseIssuer {
+    fn issuer_did(&self) -> &str {
+        &self.issuer_did
+    }
+
+    async fn sign_host_license_claims(&self, signing_input: &[u8]) -> Result<Vec<u8>, CoreError> {
+        call_js_authority_signer(&self.callback, signing_input)
+            .await
+            .map_err(|error| {
+                CoreError::SigningFailed(format!("HostLicense issuer signer failed: {error}"))
+            })
+    }
 }
 
 #[async_trait]
@@ -1541,6 +1592,18 @@ impl HostRuntime {
             .await
             .map_err(invalid_argument)?;
         to_json(&binding)
+    }
+
+    /// Complete a platform-authored HostLicense grant with this Host's proof.
+    #[napi(js_name = "completeHostLicenseGrant")]
+    pub fn complete_host_license_grant(
+        &self,
+        grant: serde_json::Value,
+    ) -> napi::Result<serde_json::Value> {
+        let grant: did_sdk::HostLicenseGrant = parse_json(grant)?;
+        let license = did_sdk::complete_host_license_grant(&self.inner.context(), grant)
+            .map_err(invalid_argument)?;
+        to_json(&license)
     }
 
     /// Sign the first HostIdentityAnchor for this Host using supplied initial authority bindings.
