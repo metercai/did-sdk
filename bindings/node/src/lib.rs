@@ -955,4 +955,11 @@ impl HostRuntime {
             .map_err(to_napi_err)?;
         to_json(&proof)
     }
+
+    /// Rotate the Host main process to a new HostKeyBinding generation.
+    #[napi]
+    pub fn rotate(&self) -> napi::Result<serde_json::Value> {
+        let binding = self.inner.rotate().map_err(to_napi_err)?;
+        to_json(&binding)
+    }
 }

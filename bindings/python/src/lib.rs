@@ -1075,4 +1075,10 @@ impl HostRuntime {
             .map_err(to_pyerr)?;
         to_py_object(py, &proof)
     }
+
+    /// Rotate the Host main process to a new HostKeyBinding generation.
+    fn rotate(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let binding = self.inner.rotate().map_err(to_pyerr)?;
+        to_py_object(py, &binding)
+    }
 }

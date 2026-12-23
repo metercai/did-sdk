@@ -116,4 +116,6 @@ export declare class HostRuntime {
   signCurrent(payload: Buffer): Buffer
   /** Sign a Host execution proof for a purpose and exact payload. */
   signExecution(purpose: string, payload: Buffer): any
+  /** Rotate the Host main process to a new HostKeyBinding generation. */
+  rotate(): any
 }

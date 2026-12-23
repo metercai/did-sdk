@@ -45,4 +45,24 @@ describe("HostRuntime", () => {
       HostRuntime.openMain(join(tmpdir(), `missing-host-${process.pid}`))
     ).rejects.toMatchObject({ code: "DidSdkError" });
   });
+
+  test("rotates to the next HostKeyBinding generation", async () => {
+    const runtime = await HostRuntime.initializeMain(hostHome());
+    const previousDid = runtime.hostDid;
+
+    const binding = runtime.rotate();
+    expect(binding.generation).toBe(2);
+    expect(runtime.hostDid).not.toBe(previousDid);
+    expect(runtime.hostRef().generation).toBe(2);
+
+    const proof = runtime.signExecution(
+      "test.execution",
+      Buffer.from("payload")
+    );
+    expect(proof.generation).toBe(2);
+    expect(proof.host_did).toBe(runtime.hostDid);
+    expect(proof.host_key_binding_hash).toBe(
+      runtime.hostRef().host_key_binding_hash
+    );
+  });
 });

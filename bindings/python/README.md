@@ -43,5 +43,9 @@ async def main():
     proof = host.sign_execution("example.execution", b"payload")
     print(host_ref, proof)
 
+    # Host main 进程可显式轮换 HostKeyBinding generation。
+    binding = host.rotate()
+    print(binding["generation"], host.host_ref()["generation"])
+
 asyncio.run(main())
 ```

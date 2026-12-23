@@ -47,3 +47,26 @@ def test_host_runtime_missing_home_fails():
             )
 
     asyncio.run(run())
+
+
+def test_host_runtime_rotates_generation():
+    async def run():
+        host = await HostRuntime.initialize_main(
+            tempfile.mkdtemp(prefix="did-sdk-host-")
+        )
+        previous_did = host.host_did
+
+        binding = host.rotate()
+        assert binding["generation"] == 2
+        assert host.host_did != previous_did
+        assert host.host_ref()["generation"] == 2
+
+        proof = host.sign_execution("test.execution", b"payload")
+        assert proof["generation"] == 2
+        assert proof["host_did"] == host.host_did
+        assert (
+            proof["host_key_binding_hash"]
+            == host.host_ref()["host_key_binding_hash"]
+        )
+
+    asyncio.run(run())
