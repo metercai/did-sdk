@@ -48,6 +48,18 @@ class HostRuntime:
         host_acceptance: Dict[str, Any],
         signer: Callable[[bytes], Union[bytes, str]],
     ) -> Any: ...
+    def issue_service_identity_binding(
+        self,
+        authority: str,
+        claims: Dict[str, Any],
+        signer: Callable[[bytes], Union[bytes, str]],
+    ) -> Any: ...
+    def issue_authority_delegation(
+        self,
+        issuer: str,
+        claims: Dict[str, Any],
+        signer: Callable[[bytes], Union[bytes, str]],
+    ) -> Any: ...
     def sign_initial_host_identity_anchor(
         self, initial_authority_host_bindings: List[Dict[str, Any]]
     ) -> Dict[str, Any]: ...
@@ -253,5 +265,9 @@ class DidSdk:
     def verify_principal_host_binding(
         binding: Dict[str, Any], authority_did: str
     ) -> Any: ...
+    @staticmethod
+    def verify_authority_delegation_proofs(binding: Dict[str, Any]) -> None: ...
+    @staticmethod
+    def sr25519_sign_with_seed(seed_hex: str, payload: bytes) -> bytes: ...
     @staticmethod
     def ed25519_sign_with_seed(seed_hex: str, payload: bytes) -> bytes: ...

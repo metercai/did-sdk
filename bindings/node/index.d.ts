@@ -100,6 +100,14 @@ export declare class DidSdk {
    * authority lifecycle and Host key/identity currentness are outside this check.
    */
   static verifyPrincipalHostBinding(binding: any, authorityDid: string): Promise<void>
+  /**
+   * Verify an AuthorityDelegation v2's shape and built-in authority/Host proofs.
+   *
+   * Participant-to-operator mapping and the active PrincipalHostBinding context are
+   * separate chain-owner verifier duties (`verify_with_context` in Rust).
+   */
+  static verifyAuthorityDelegationProofs(binding: any): void
+  static sr25519SignWithSeed(seedHex: string, payload: Buffer): Buffer
   static ed25519SignWithSeed(seedHex: string, payload: Buffer): Buffer
 }
 /**
@@ -151,6 +159,19 @@ export declare class HostRuntime {
    * the caller's responsibility.
    */
   issuePrincipalHostBinding(issuerDid: string, claims: any, hostAcceptance: any, signer: (arg: string) => any): Promise<any>
+  /**
+   * Issue a ServiceIdentityBinding v1 as the authority Host.
+   *
+   * `signer` receives the canonical claims hex and returns the authority Sr25519
+   * signature (hex or `{ signatureHex }`). `authority` is the SS58 chain account.
+   */
+  issueServiceIdentityBinding(authority: string, claims: any, signer: (arg: string) => any): Promise<any>
+  /**
+   * Issue an AuthorityDelegation v2 as the authority Host.
+   *
+   * `signer` receives the canonical claims hex and returns the issuer Sr25519 signature.
+   */
+  issueAuthorityDelegation(issuer: string, claims: any, signer: (arg: string) => any): Promise<any>
   /** Sign the first HostIdentityAnchor for this Host using supplied initial authority bindings. */
   signInitialHostIdentityAnchor(initialAuthorityHostBindings: Array<any>): any
   /** Sign a HostIdentityAnchor update continuing from `previous_anchor_id`. */

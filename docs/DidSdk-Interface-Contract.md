@@ -1850,14 +1850,17 @@ HostKeyBinding generation. `issueChildSession`/`issue_child_session` returns the
 HostDID-seed-bearing child-session payload and `HostRuntime.fromChildSession`/`from_child_session`
 constructs an inheriting child handle (child handles cannot rotate). Both initial factories return
 an awaitable; missing/corrupt state never creates a Host, and no binding constructs a Host
-implicitly. HostContext-consuming credential issuance remains Rust-only.
+implicitly. HostContext-consuming issuance of PrincipalHostBinding, ServiceIdentityBinding v1
+and AuthorityDelegation v2 is exposed through the HostRuntime handle; HostLicense v1 and
+EmailBindingVC issuance remain Rust-only.
 
 HostRuntime handles also expose the Host-side acceptance and currentness proofs:
 `acceptPrincipalHostBinding`/`accept_principal_host_binding` signs proposed PrincipalHostBinding
 claims; `signInitialHostIdentityAnchor`/`sign_initial_host_identity_anchor` and
 `signHostIdentityAnchorUpdate`/`sign_host_identity_anchor_update` produce HostIdentityAnchor
-bodies. Authority role/registry checks, HostBinding issuance by authorities and chain-owner
-submission remain caller responsibilities.
+bodies. Authority-side HostBinding issuance is exposed through
+`issuePrincipalHostBinding`/`issue_principal_host_binding`; authority role/registry checks,
+authority lifecycle and chain-owner submission remain caller responsibilities.
 
 Anchor verification is available as signer-pinned helpers:
 

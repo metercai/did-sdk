@@ -955,6 +955,33 @@ impl DidSdk {
         })
     }
 
+    /// Verify an AuthorityDelegation v2's shape and built-in authority/Host proofs.
+    ///
+    /// Participant-to-operator mapping and the active PrincipalHostBinding context are
+    /// separate chain-owner verifier duties (`verify_with_context` in Rust).
+    #[staticmethod]
+    fn verify_authority_delegation_proofs(binding: &Bound<'_, PyAny>) -> PyResult<()> {
+        let binding: did_sdk::AuthorityDelegation = parse_py_object(binding)?;
+        binding.verify_proofs().map_err(invalid_argument)
+    }
+
+    #[staticmethod]
+    fn sr25519_sign_with_seed(
+        py: Python<'_>,
+        seed_hex: &str,
+        payload: Vec<u8>,
+    ) -> PyResult<Py<PyBytes>> {
+        let seed = hex::decode(seed_hex)
+            .map_err(|error| PyValueError::new_err(format!("invalid seed hex: {error}")))?;
+        let seed: [u8; 32] = seed
+            .try_into()
+            .map_err(|_| PyValueError::new_err("seed must be 32 bytes"))?;
+        Ok(bytes(
+            py,
+            did_sdk::keyvault_core::crypto::sr25519::sign_with_seed(&seed, &payload),
+        ))
+    }
+
     #[staticmethod]
     fn ed25519_sign_with_seed(
         py: Python<'_>,
@@ -1127,6 +1154,29 @@ fn _did_sdk(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
+fn call_authority_signer(signer: &Py<PyAny>, signing_input: &[u8]) -> PyResult<Vec<u8>> {
+    Python::with_gil(|py| -> PyResult<Vec<u8>> {
+        let result = signer.bind(py).call1((PyBytes::new(py, signing_input),))?;
+        let signature = if let Ok(bytes) = result.extract::<Vec<u8>>() {
+            bytes
+        } else if let Ok(hex_value) = result.extract::<String>() {
+            hex::decode(hex_value).map_err(|error| {
+                PyValueError::new_err(format!("authority signer returned invalid hex: {error}"))
+            })?
+        } else {
+            return Err(PyTypeError::new_err(
+                "authority signer must return bytes or a hex string",
+            ));
+        };
+        if signature.len() != 64 {
+            return Err(PyValueError::new_err(
+                "authority signer must return 64 signature bytes",
+            ));
+        }
+        Ok(signature)
+    })
+}
+
 struct PyHostBindingAuthoritySigner {
     issuer_did: String,
     signer: Py<PyAny>,
@@ -1139,33 +1189,49 @@ impl did_sdk::host::HostBindingAuthoritySigner for PyHostBindingAuthoritySigner 
     }
 
     async fn sign_host_binding_claims(&self, claims_input: &[u8]) -> Result<Vec<u8>, CoreError> {
-        Python::with_gil(|py| -> PyResult<Vec<u8>> {
-            let result = self
-                .signer
-                .bind(py)
-                .call1((PyBytes::new(py, claims_input),))?;
-            let signature = if let Ok(bytes) = result.extract::<Vec<u8>>() {
-                bytes
-            } else if let Ok(hex_value) = result.extract::<String>() {
-                hex::decode(hex_value).map_err(|error| {
-                    PyValueError::new_err(format!(
-                        "HostBinding authority signer returned invalid hex: {error}"
-                    ))
-                })?
-            } else {
-                return Err(PyTypeError::new_err(
-                    "HostBinding authority signer must return bytes or a hex string",
-                ));
-            };
-            if signature.len() != 64 {
-                return Err(PyValueError::new_err(
-                    "HostBinding authority signer must return 64 signature bytes",
-                ));
-            }
-            Ok(signature)
-        })
-        .map_err(|error| {
+        call_authority_signer(&self.signer, claims_input).map_err(|error| {
             CoreError::SigningFailed(format!("HostBinding authority signer failed: {error}"))
+        })
+    }
+}
+
+struct PySr25519AuthoritySigner {
+    authority: String,
+    signer: Py<PyAny>,
+}
+
+#[async_trait]
+impl did_sdk::ServiceIdentityBindingAuthoritySigner for PySr25519AuthoritySigner {
+    fn authority(&self) -> &str {
+        &self.authority
+    }
+
+    async fn sign_service_identity_binding_claims(
+        &self,
+        signing_input: &[u8],
+    ) -> Result<Vec<u8>, CoreError> {
+        call_authority_signer(&self.signer, signing_input).map_err(|error| {
+            CoreError::SigningFailed(format!(
+                "ServiceIdentityBinding authority signer failed: {error}"
+            ))
+        })
+    }
+}
+
+#[async_trait]
+impl did_sdk::AuthorityDelegationAuthoritySigner for PySr25519AuthoritySigner {
+    fn issuer(&self) -> &str {
+        &self.authority
+    }
+
+    async fn sign_authority_delegation_claims(
+        &self,
+        signing_input: &[u8],
+    ) -> Result<Vec<u8>, CoreError> {
+        call_authority_signer(&self.signer, signing_input).map_err(|error| {
+            CoreError::SigningFailed(format!(
+                "AuthorityDelegation authority signer failed: {error}"
+            ))
         })
     }
 }
@@ -1356,6 +1422,53 @@ impl HostRuntime {
             )
             .await
             .map_err(invalid_argument)?;
+            Python::with_gil(|py| to_py_object(py, &binding))
+        })
+    }
+
+    /// Issue a ServiceIdentityBinding v1 as the authority Host.
+    ///
+    /// `signer` receives the canonical claims bytes and returns the authority Sr25519
+    /// signature (64 bytes or a hex string). `authority` is the SS58 chain account.
+    /// Authority role, HostBinding and Host currentness policy remain the caller's.
+    fn issue_service_identity_binding<'py>(
+        &self,
+        py: Python<'py>,
+        authority: String,
+        claims: &Bound<'_, PyAny>,
+        signer: Py<PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let claims: did_sdk::ServiceIdentityBindingClaims = parse_py_object(claims)?;
+        let host = self.inner.context().clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let signer = PySr25519AuthoritySigner { authority, signer };
+            let binding = did_sdk::issue_service_identity_binding(&host, &signer, claims)
+                .await
+                .map_err(invalid_argument)?;
+            Python::with_gil(|py| to_py_object(py, &binding))
+        })
+    }
+
+    /// Issue an AuthorityDelegation v2 as the authority Host.
+    ///
+    /// `signer` receives the canonical claims bytes and returns the issuer Sr25519 signature.
+    fn issue_authority_delegation<'py>(
+        &self,
+        py: Python<'py>,
+        issuer: String,
+        claims: &Bound<'_, PyAny>,
+        signer: Py<PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let claims: did_sdk::AuthorityDelegationClaims = parse_py_object(claims)?;
+        let host = self.inner.context().clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let signer = PySr25519AuthoritySigner {
+                authority: issuer,
+                signer,
+            };
+            let binding = did_sdk::issue_authority_delegation(&host, &signer, claims)
+                .await
+                .map_err(invalid_argument)?;
             Python::with_gil(|py| to_py_object(py, &binding))
         })
     }

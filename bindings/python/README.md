@@ -105,3 +105,30 @@ asyncio.run(main())
 签名校验覆盖 HostBinding 结构、authority proof 和两个 Host proof；chain-owner 的 authority
 生命周期、Host key 与 identity currentness 策略仍由调用方/chain-owner 验证。当前只暴露
 HostBinding 的授权侧签发；其它 Provider VC/Anchor 的授权侧签发仍在 Rust。
+
+## Provider Credential 授权侧签发
+
+`HostRuntime` 同时作为 authority Host 签发 `ServiceIdentityBinding` v1 和
+`AuthorityDelegation` v2。两者使用 Sr25519 chain-account authority，`authority`/`issuer` 为
+SS58；signer callback 接收 claims 规范化字节并返回 64 字节签名。校验只覆盖内建 proof，
+authority 角色、registry、Participant 映射与 Host currentness 仍由 chain-owner / 调用方检查。
+
+```python
+# authority Host 已初始化；SEED 仅用于测试，生产应使用 KeyVault/HSM
+sib = await authority.issue_service_identity_binding(
+    AUTHORITY_SS58,
+    sib_claims,
+    lambda input_bytes: DidSdk.sr25519_sign_with_seed(SEED, input_bytes),
+)
+DidSdk.verify_service_identity_binding(sib)
+
+delegation = await authority.issue_authority_delegation(
+    AUTHORITY_SS58,
+    ad_claims,
+    lambda input_bytes: DidSdk.sr25519_sign_with_seed(SEED, input_bytes),
+)
+DidSdk.verify_authority_delegation_proofs(delegation)
+```
+
+`DidSdk.sr25519_sign_with_seed` 和 `ed25519_sign_with_seed` 是 golden vector/测试辅助函数。
+当前 HostLicense v1 与 EmailBindingVC 的 HostContext 签发仍在 Rust。

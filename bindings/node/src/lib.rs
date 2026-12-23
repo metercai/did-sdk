@@ -1003,6 +1003,28 @@ impl DidSdk {
         Ok(())
     }
 
+    /// Verify an AuthorityDelegation v2's shape and built-in authority/Host proofs.
+    ///
+    /// Participant-to-operator mapping and the active PrincipalHostBinding context are
+    /// separate chain-owner verifier duties (`verify_with_context` in Rust).
+    #[napi(js_name = "verifyAuthorityDelegationProofs")]
+    pub fn verify_authority_delegation_proofs(binding: serde_json::Value) -> napi::Result<()> {
+        let binding: did_sdk::AuthorityDelegation = parse_json(binding)?;
+        binding.verify_proofs().map_err(invalid_argument)
+    }
+
+    #[napi(js_name = "sr25519SignWithSeed")]
+    pub fn sr25519_sign_with_seed(seed_hex: String, payload: Buffer) -> napi::Result<Buffer> {
+        let seed = hex::decode(seed_hex)
+            .map_err(|error| napi::Error::from_reason(format!("InvalidArgument: {error}")))?;
+        let seed: [u8; 32] = seed
+            .try_into()
+            .map_err(|_| napi::Error::from_reason("InvalidArgument: seed must be 32 bytes"))?;
+        Ok(Buffer::from(
+            did_sdk::keyvault_core::crypto::sr25519::sign_with_seed(&seed, payload.as_ref()),
+        ))
+    }
+
     #[napi(js_name = "ed25519SignWithSeed")]
     pub fn ed25519_sign_with_seed(seed_hex: String, payload: Buffer) -> napi::Result<Buffer> {
         let seed = hex::decode(seed_hex)
@@ -1014,6 +1036,43 @@ impl DidSdk {
             did_sdk::keyvault_core::crypto::ed25519::sign_with_seed(&seed, payload.as_ref()),
         ))
     }
+}
+
+async fn call_js_authority_signer(
+    callback: &ThreadsafeFunction<String, ErrorStrategy::Fatal>,
+    signing_input: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    let input = hex::encode(signing_input);
+    let value: serde_json::Value = callback
+        .call_async(input)
+        .await
+        .map_err(|error| CoreError::SigningFailed(format!("authority signer failed: {error}")))?;
+    let signature_hex = match &value {
+        serde_json::Value::String(signature) => signature.clone(),
+        serde_json::Value::Object(map) => map
+            .get("signatureHex")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                CoreError::SigningFailed(
+                    "authority signer returned an object without signatureHex".into(),
+                )
+            })?,
+        _ => {
+            return Err(CoreError::SigningFailed(
+                "authority signer must return a hex string or {signatureHex}".into(),
+            ));
+        }
+    };
+    let signature = hex::decode(signature_hex).map_err(|error| {
+        CoreError::SigningFailed(format!("authority signer returned invalid hex: {error}"))
+    })?;
+    if signature.len() != 64 {
+        return Err(CoreError::SigningFailed(
+            "authority signer must return 64 signature bytes".into(),
+        ));
+    }
+    Ok(signature)
 }
 
 struct JsHostBindingAuthoritySigner {
@@ -1028,40 +1087,56 @@ impl did_sdk::host::HostBindingAuthoritySigner for JsHostBindingAuthoritySigner 
     }
 
     async fn sign_host_binding_claims(&self, claims_input: &[u8]) -> Result<Vec<u8>, CoreError> {
-        let input = hex::encode(claims_input);
-        let value: serde_json::Value = self.callback.call_async(input).await.map_err(|error| {
-            CoreError::SigningFailed(format!("HostBinding authority signer failed: {error}"))
-        })?;
-        let signature_hex = match &value {
-            serde_json::Value::String(signature) => signature.clone(),
-            serde_json::Value::Object(map) => map
-                .get("signatureHex")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .ok_or_else(|| {
-                    CoreError::SigningFailed(
-                        "HostBinding authority signer returned an object without signatureHex"
-                            .into(),
-                    )
-                })?,
-            _ => {
-                return Err(CoreError::SigningFailed(
-                    "HostBinding authority signer must return a hex string or {signatureHex}"
-                        .into(),
-                ));
-            }
-        };
-        let signature = hex::decode(signature_hex).map_err(|error| {
-            CoreError::SigningFailed(format!(
-                "HostBinding authority signer returned invalid hex: {error}"
-            ))
-        })?;
-        if signature.len() != 64 {
-            return Err(CoreError::SigningFailed(
-                "HostBinding authority signer must return 64 signature bytes".into(),
-            ));
-        }
-        Ok(signature)
+        call_js_authority_signer(&self.callback, claims_input)
+            .await
+            .map_err(|error| {
+                CoreError::SigningFailed(format!("HostBinding authority signer failed: {error}"))
+            })
+    }
+}
+
+struct JsSr25519AuthoritySigner {
+    authority: String,
+    callback: ThreadsafeFunction<String, ErrorStrategy::Fatal>,
+}
+
+#[async_trait]
+impl did_sdk::ServiceIdentityBindingAuthoritySigner for JsSr25519AuthoritySigner {
+    fn authority(&self) -> &str {
+        &self.authority
+    }
+
+    async fn sign_service_identity_binding_claims(
+        &self,
+        signing_input: &[u8],
+    ) -> Result<Vec<u8>, CoreError> {
+        call_js_authority_signer(&self.callback, signing_input)
+            .await
+            .map_err(|error| {
+                CoreError::SigningFailed(format!(
+                    "ServiceIdentityBinding authority signer failed: {error}"
+                ))
+            })
+    }
+}
+
+#[async_trait]
+impl did_sdk::AuthorityDelegationAuthoritySigner for JsSr25519AuthoritySigner {
+    fn issuer(&self) -> &str {
+        &self.authority
+    }
+
+    async fn sign_authority_delegation_claims(
+        &self,
+        signing_input: &[u8],
+    ) -> Result<Vec<u8>, CoreError> {
+        call_js_authority_signer(&self.callback, signing_input)
+            .await
+            .map_err(|error| {
+                CoreError::SigningFailed(format!(
+                    "AuthorityDelegation authority signer failed: {error}"
+                ))
+            })
     }
 }
 
@@ -1249,6 +1324,51 @@ impl HostRuntime {
             did_sdk::host::issue_principal_host_binding(&host, &signer, claims, host_acceptance)
                 .await
                 .map_err(invalid_argument)?;
+        to_json(&binding)
+    }
+
+    /// Issue a ServiceIdentityBinding v1 as the authority Host.
+    ///
+    /// `signer` receives the canonical claims hex and returns the authority Sr25519
+    /// signature (hex or `{ signatureHex }`). `authority` is the SS58 chain account.
+    #[napi(js_name = "issueServiceIdentityBinding")]
+    pub async fn issue_service_identity_binding(
+        &self,
+        authority: String,
+        claims: serde_json::Value,
+        signer: ThreadsafeFunction<String, ErrorStrategy::Fatal>,
+    ) -> napi::Result<serde_json::Value> {
+        let claims: did_sdk::ServiceIdentityBindingClaims = parse_json(claims)?;
+        let host = self.inner.context().clone();
+        let signer = JsSr25519AuthoritySigner {
+            authority,
+            callback: signer,
+        };
+        let binding = did_sdk::issue_service_identity_binding(&host, &signer, claims)
+            .await
+            .map_err(invalid_argument)?;
+        to_json(&binding)
+    }
+
+    /// Issue an AuthorityDelegation v2 as the authority Host.
+    ///
+    /// `signer` receives the canonical claims hex and returns the issuer Sr25519 signature.
+    #[napi(js_name = "issueAuthorityDelegation")]
+    pub async fn issue_authority_delegation(
+        &self,
+        issuer: String,
+        claims: serde_json::Value,
+        signer: ThreadsafeFunction<String, ErrorStrategy::Fatal>,
+    ) -> napi::Result<serde_json::Value> {
+        let claims: did_sdk::AuthorityDelegationClaims = parse_json(claims)?;
+        let host = self.inner.context().clone();
+        let signer = JsSr25519AuthoritySigner {
+            authority: issuer,
+            callback: signer,
+        };
+        let binding = did_sdk::issue_authority_delegation(&host, &signer, claims)
+            .await
+            .map_err(invalid_argument)?;
         to_json(&binding)
     }
 
