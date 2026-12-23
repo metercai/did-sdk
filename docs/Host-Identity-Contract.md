@@ -342,8 +342,9 @@ Implemented in `did_sdk::host`:
   (`verify_principal_host_binding` / `verifyPrincipalHostBinding`). These helper checks do not
   replace chain-owner authority lifecycle or Host currentness policy. Authority-side
   ServiceIdentityBinding v1 and AuthorityDelegation v2 issuance are also exposed through
-  `HostRuntime` with Sr25519 chain-account signer callbacks; HostLicense v1 and EmailBindingVC
-  issuance remain Rust-only.
+  `HostRuntime` with Sr25519 chain-account signer callbacks, and `EmailBindingVC` issuance is
+  exposed through `DidSdk` with an issuer Host handle and issuer signer callback. HostLicense v1
+  issuance remains Rust-only.
 - `HostChildSession::to_bytes()` / `from_bytes()` (explicit, sensitive payload)
 - with Cargo feature `test-host-provider`: `initialize_main_with_providers` and
   `open_main_with_providers`.

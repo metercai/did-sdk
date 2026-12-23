@@ -564,6 +564,38 @@ impl DidSdk {
         to_json(&vc)
     }
 
+    /// Issue a host-grounded EmailBindingVC.
+    ///
+    /// `issuerHost` signs the separate Host proof; `signer` receives the VC issuer
+    /// signing hex and returns the issuer signature. The installed request handler
+    /// must approve the VC issuance.
+    #[napi]
+    pub async fn issue_email_binding_vc(
+        &self,
+        issuer_host: &HostRuntime,
+        issuer_did: String,
+        request: serde_json::Value,
+        signer: ThreadsafeFunction<String, ErrorStrategy::Fatal>,
+    ) -> napi::Result<serde_json::Value> {
+        let request: JsEmailBindingVcIssueRequest = parse_json(request)?;
+        let host = issuer_host.inner.context().clone();
+        let issuer = Arc::new(JsEmailBindingIssuer {
+            issuer_did,
+            callback: signer,
+        });
+        let issued = self
+            .inner
+            .issue_email_binding_vc(&host, issuer, request.into(), None)
+            .await
+            .map_err(to_napi_err)?;
+        to_json(&serde_json::json!({
+            "credential": issued.credential,
+            "disclosures": issued.disclosures,
+            "anchor_id": issued.anchor_id,
+            "anchor_payload_hash": issued.anchor_payload_hash,
+        }))
+    }
+
     #[napi]
     pub async fn store_vc(&self, vc: serde_json::Value) -> napi::Result<String> {
         let vc: VerifiableCredential = serde_json::from_value(vc)
@@ -1137,6 +1169,51 @@ impl did_sdk::AuthorityDelegationAuthoritySigner for JsSr25519AuthoritySigner {
                     "AuthorityDelegation authority signer failed: {error}"
                 ))
             })
+    }
+}
+
+struct JsEmailBindingIssuer {
+    issuer_did: String,
+    callback: ThreadsafeFunction<String, ErrorStrategy::Fatal>,
+}
+
+#[async_trait]
+impl did_sdk::CredentialIssuer for JsEmailBindingIssuer {
+    fn issuer_did(&self) -> &str {
+        &self.issuer_did
+    }
+
+    async fn sign_credential(&self, signing_input: &[u8]) -> Result<did_sdk::Signature, CoreError> {
+        let signature = call_js_authority_signer(&self.callback, signing_input)
+            .await
+            .map_err(|error| {
+                CoreError::SigningFailed(format!("EmailBindingVC issuer signer failed: {error}"))
+            })?;
+        Ok(did_sdk::Signature(signature))
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct JsEmailBindingVcIssueRequest {
+    holder_did: String,
+    email: String,
+    subject_host: String,
+    #[serde(default)]
+    expiration_date: Option<String>,
+    #[serde(default)]
+    credential_status: Option<serde_json::Value>,
+}
+
+impl From<JsEmailBindingVcIssueRequest> for did_sdk::EmailBindingVcIssueRequest {
+    fn from(request: JsEmailBindingVcIssueRequest) -> Self {
+        Self {
+            holder_did: request.holder_did,
+            email: request.email,
+            subject_host: request.subject_host,
+            expiration_date: request.expiration_date,
+            credential_status: request.credential_status,
+        }
     }
 }
 

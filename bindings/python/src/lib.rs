@@ -545,6 +545,39 @@ impl DidSdk {
         })
     }
 
+    /// Issue a host-grounded EmailBindingVC.
+    ///
+    /// `issuer_host` signs the separate Host proof; `signer` receives the VC issuer
+    /// signing bytes and returns the issuer signature. The installed request handler
+    /// must approve the VC issuance. The subject Host / active PrincipalHostBinding,
+    /// issuer authority and anchor status remain caller/chain-owner policy.
+    fn issue_email_binding_vc<'py>(
+        &self,
+        py: Python<'py>,
+        issuer_host: PyRef<'_, HostRuntime>,
+        issuer_did: String,
+        request: &Bound<'_, PyAny>,
+        signer: Py<PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let request: PyEmailBindingVcIssueRequest = parse_py_object(request)?;
+        let host = issuer_host.inner.context().clone();
+        let inner = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let issuer = Arc::new(PyEmailBindingIssuer { issuer_did, signer });
+            let issued = inner
+                .issue_email_binding_vc(&host, issuer, request.into(), None)
+                .await
+                .map_err(to_pyerr)?;
+            let result = serde_json::json!({
+                "credential": issued.credential,
+                "disclosures": issued.disclosures,
+                "anchor_id": issued.anchor_id,
+                "anchor_payload_hash": issued.anchor_payload_hash,
+            });
+            Python::with_gil(|py| to_py_object(py, &result))
+        })
+    }
+
     /// 存储 VC，返回内容哈希（credential key）。
     fn store_vc<'py>(
         &self,
@@ -1233,6 +1266,49 @@ impl did_sdk::AuthorityDelegationAuthoritySigner for PySr25519AuthoritySigner {
                 "AuthorityDelegation authority signer failed: {error}"
             ))
         })
+    }
+}
+
+struct PyEmailBindingIssuer {
+    issuer_did: String,
+    signer: Py<PyAny>,
+}
+
+#[async_trait]
+impl did_sdk::CredentialIssuer for PyEmailBindingIssuer {
+    fn issuer_did(&self) -> &str {
+        &self.issuer_did
+    }
+
+    async fn sign_credential(&self, signing_input: &[u8]) -> Result<did_sdk::Signature, CoreError> {
+        let signature = call_authority_signer(&self.signer, signing_input).map_err(|error| {
+            CoreError::SigningFailed(format!("EmailBindingVC issuer signer failed: {error}"))
+        })?;
+        Ok(did_sdk::Signature(signature))
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PyEmailBindingVcIssueRequest {
+    holder_did: String,
+    email: String,
+    subject_host: String,
+    #[serde(default)]
+    expiration_date: Option<String>,
+    #[serde(default)]
+    credential_status: Option<serde_json::Value>,
+}
+
+impl From<PyEmailBindingVcIssueRequest> for did_sdk::EmailBindingVcIssueRequest {
+    fn from(request: PyEmailBindingVcIssueRequest) -> Self {
+        Self {
+            holder_did: request.holder_did,
+            email: request.email,
+            subject_host: request.subject_host,
+            expiration_date: request.expiration_date,
+            credential_status: request.credential_status,
+        }
     }
 }
 

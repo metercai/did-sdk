@@ -117,6 +117,10 @@ canonical claims bytes (bytes in Python, hex in Node): HostBinding uses an Ed255
 authority; ServiceIdentityBinding and AuthorityDelegation use an Sr25519 chain-account
 authority. These helpers verify the built-in proofs; chain-owner authority lifecycle, registry
 role and Host currentness policy remain the caller's responsibility.
+`DidSdk.issue_email_binding_vc` / `issueEmailBindingVc` issues a host-grounded
+`EmailBindingVC` through an issuer Host handle and issuer signer callback; the installed
+request handler must approve the issuance, and an existing EmailBinding anchor is referenced
+through `credentialStatus` (no new anchor is created).
 `SelfIdentityManager`, `SelfIdentityStateStore` and Self Identity lifecycle operations are
 **Rust-only** and are not available through either binding. Custom host `KeyVault` and
 `DidResolver` injection is also a Rust-only extension subset; bindings use the built-in keystore

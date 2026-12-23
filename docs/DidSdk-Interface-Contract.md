@@ -1851,8 +1851,9 @@ HostDID-seed-bearing child-session payload and `HostRuntime.fromChildSession`/`f
 constructs an inheriting child handle (child handles cannot rotate). Both initial factories return
 an awaitable; missing/corrupt state never creates a Host, and no binding constructs a Host
 implicitly. HostContext-consuming issuance of PrincipalHostBinding, ServiceIdentityBinding v1
-and AuthorityDelegation v2 is exposed through the HostRuntime handle; HostLicense v1 and
-EmailBindingVC issuance remain Rust-only.
+and AuthorityDelegation v2 is exposed through the HostRuntime handle, and EmailBindingVC
+issuance is exposed on DidSdk with an issuer Host handle; HostLicense v1 issuance remains
+Rust-only.
 
 HostRuntime handles also expose the Host-side acceptance and currentness proofs:
 `acceptPrincipalHostBinding`/`accept_principal_host_binding` signs proposed PrincipalHostBinding

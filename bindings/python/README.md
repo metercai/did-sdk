@@ -132,3 +132,30 @@ DidSdk.verify_authority_delegation_proofs(delegation)
 
 `DidSdk.sr25519_sign_with_seed` 和 `ed25519_sign_with_seed` 是 golden vector/测试辅助函数。
 当前 HostLicense v1 与 EmailBindingVC 的 HostContext 签发仍在 Rust。
+
+## EmailBindingVC 签发
+
+`DidSdk.issue_email_binding_vc` 接受 issuer Host handle、issuer DID、请求和 issuer signer callback，
+由 issuer Host 附加 `host_proof`。请求 handler 必须批准 `vc_issue`；`credential_status` 引用既有的
+EmailBinding anchor，不创建新 anchor。Python 请求字段使用 snake_case，Node 使用 camelCase。
+
+```python
+sdk.set_request_handler(lambda event: True)
+issuer = await HostRuntime.initialize_main(tempfile.mkdtemp())
+
+issued = await sdk.issue_email_binding_vc(
+    issuer,
+    ISSUER_DID,
+    {
+        "holder_did": HOLDER_DID,
+        "email": "alice@example.com",
+        "subject_host": issuer.host_id,
+    },
+    lambda input_bytes: DidSdk.ed25519_sign_with_seed(ISSUER_SEED, input_bytes),
+)
+verification = await sdk.verify_vc(issued["credential"])
+```
+
+返回 `{credential, disclosures, anchor_id, anchor_payload_hash}`。issuer authority、subject Host
+的 active PrincipalHostBinding、anchor 状态与 EmailBindingVC 的 verifier 检查仍是调用方责任。
+HostLicense v1 的 HostContext 签发仍在 Rust，等待 HostLicense 产品流程确认。

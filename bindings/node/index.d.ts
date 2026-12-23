@@ -61,6 +61,14 @@ export declare class DidSdk {
   createDid(): Promise<any>
   resolveDid(did: string): any | null
   issueSelfAssertedVc(claims: any): Promise<any>
+  /**
+   * Issue a host-grounded EmailBindingVC.
+   *
+   * `issuerHost` signs the separate Host proof; `signer` receives the VC issuer
+   * signing hex and returns the issuer signature. The installed request handler
+   * must approve the VC issuance.
+   */
+  issueEmailBindingVc(issuerHost: HostRuntime, issuerDid: string, request: any, signer: (arg: string) => any): Promise<any>
   storeVc(vc: any): Promise<string>
   getVc(vcHash: string): Promise<any | null>
   listVcs(): Promise<Array<any>>
