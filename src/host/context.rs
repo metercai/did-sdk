@@ -8,6 +8,7 @@
 use std::path::Path;
 
 use crate::DidSdkError;
+use crate::anchor_verifier::AnchorProofRoots;
 
 use super::key_binding::HostKeyBinding;
 use super::proof::HostExecutionProof;
@@ -77,6 +78,14 @@ impl HostContext {
     #[must_use]
     pub fn host_ref(&self) -> HostRef {
         HostRef::from_binding(&self.runtime.current_host_key_binding())
+    }
+
+    /// Read the verified Host trust roots from the Host scope store.
+    ///
+    /// Only a context created from a Host main runtime has store access; a child context
+    /// returns an error and must receive roots from its Host main.
+    pub async fn trust_roots(&self) -> Result<AnchorProofRoots, DidSdkError> {
+        self.runtime.trust_roots().await
     }
 
     /// Sign arbitrary bytes with the current HostDID.

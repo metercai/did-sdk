@@ -1890,15 +1890,22 @@ implementations and authenticate no Host or issuer. Host/profile issuance and ve
 Rust-only.
 
 The bindings expose the process Host handle with explicit lifecycle: Node
-`HostRuntime.initializeMain(hostHome, config?)` / `HostRuntime.openMain(hostHome, config?)` and
-Python `HostRuntime.initialize_main(host_home, **overrides)` /
+`HostRuntime.initializeMain(hostHome, config?, trustRootsFile?)` /
+`HostRuntime.openMain(hostHome, config?)` and
+Python `HostRuntime.initialize_main(host_home, trust_roots_file=None, **overrides)` /
 `HostRuntime.open_main(host_home, **overrides)`. The optional config opens the Host scope
 `DidStore` (storeRoot/password etc.); the Host scope is always derived as
-`StoreScope::for_host_home(host_home)`. The returned handle exposes
+`StoreScope::for_host_home(host_home)`. The optional trust-roots file is a JSON array of Ed25519
+`did:key` signer DIDs for first provisioning; without it the compile-time bundle is used. The
+returned handle exposes
 `hostId`/`host_id`, `hostDid`/`host_did`, `hostHome`/`host_home`, `isMain`/`is_main`,
 `hostRef`/`host_ref`, `info`, `signCurrent`/`sign_current` and
-`signExecution`/`sign_execution`; a Host main handle can also `await rotate()` to advance the
-HostKeyBinding generation. `issueChildSession`/`issue_child_session` returns the sensitive
+`signExecution`/`sign_execution`; the verified Host trust-root set is exposed as
+`trustRoots()`/`trust_roots()` and a Host main handle can `replaceTrustRoots(rootDids)` /
+`replace_trust_roots(root_dids)` to atomically replace the whole set with a HostDID-signed
+document. A Host main handle can also `await rotate()` to advance the HostKeyBinding generation;
+rotation does not re-sign the trust-roots document.
+`issueChildSession`/`issue_child_session` returns the sensitive
 HostDID-seed-bearing child-session payload and `HostRuntime.fromChildSession`/`from_child_session`
 constructs an inheriting child handle (child handles cannot rotate). Both initial factories return
 an awaitable; missing/corrupt state never creates a Host, and no binding constructs a Host

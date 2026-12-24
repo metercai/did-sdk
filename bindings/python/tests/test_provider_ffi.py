@@ -7,6 +7,8 @@ import pytest
 
 from did_sdk import DidSdk, HostRuntime, InvalidArgumentError
 
+from host_trust_roots import trust_roots_file
+
 SR25519_SEED = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
 AUTHORITY_SS58 = "5HB7kpn92RS7uF9uWn8bXSvPVKFPg8kPUFDd5sbveGjX6Dbi"
 DELEGATE_SS58 = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
@@ -53,6 +55,7 @@ def test_authority_host_issues_and_verifies_service_identity_binding():
             tempfile.mkdtemp(prefix="did-sdk-authority-host-"),
             store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
             password="did-sdk-host-store-password",
+            trust_roots_file=trust_roots_file(),
         )
         claims = sib_claims(authority)
         binding = await authority.issue_service_identity_binding(
@@ -86,6 +89,7 @@ def test_authority_host_issues_and_verifies_authority_delegation():
             tempfile.mkdtemp(prefix="did-sdk-authority-host-"),
             store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
             password="did-sdk-host-store-password",
+            trust_roots_file=trust_roots_file(),
         )
         claims = ad_claims(authority)
         binding = await authority.issue_authority_delegation(

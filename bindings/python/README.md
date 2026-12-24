@@ -29,14 +29,29 @@ asyncio.run(main())
 ## 显式 Host runtime
 
 Host state 不会自动创建；首次启动必须显式 initialize，后续进程显式 open 同一个 Host home。
+首次 initialize 的 Host trust roots 来自 `trust_roots_file=<path>`（JSON 数组，元素为 Ed25519
+`did:key` signer DID；指定后只读该文件，任何失败都不回退编译期 bundle）；不传时使用 did-sdk
+编译期 bundle。首次写入成功后只读 Host store，可用 `await host.trust_roots()` 读取，只有 Host
+main 可 `await host.replace_trust_roots([...])`。下面的示例省略了该参数；实际运行需传入有效
+文件或确保编译期 bundle 非空。
 
 ```python
 import asyncio
+import json
+import os
 import tempfile
 from did_sdk import HostRuntime
 
+def trust_roots_file():
+    path = os.path.join(tempfile.mkdtemp(), "host-trust-roots.json")
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(["did:key:z6MktULudTtAsAhRegYPiZ6631RV3viv12qd4GQF8z1xB22S"], handle)
+    return path
+
 async def main():
-    host = await HostRuntime.initialize_main(tempfile.mkdtemp())
+    host = await HostRuntime.initialize_main(
+        tempfile.mkdtemp(), trust_roots_file=trust_roots_file()
+    )
     print(host.host_id, host.host_did)
 
     host_ref = host.host_ref()

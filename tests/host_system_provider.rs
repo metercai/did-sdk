@@ -11,8 +11,8 @@
 
 #![allow(clippy::expect_used)]
 
-use did_sdk::host::HostRuntime;
-use did_sdk::{DidStore, StoreConfig, StoreScope};
+use did_sdk::host::{HostRuntime, host_did_from_seed};
+use did_sdk::{DidStore, StoreConfig, StoreScope, TrustRootSource};
 use secrecy::SecretString;
 
 #[tokio::test]
@@ -27,9 +27,20 @@ async fn initialize_and_reopen_with_system_provider() {
         scope: StoreScope::for_host_home(&home).expect("Host scope"),
     };
     let store = DidStore::open_file(&config, &password).expect("open Host store");
-    let runtime = HostRuntime::initialize_main_with_store(&home, &store)
-        .await
-        .expect("Host initialization with system provider");
+    let trust_roots_file = root.path().join("host-trust-roots.json");
+    let trust_root = host_did_from_seed(&[0x41; 32]);
+    std::fs::write(
+        &trust_roots_file,
+        serde_json::to_vec(&[trust_root]).expect("serialize trust roots"),
+    )
+    .expect("write trust-roots file");
+    let runtime = HostRuntime::initialize_main_with_store_and_trust_roots(
+        &home,
+        &store,
+        TrustRootSource::File(trust_roots_file),
+    )
+    .await
+    .expect("Host initialization with system provider");
     let provider = runtime.current_host_key_binding().host_fingerprint_provider;
     let container_provider = provider == did_sdk::host::CONTAINER_INSTANCE_HARDWARE_PROVIDER;
     if std::env::var("AIMAIL_HOST_EXPECT_CONTAINER")

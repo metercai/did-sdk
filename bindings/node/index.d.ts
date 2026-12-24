@@ -139,8 +139,14 @@ export declare class DidSdk {
  * explicitly initialize a new Host home or open an existing one.
  */
 export declare class HostRuntime {
-  /** Initialize a new Host in an explicit Host home. */
-  static initializeMain(hostHome: string, config?: JsConfigOverrides): Promise<HostRuntime>
+  /**
+   * Initialize a new Host in an explicit Host home.
+   *
+   * `trustRootsFile` first-provisions the single Host trust-roots document from a JSON array of
+   * Ed25519 did:key signer DIDs; when omitted, the compile-time bundle is used. After the first
+   * successful write the file is never read again.
+   */
+  static initializeMain(hostHome: string, config?: JsConfigOverrides, trustRootsFile?: string): Promise<HostRuntime>
   /**
    * Open an existing Host in an explicit Host home. Missing/corrupt state never
    * triggers implicit Host creation.
@@ -158,6 +164,12 @@ export declare class HostRuntime {
   hostRef(): any
   /** Current Host metadata. */
   info(): any
+  /** Read the verified Host trust-root signer DIDs from the Host store document. */
+  trustRoots(): Promise<Array<string>>
+  /**
+   * Replace the whole Host trust-root set (Host main only), signed by the current HostDID.
+   */
+  replaceTrustRoots(rootDids: Array<string>): Promise<void>
   /** Sign arbitrary bytes with the current HostDID. */
   signCurrent(payload: Buffer): Buffer
   /** Sign a Host execution proof for a purpose and exact payload. */

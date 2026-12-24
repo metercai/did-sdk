@@ -1444,19 +1444,27 @@ impl HostRuntime {
     /// Initialize a new Host in an explicit Host home.
     ///
     /// The Host scope DidStore is opened from this configuration (store_root/password); the
-    /// host scope itself is always `StoreScope::for_host_home(host_home)`.
+    /// host scope itself is always `StoreScope::for_host_home(host_home)`. `trust_roots_file`
+    /// first-provisions the single Host trust-roots document from a JSON array of Ed25519
+    /// did:key signer DIDs in exactly that file; when omitted, the compile-time bundle is used.
     #[staticmethod]
-    #[pyo3(signature = (host_home, **overrides))]
+    #[pyo3(signature = (host_home, trust_roots_file=None, **overrides))]
     fn initialize_main<'py>(
         py: Python<'py>,
         host_home: String,
+        trust_roots_file: Option<String>,
         overrides: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let store = open_host_store(&host_home, overrides)?;
+        let source = trust_roots_file.map_or(did_sdk::TrustRootSource::Compiled, |path| {
+            did_sdk::TrustRootSource::File(path.into())
+        });
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let inner = did_sdk::host::HostRuntime::initialize_main_with_store(host_home, &store)
-                .await
-                .map_err(to_pyerr)?;
+            let inner = did_sdk::host::HostRuntime::initialize_main_with_store_and_trust_roots(
+                host_home, &store, source,
+            )
+            .await
+            .map_err(to_pyerr)?;
             Python::with_gil(|py| {
                 let runtime = HostRuntime { inner };
                 Ok(Py::new(py, runtime)?.into_any())
@@ -1528,6 +1536,31 @@ impl HostRuntime {
                 "host_ref": host_ref,
             }),
         )
+    }
+
+    /// Read the verified Host trust-root signer DIDs from the Host store document.
+    fn trust_roots<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let roots = inner.trust_roots().await.map_err(to_pyerr)?;
+            let root_dids: Vec<String> = roots.iter().map(str::to_owned).collect();
+            Python::with_gil(|py| to_py_object(py, &root_dids))
+        })
+    }
+
+    /// Replace the whole Host trust-root set (Host main only), signed by the current HostDID.
+    fn replace_trust_roots<'py>(
+        &self,
+        py: Python<'py>,
+        root_dids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let roots = did_sdk::AnchorProofRoots::from_dids(root_dids)
+            .map_err(|error| invalid_argument(error.to_string()))?;
+        let inner = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            inner.replace_trust_roots(roots).await.map_err(to_pyerr)?;
+            Ok(())
+        })
     }
 
     /// Sign arbitrary bytes with the current HostDID.

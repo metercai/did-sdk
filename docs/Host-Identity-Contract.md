@@ -248,7 +248,7 @@ H/.did_host/
 <store_root>/scopes/<host_scope>/
   keys/                # KeyVault, including the HostRoot secret item host-root/seed
   credentials/
-  documents/           # encrypted DocumentStore, including host-state/current
+  documents/           # encrypted DocumentStore: host-state/current and host-trust-roots/current
 ```
 
 `<host_scope>` is `StoreScope::for_host_home(canonical_host_home)`. HostRuntime initialization
@@ -259,8 +259,10 @@ below `H/.did_host/`.
 
 - `initialize_main_with_store(H, store)` requires no existing HostState document or HostSeed and
   fails otherwise. `open_main_with_store(H, store)` never creates a Host; missing state/seed
-  fails closed. `host_initialized(H, store)` reports HostState document existence without
-  creating anything.
+  fails closed. It first-provisions trust roots from the compile-time bundle, which must be
+  non-empty. `initialize_main_with_store_and_trust_roots(H, store, source)` selects
+  `TrustRootSource::File(path)` or `TrustRootSource::Compiled` explicitly. `host_initialized(H,
+  store)` reports HostState document existence without creating anything.
 - `host_instance_id` is required only when the recorded/default chain is the container composite
   provider. It is generated at explicit initialization, stored in HostState, and never written
   as a file. Opening a container Host with the value missing or malformed fails closed.
@@ -291,6 +293,43 @@ container provider. Unknown fields are rejected by the HostState codec; document
 does not interpret the payload. Rotation persists the next HostState document before switching
 the in-memory current HostDID key.
 
+### Host trust-roots document (`host-trust-roots/current`)
+
+A Host scope has one chain-owner trust domain: one set of AnchorProof trust-root signer Ed25519
+`did:key` DIDs (any-of, no threshold). The set is the single store-encrypted
+`host-trust-roots/current` document:
+
+```json
+{
+  "schema": "did-ddk/host-trust-roots/v1",
+  "host_id": "host_...",
+  "host_did": "did:key:...",
+  "generation": 1,
+  "root_dids": ["did:key:..."],
+  "signature": [0, 0, 0]
+}
+```
+
+`host_did` and `generation` identify the signing HostKeyBinding in the HostState HKB chain. The
+current HostDID signs `HostTrustRoots-v1\n{host_id}\n{host_did}\n{generation}` followed by one
+`\n{root_did}` line per root, with the root DIDs sorted. The document has no `source_id`, domain
+or other trust-domain selector.
+
+First provisioning happens only at initialization. `TrustRootSource::File(path)` reads a JSON
+array of `did:key` signer DIDs from exactly that file; any read, parse, root-validation, empty-set
+or write failure fails initialization and never falls back to `Compiled`. When no File is
+specified, the compile-time bundle is used. After the first successful write, only the stored
+document is read: an external file may be deleted and reopening never consults a File or
+Compiled source. `open_main_with_store` fails closed when the trust-roots document is missing,
+empty, malformed, or not signed by a HostDID in the HostState HKB chain. HostDID rotation does
+not re-sign the document; its older signature remains valid through the matching older
+HostKeyBinding. Only the Host main runtime can call `HostRuntime::replace_trust_roots`, which signs
+the complete new set with the current HostDID and atomically replaces the one document. Empty
+replacements are rejected and no automatic root changes occur. `HostRuntime::trust_roots()` and
+`host_trust_roots(H, store)` (read-only, no home lock) return the verified `AnchorProofRoots` for
+`AnchorVerifier`; HostContext also exposes the read method. A Host child runtime has no store
+access to the trust-roots document.
+
 ### Child session
 
 `HostRuntime::issue_child_session` creates a child-session payload carrying:
@@ -316,6 +355,7 @@ raw fields. It exposes:
 
 - `host_id`, `host_home`, `is_main`, `current_host_key_binding`, `current_generation`, `host_did`;
 - `host_ref` derived from the current HostKeyBinding;
+- `trust_roots()` for a main context's verified Host trust-root set;
 - `sign_current(payload)` and `sign_execution(purpose, payload)` for Host proofs.
 
 The context also signs HostIdentityAnchor claims through
@@ -337,15 +377,23 @@ migration must not merge their semantics.
 
 Implemented in `did_sdk::host`:
 
-- `HostRuntime::initialize_main_with_store(host_home, store)` /
+- `HostRuntime::initialize_main_with_store(host_home, store)` (compile-time trust-root bundle) /
+  `HostRuntime::initialize_main_with_store_and_trust_roots(host_home, store, source)` /
   `HostRuntime::open_main_with_store(host_home, store)` /
-  `host_initialized(host_home, store)` (also re-exported at the crate root)
+  `host_initialized(host_home, store)` / `host_trust_roots(host_home, store)` (also re-exported at
+  the crate root)
 - `HOST_STATE_DOCUMENT_KIND` (`host-state`) and `HOST_STATE_DOCUMENT_ID` (`current`)
+- `HOST_TRUST_ROOTS_DOCUMENT_KIND` (`host-trust-roots`),
+  `HOST_TRUST_ROOTS_DOCUMENT_ID` (`current`), `HOST_TRUST_ROOTS_SCHEMA`, and
+  `TrustRootSource::{File(PathBuf), Compiled}`; a `File` is a JSON array of Ed25519 `did:key`
+  signer DIDs
 - `HostRuntime::host_id`, `host_home`, `is_main`, `current_host_key_binding`,
   `current_generation`, `host_did`, `host_key_binding_chain`, `current_binding_hash`
+- `HostRuntime::trust_roots().await`, `HostRuntime::replace_trust_roots(roots).await` (Host main
+  only; signs with the current HostDID and replaces the whole set atomically)
 - `HostRuntime::context()` returning `HostContext`; `HostContext::host_id`, `host_home`, `is_main`,
-  `current_host_key_binding`, `current_generation`, `host_did`, `host_ref`, `sign_current`,
-  `sign_execution`
+  `current_host_key_binding`, `current_generation`, `host_did`, `host_ref`, `trust_roots`,
+  `sign_current`, `sign_execution`
 - `HostExecutionProof::host_ref()` / `HostRef::from_binding`, `from_proof`, `matches_binding`,
   `matches_proof`
 - `HostRuntime::rotate().await` (async because HostState persistence is async)
@@ -366,7 +414,8 @@ Implemented in `did_sdk::host`:
   issuance remains Rust-only.
 - `HostChildSession::to_bytes()` / `from_bytes()` (explicit, sensitive payload)
 - with Cargo feature `test-host-provider`: `initialize_main_with_providers` and
-  `open_main_with_providers` (both also take the Host scope store).
+  `initialize_main_with_providers_and_trust_roots`, and `open_main_with_providers` (all also take
+  the Host scope store).
 - `HostFingerprintProvider` with `read`, plus host-home-aware `read_for_host`,
   `read_for_host_with_instance_id`/`requires_host_instance_id` for the HostState instance id, and
   `prepare_for_initialize` hooks (stateless providers inherit the defaults).
@@ -374,7 +423,8 @@ Implemented in `did_sdk::host`:
   `did_sdk::host`.
 
 Errors are additive `DidSdkError` variants for Host fingerprint, home-in-use, state, seed,
-HostKeyBinding, child session, and rotation-not-allowed states.
+HostKeyBinding, child session, rotation-not-allowed, trust-roots-invalid, and
+trust-roots-not-allowed states.
 
 ## 8. Out of scope of this implementation contract
 

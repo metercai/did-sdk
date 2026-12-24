@@ -4,6 +4,8 @@ import { join } from "node:path";
 
 import { describe, expect, test } from "vitest";
 
+import { trustRootsFile } from "./trust-roots.js";
+
 import { DidSdk, HostRuntime } from "../wrapper.js";
 
 const SEED = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
@@ -25,7 +27,8 @@ function newSdk(): DidSdk {
 function newIssuer(): Promise<HostRuntime> {
   return HostRuntime.initializeMain(
     mkdtempSync(join(tmpdir(), "did-sdk-email-issuer-host-")),
-    { storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-host-store-")), password: "did-sdk-host-store-password" }
+    { storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-host-store-")), password: "did-sdk-host-store-password" },
+    trustRootsFile()
   );
 }
 

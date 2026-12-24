@@ -7,6 +7,8 @@ import pytest
 
 from did_sdk import DidSdk, HostRuntime, InvalidArgumentError
 
+from host_trust_roots import trust_roots_file
+
 SEED = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
 AUTHORITY_DID = "did:key:z6MkehRgf7yJbgaGfYsdoAsKdBPE3dj2CYhowQdcjqSJgvVd"
 OTHER_DID = "did:key:z6MkTestOtherAuthority"
@@ -37,11 +39,13 @@ def test_authority_host_issues_and_verifies_principal_host_binding():
             tempfile.mkdtemp(prefix="did-sdk-authority-host-"),
             store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
             password="did-sdk-host-store-password",
+            trust_roots_file=trust_roots_file(),
         )
         bound = await HostRuntime.initialize_main(
             tempfile.mkdtemp(prefix="did-sdk-bound-host-"),
             store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
             password="did-sdk-host-store-password",
+            trust_roots_file=trust_roots_file(),
         )
         claims = binding_claims(authority, bound)
         acceptance = bound.accept_principal_host_binding(claims)
@@ -77,11 +81,13 @@ def test_authority_signer_accepts_hex_and_rejects_wrong_length():
             tempfile.mkdtemp(prefix="did-sdk-authority-host-"),
             store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
             password="did-sdk-host-store-password",
+            trust_roots_file=trust_roots_file(),
         )
         bound = await HostRuntime.initialize_main(
             tempfile.mkdtemp(prefix="did-sdk-bound-host-"),
             store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
             password="did-sdk-host-store-password",
+            trust_roots_file=trust_roots_file(),
         )
         claims = binding_claims(authority, bound)
         acceptance = bound.accept_principal_host_binding(claims)

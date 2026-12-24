@@ -7,6 +7,8 @@ import pytest
 
 from did_sdk import DidSdk, HostRuntime, InvalidArgumentError
 
+from host_trust_roots import trust_roots_file
+
 SR25519_SEED = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
 ED25519_SEED = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
 ISSUER_DID = "did:key:z6MkehRgf7yJbgaGfYsdoAsKdBPE3dj2CYhowQdcjqSJgvVd"
@@ -70,16 +72,19 @@ def test_platform_grant_is_completed_by_the_licensed_host():
             tempfile.mkdtemp(prefix="did-sdk-license-authority-"),
             store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
             password="did-sdk-host-store-password",
+            trust_roots_file=trust_roots_file(),
         )
         licensed = await HostRuntime.initialize_main(
             tempfile.mkdtemp(prefix="did-sdk-license-host-"),
             store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
             password="did-sdk-host-store-password",
+            trust_roots_file=trust_roots_file(),
         )
         other = await HostRuntime.initialize_main(
             tempfile.mkdtemp(prefix="did-sdk-license-other-"),
             store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
             password="did-sdk-host-store-password",
+            trust_roots_file=trust_roots_file(),
         )
         sib = await authority.issue_service_identity_binding(
             AUTHORITY_SS58, sib_claims(authority), sr_signer

@@ -10,6 +10,7 @@ pub mod principal_binding;
 pub mod proof;
 pub mod reference;
 pub mod runtime;
+pub mod trust_roots;
 
 pub use context::HostContext;
 pub use currentness::{
@@ -45,5 +46,9 @@ pub use proof::{HOST_EXECUTION_PROOF_PROFILE, HostExecutionProof};
 pub use reference::HostRef;
 pub use runtime::{
     HOST_STATE_DOCUMENT_ID, HOST_STATE_DOCUMENT_KIND, HostChildSession, HostRuntime,
-    host_initialized,
+    host_initialized, host_trust_roots,
+};
+pub use trust_roots::{
+    HOST_TRUST_ROOTS_DOCUMENT_ID, HOST_TRUST_ROOTS_DOCUMENT_KIND, HOST_TRUST_ROOTS_SCHEMA,
+    TrustRootSource,
 };

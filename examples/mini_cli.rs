@@ -8,8 +8,7 @@ use std::sync::Arc;
 
 use did_sdk::keyvault_core::{KeyVault, MemoryKeystore};
 use did_sdk::{
-    AutoConfirmHandler, DidSdkConfig, SelectiveVpRequest, SigningContext,
-    build_did_sdk_with_vault,
+    AutoConfirmHandler, DidSdkConfig, SelectiveVpRequest, SigningContext, build_did_sdk_with_vault,
 };
 use secrecy::SecretString;
 use serde_json::json;

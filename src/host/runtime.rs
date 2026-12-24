@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::DidSdkError;
+use crate::anchor_verifier::AnchorProofRoots;
 use crate::keyvault_core::fsutil::{self, FileLock, LockMode};
 use crate::keyvault_core::{KeyId, KeyNamespace, KeyVault, KeyVaultError};
 use crate::store::{DidStore, DocumentKey, DocumentStore, StoreScope};
@@ -26,6 +27,7 @@ use super::key_binding::{
     HOST_KEY_BINDING_PROFILE, HostKeyBinding, sign_current_generation, sign_rotation, verify_chain,
 };
 use super::proof::{HostExecutionProof, sign_host_execution_proof};
+use super::trust_roots::{self, TrustRootSource};
 
 pub(crate) const HOST_STATE_DIR: &str = ".did_host";
 /// Document kind of the persisted HostState.
@@ -128,16 +130,43 @@ impl HostRuntime {
     /// HostSeed is stored as the `HostRoot` secret in that store's KeyVault. This is the only
     /// operation that generates a HostSeed. It fails if Host state or a HostSeed already exists;
     /// opening an existing Host must use [`HostRuntime::open_main_with_store`].
+    ///
+    /// No `File` trust-root source is specified, so first provisioning uses the compile-time
+    /// trust-root bundle. It fails closed when that bundle has no roots. Callers that provision
+    /// roots from a dedicated external file must use
+    /// [`HostRuntime::initialize_main_with_store_and_trust_roots`].
     pub async fn initialize_main_with_store(
         host_home: impl AsRef<Path>,
         store: &DidStore,
     ) -> Result<Self, DidSdkError> {
+        Self::initialize_main_with_store_and_trust_roots(
+            host_home,
+            store,
+            TrustRootSource::Compiled,
+        )
+        .await
+    }
+
+    /// Create a new Host in an explicit host home, provisioning its single trust-roots document.
+    ///
+    /// `TrustRootSource::File(path)` reads a JSON array of Ed25519 `did:key` signer DIDs from
+    /// exactly that file. A read, parse, validation or write failure fails initialization and
+    /// never falls back to the compiled bundle. `TrustRootSource::Compiled` uses the compile-time
+    /// bundle. The whole root set is written once; after a successful write only the Host store
+    /// document is read, so the external file may be deleted. HostDID rotation does not re-sign
+    /// the document; later changes require [`HostRuntime::replace_trust_roots`].
+    pub async fn initialize_main_with_store_and_trust_roots(
+        host_home: impl AsRef<Path>,
+        store: &DidStore,
+        trust_roots: TrustRootSource,
+    ) -> Result<Self, DidSdkError> {
         let canonical_home = canonicalize_host_home(host_home.as_ref())?;
         validate_host_store_scope(&canonical_home, store)?;
-        initialize_main_with_components(
+        initialize_main_with_components_and_trust_roots(
             HostPaths::new(canonical_home),
             default_provider_chain(),
             store,
+            trust_roots,
         )
         .await
     }
@@ -171,9 +200,36 @@ impl HostRuntime {
         providers: Vec<Arc<dyn HostFingerprintProvider>>,
         store: &DidStore,
     ) -> Result<Self, DidSdkError> {
+        Self::initialize_main_with_providers_and_trust_roots(
+            host_home,
+            providers,
+            store,
+            TrustRootSource::Compiled,
+        )
+        .await
+    }
+
+    /// Initialize a Host with explicitly injected providers and an explicit trust-root source.
+    ///
+    /// This entry point is compiled only with the `test-host-provider` feature for test and
+    /// development adapters. Production Hosts must use
+    /// [`HostRuntime::initialize_main_with_store_and_trust_roots`].
+    #[cfg(feature = "test-host-provider")]
+    pub async fn initialize_main_with_providers_and_trust_roots(
+        host_home: impl AsRef<Path>,
+        providers: Vec<Arc<dyn HostFingerprintProvider>>,
+        store: &DidStore,
+        trust_roots: TrustRootSource,
+    ) -> Result<Self, DidSdkError> {
         let canonical_home = canonicalize_host_home(host_home.as_ref())?;
         validate_host_store_scope(&canonical_home, store)?;
-        initialize_main_with_components(HostPaths::new(canonical_home), providers, store).await
+        initialize_main_with_components_and_trust_roots(
+            HostPaths::new(canonical_home),
+            providers,
+            store,
+            trust_roots,
+        )
+        .await
     }
 
     /// Open a Host with explicitly injected providers and the Host scope store.
@@ -260,6 +316,63 @@ impl HostRuntime {
     #[must_use]
     pub fn current_binding_hash(&self) -> String {
         self.current_host_key_binding().binding_hash()
+    }
+
+    /// Read the current Host trust roots from the Host store document.
+    ///
+    /// The document is verified against this Host's HostKeyBinding chain, including a signature
+    /// from an older HostDID after rotation. The first-provisioning file or compiled source is
+    /// never consulted here. Only the Host main runtime has store access.
+    pub async fn trust_roots(&self) -> Result<AnchorProofRoots, DidSdkError> {
+        let documents = self.inner.documents.as_ref().ok_or_else(|| {
+            DidSdkError::HostTrustRootsInvalid(
+                "Host trust roots are only readable by the Host main runtime".into(),
+            )
+        })?;
+        let (host_id, chain) = {
+            let identity = self
+                .inner
+                .identity
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                self.inner.host_id.clone(),
+                identity.host_key_bindings.clone(),
+            )
+        };
+        trust_roots::load_verified(documents, &host_id, &chain).await
+    }
+
+    /// Replace the whole Host trust-root set, signed by the current HostDID.
+    ///
+    /// Only a Host main runtime may replace trust roots. The complete set is written as one
+    /// encrypted document in one atomic `DocumentStore::put`; a failed write leaves the stored
+    /// root set unchanged. An empty replacement is rejected.
+    pub async fn replace_trust_roots(&self, roots: AnchorProofRoots) -> Result<(), DidSdkError> {
+        let HostRuntimeMode::Main { .. } = &self.inner.mode else {
+            return Err(DidSdkError::HostTrustRootsNotAllowed);
+        };
+        if roots.is_empty() {
+            return Err(DidSdkError::HostTrustRootsInvalid(
+                "replacement Host trust roots must not be empty".into(),
+            ));
+        }
+        let documents = self.inner.documents.as_ref().ok_or_else(|| {
+            DidSdkError::HostStateInvalid("Host runtime has no HostState document store".into())
+        })?;
+        let _guard = self.inner.rotations.lock().await;
+        let (binding, seed) = {
+            let identity = self
+                .inner
+                .identity
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let binding = identity.host_key_bindings.last().cloned().ok_or_else(|| {
+                DidSdkError::HostStateInvalid("HostKeyBinding chain is empty".into())
+            })?;
+            (binding, identity.current_key_seed.clone())
+        };
+        trust_roots::persist(documents, &self.inner.host_id, &binding, &seed, &roots).await
     }
 
     /// Sign a payload with the current HostDID.
@@ -603,10 +716,27 @@ impl HostChildSession {
 }
 
 /// Internal component-injected initializer used by the Host core tests and trusted adapters.
+#[cfg(test)]
 pub(crate) async fn initialize_main_with_components(
     paths: HostPaths,
     providers: Vec<Arc<dyn HostFingerprintProvider>>,
     store: &DidStore,
+) -> Result<HostRuntime, DidSdkError> {
+    initialize_main_with_components_and_trust_roots(
+        paths,
+        providers,
+        store,
+        TrustRootSource::Compiled,
+    )
+    .await
+}
+
+/// Internal component-injected initializer with an explicit first-provisioning root source.
+pub(crate) async fn initialize_main_with_components_and_trust_roots(
+    paths: HostPaths,
+    providers: Vec<Arc<dyn HostFingerprintProvider>>,
+    store: &DidStore,
+    source: TrustRootSource,
 ) -> Result<HostRuntime, DidSdkError> {
     ensure_runtime_dir(&paths)?;
     let home_lock = acquire_home_lock(&paths)?;
@@ -622,6 +752,9 @@ pub(crate) async fn initialize_main_with_components(
             "HostSeed exists without Host state; explicit rebuild is required".into(),
         ));
     }
+    // First provisioning only: validate the explicit File or the compiled bundle before any
+    // HostState/HostSeed write. An explicit File failure never falls back to Compiled.
+    let trust_roots = source.load().await?;
 
     let selected = select_initial_fingerprint(&providers, &paths.home)?;
     let fingerprint = selected.fingerprint;
@@ -661,9 +794,30 @@ pub(crate) async fn initialize_main_with_components(
         host_key_bindings: chain.clone(),
         host_instance_id: host_instance_id.clone(),
     };
-    // Store the HostSeed first and persist HostState last as the initialization commit marker.
+    // Store the HostSeed first, then the trust-roots document, and persist HostState last as the
+    // initialization commit marker. A failure leaves no HostState behind.
     store_host_seed(store.keys(), &host_seed).await?;
+    if let Err(error) = trust_roots::persist(
+        store.documents(),
+        &host_id,
+        &chain[0],
+        &did_seed,
+        &trust_roots,
+    )
+    .await
+    {
+        let _ = store
+            .documents()
+            .delete(&trust_roots::host_trust_roots_key())
+            .await;
+        let _ = store.keys().delete_secret(&host_seed_key_id()).await;
+        return Err(error);
+    }
     if let Err(error) = persist_state(store.documents(), &state).await {
+        let _ = store
+            .documents()
+            .delete(&trust_roots::host_trust_roots_key())
+            .await;
         let _ = store.keys().delete_secret(&host_seed_key_id()).await;
         return Err(error);
     }
@@ -715,6 +869,9 @@ pub(crate) async fn open_main_with_components(
             "Host state host_id does not match current HostKeyBinding".into(),
         ));
     }
+    // A Host is not fully initialized without its single trust-roots document. Verify it on
+    // every open, including a signature from an older HostDID in the HKB chain.
+    trust_roots::load_verified(store.documents(), &state.host_id, &state.host_key_bindings).await?;
 
     let provider = providers
         .iter()
@@ -850,6 +1007,37 @@ pub async fn host_initialized(
         .map_err(|error| {
             DidSdkError::HostStateInvalid(format!("read Host state document: {error}"))
         })
+}
+
+/// Read and verify the Host trust-roots document for a Host home and Host scope store.
+///
+/// This read-only helper performs the HostState schema, HostKeyBinding chain and trust-roots
+/// signature checks without acquiring the Host home lock. It never consults a File or Compiled
+/// first-provisioning source. The result can be used to construct an `AnchorProofRoots` input for
+/// Anchor verification.
+pub async fn host_trust_roots(
+    host_home: impl AsRef<Path>,
+    store: &DidStore,
+) -> Result<AnchorProofRoots, DidSdkError> {
+    let canonical_home = canonicalize_host_home(host_home.as_ref())?;
+    validate_host_store_scope(&canonical_home, store)?;
+    let state = load_host_state(store.documents()).await?.ok_or_else(|| {
+        DidSdkError::HostStateInvalid(
+            "Host state is missing; Host initialization requires explicit bootstrap".into(),
+        )
+    })?;
+    validate_host_state_shape(&state)?;
+    verify_chain(&state.host_key_bindings)?;
+    let current = state
+        .host_key_bindings
+        .last()
+        .ok_or_else(|| DidSdkError::HostStateInvalid("Host state has no HostKeyBinding".into()))?;
+    if current.host_id != state.host_id {
+        return Err(DidSdkError::HostStateInvalid(
+            "Host state host_id does not match current HostKeyBinding".into(),
+        ));
+    }
+    trust_roots::load_verified(store.documents(), &state.host_id, &state.host_key_bindings).await
 }
 
 fn validate_host_store_scope(host_home: &Path, store: &DidStore) -> Result<(), DidSdkError> {
@@ -1620,15 +1808,23 @@ mod tests {
             .unwrap();
         drop(runtime);
         let documents_dir = env.config.scope_dir().join("documents");
-        let document_file = std::fs::read_dir(&documents_dir)
+        let mut document_files: Vec<PathBuf> = std::fs::read_dir(&documents_dir)
             .unwrap()
             .map(|entry| entry.unwrap().path())
-            .find(|path| path.extension().and_then(|extension| extension.to_str()) == Some("doc"))
-            .expect("encrypted Host state document file");
-        let mut bytes = std::fs::read(&document_file).unwrap();
-        let last = bytes.last_mut().unwrap();
-        *last ^= 0x01;
-        std::fs::write(&document_file, &bytes).unwrap();
+            .filter(|path| path.extension().and_then(|extension| extension.to_str()) == Some("doc"))
+            .collect();
+        assert_eq!(
+            document_files.len(),
+            2,
+            "HostState and trust-roots documents"
+        );
+        document_files.sort();
+        for document_file in document_files {
+            let mut bytes = std::fs::read(&document_file).unwrap();
+            let last = bytes.last_mut().unwrap();
+            *last ^= 0x01;
+            std::fs::write(&document_file, &bytes).unwrap();
+        }
         let error = open_main_with_components(paths(&env.home), providers, &env.open())
             .await
             .expect_err("tampered ciphertext must fail closed");
@@ -1833,6 +2029,530 @@ mod tests {
             .await
             .expect_err("legacy Host files must not satisfy store-backed open");
         assert!(matches!(error, DidSdkError::HostStateInvalid(_)));
+    }
+
+    fn trust_doc_key() -> DocumentKey {
+        DocumentKey::new(
+            trust_roots::HOST_TRUST_ROOTS_DOCUMENT_KIND,
+            trust_roots::HOST_TRUST_ROOTS_DOCUMENT_ID,
+        )
+    }
+
+    fn root_did(seed: u8) -> String {
+        crate::host::host_did_from_seed(&[seed; 32])
+    }
+
+    fn write_roots_file(dir: &Path, root_dids: &[String]) -> PathBuf {
+        let path = dir.join("host-trust-roots.json");
+        std::fs::write(&path, serde_json::to_vec(root_dids).unwrap()).unwrap();
+        path
+    }
+
+    async fn read_trust_doc(store: &DidStore) -> serde_json::Value {
+        let stored = store
+            .documents()
+            .read(&trust_doc_key())
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_slice(&stored.payload).unwrap()
+    }
+
+    async fn put_trust_doc(store: &DidStore, document: &serde_json::Value) {
+        store
+            .documents()
+            .put(&trust_doc_key(), &serde_json::to_vec(document).unwrap())
+            .await
+            .unwrap();
+    }
+
+    async fn trust_roots_set(runtime: &HostRuntime) -> std::collections::BTreeSet<String> {
+        runtime
+            .trust_roots()
+            .await
+            .unwrap()
+            .iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn roots_set(root_dids: &[String]) -> std::collections::BTreeSet<String> {
+        root_dids.iter().cloned().collect()
+    }
+
+    #[tokio::test]
+    async fn explicit_file_provisions_trust_roots_and_reopen_reads_only_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
+        let providers = vec![provider("test.first", Some("first"))];
+        let first = root_did(0x71);
+        let second = root_did(0x72);
+        let file = write_roots_file(dir.path(), &[first.clone(), second.clone()]);
+        let runtime = initialize_main_with_components_and_trust_roots(
+            paths(&env.home),
+            providers.clone(),
+            &store,
+            TrustRootSource::File(file.clone()),
+        )
+        .await
+        .unwrap();
+
+        let expected = roots_set(&[first.clone(), second.clone()]);
+        assert_eq!(trust_roots_set(&runtime).await, expected);
+        assert_eq!(expected.len(), 2);
+
+        let kind = DocumentKind::new(trust_roots::HOST_TRUST_ROOTS_DOCUMENT_KIND).unwrap();
+        let listed = store.documents().list(&kind).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].key, trust_doc_key());
+        let document = read_trust_doc(&store).await;
+        assert_eq!(document["schema"], trust_roots::HOST_TRUST_ROOTS_SCHEMA);
+        assert_eq!(document["host_id"], runtime.host_id());
+        assert_eq!(document["host_did"], runtime.host_did());
+        assert_eq!(document["generation"], 1);
+        let stored_roots: std::collections::BTreeSet<String> = document["root_dids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|root| root.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(stored_roots, expected);
+
+        drop(runtime);
+        drop(store);
+        std::fs::remove_file(&file).unwrap();
+
+        let reopened_store = env.open();
+        let reopened = open_main_with_components(paths(&env.home), providers, &reopened_store)
+            .await
+            .unwrap();
+        assert_eq!(trust_roots_set(&reopened).await, expected);
+        let via_store = host_trust_roots(&env.home, &reopened_store).await.unwrap();
+        assert_eq!(
+            via_store
+                .iter()
+                .map(str::to_owned)
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_file_failure_never_falls_back_to_compiled() {
+        assert!(
+            !TrustRootSource::Compiled.load().await.unwrap().is_empty(),
+            "the unit-test compiled bundle must be non-empty for this test to be meaningful"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
+        let providers = vec![provider("test.first", Some("first"))];
+        let valid_root = root_did(0x73);
+        let cases: [(&str, Option<Vec<u8>>); 4] = [
+            ("missing", None),
+            ("bad-json", Some(b"not-json".to_vec())),
+            ("empty-roots", Some(b"[]".to_vec())),
+            (
+                "invalid-root",
+                Some(
+                    serde_json::to_vec(&vec![valid_root.clone(), "did:key:not-a-key".to_string()])
+                        .unwrap(),
+                ),
+            ),
+        ];
+        for (name, contents) in cases {
+            let file = dir.path().join(format!("roots-{name}.json"));
+            if let Some(contents) = contents {
+                std::fs::write(&file, contents).unwrap();
+            }
+            let error = initialize_main_with_components_and_trust_roots(
+                paths(&env.home),
+                providers.clone(),
+                &store,
+                TrustRootSource::File(file),
+            )
+            .await
+            .expect_err("explicit File failure must fail initialization");
+            assert!(
+                matches!(error, DidSdkError::HostTrustRootsInvalid(_)),
+                "{name}: {error}"
+            );
+            assert!(!host_initialized(&env.home, &store).await.unwrap());
+            assert!(
+                store
+                    .documents()
+                    .read(&trust_doc_key())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(load_host_seed(store.keys()).await.unwrap().is_none());
+        }
+
+        let file = write_roots_file(dir.path(), &[valid_root.clone()]);
+        let runtime = initialize_main_with_components_and_trust_roots(
+            paths(&env.home),
+            providers,
+            &store,
+            TrustRootSource::File(file),
+        )
+        .await
+        .unwrap();
+        assert!(runtime.trust_roots().await.unwrap().contains(&valid_root));
+    }
+
+    #[tokio::test]
+    async fn trust_roots_write_failure_aborts_initialization() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = StoreEnv::new(dir.path());
+        let inner_documents =
+            Arc::new(FileDocumentStore::new(dir.path().join("documents"), &env.password).unwrap());
+        let failing = Arc::new(FailingDocumentStore {
+            inner: inner_documents,
+            fail_puts: AtomicBool::new(true),
+        });
+        let credentials = Arc::new(crate::vc::FileCredentialStore::new(
+            dir.path().join("credentials"),
+            Some(env.password.clone()),
+        ));
+        let store = DidStore::from_parts_with_scope(
+            Arc::new(MemoryKeystore::new()),
+            credentials,
+            failing.clone(),
+            env.config.scope.clone(),
+        );
+        let providers = vec![provider("test.first", Some("first"))];
+        let file = write_roots_file(dir.path(), &[root_did(0x74)]);
+        let error = initialize_main_with_components_and_trust_roots(
+            paths(&env.home),
+            providers.clone(),
+            &store,
+            TrustRootSource::File(file.clone()),
+        )
+        .await
+        .expect_err("trust-roots write failure must abort initialization");
+        assert!(matches!(error, DidSdkError::HostTrustRootsInvalid(_)));
+        assert!(!host_initialized(&env.home, &store).await.unwrap());
+        assert!(load_host_seed(store.keys()).await.unwrap().is_none());
+        assert!(
+            store
+                .documents()
+                .read(&trust_doc_key())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        failing.fail_puts.store(false, Ordering::SeqCst);
+        let runtime = initialize_main_with_components_and_trust_roots(
+            paths(&env.home),
+            providers,
+            &store,
+            TrustRootSource::File(file),
+        )
+        .await
+        .unwrap();
+        assert_eq!(runtime.trust_roots().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn missing_or_empty_trust_roots_document_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
+        let providers = vec![provider("test.first", Some("first"))];
+        let file = write_roots_file(dir.path(), &[root_did(0x75)]);
+        let runtime = initialize_main_with_components_and_trust_roots(
+            paths(&env.home),
+            providers.clone(),
+            &store,
+            TrustRootSource::File(file),
+        )
+        .await
+        .unwrap();
+        drop(runtime);
+
+        let original = store
+            .documents()
+            .read(&trust_doc_key())
+            .await
+            .unwrap()
+            .unwrap();
+        store.documents().delete(&trust_doc_key()).await.unwrap();
+        let error = open_main_with_components(paths(&env.home), providers.clone(), &store)
+            .await
+            .expect_err("missing trust-roots document must fail closed");
+        assert!(matches!(error, DidSdkError::HostTrustRootsInvalid(_)));
+        assert!(matches!(
+            host_trust_roots(&env.home, &store).await,
+            Err(DidSdkError::HostTrustRootsInvalid(_))
+        ));
+
+        let mut document: serde_json::Value = serde_json::from_slice(&original.payload).unwrap();
+        document["root_dids"] = serde_json::json!([]);
+        put_trust_doc(&store, &document).await;
+        let error = open_main_with_components(paths(&env.home), providers, &store)
+            .await
+            .expect_err("empty trust-root set must fail closed");
+        assert!(matches!(error, DidSdkError::HostTrustRootsInvalid(_)));
+    }
+
+    #[tokio::test]
+    async fn replace_trust_roots_is_main_only_and_replaces_the_whole_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
+        let providers = vec![provider("test.first", Some("first"))];
+        let file = write_roots_file(dir.path(), &[root_did(0x76)]);
+        let runtime = initialize_main_with_components_and_trust_roots(
+            paths(&env.home),
+            providers.clone(),
+            &store,
+            TrustRootSource::File(file),
+        )
+        .await
+        .unwrap();
+
+        let replacement = AnchorProofRoots::from_dids([root_did(0x77), root_did(0x78)]).unwrap();
+        runtime
+            .replace_trust_roots(replacement.clone())
+            .await
+            .unwrap();
+        let expected: std::collections::BTreeSet<String> =
+            replacement.iter().map(str::to_owned).collect();
+        assert_eq!(trust_roots_set(&runtime).await, expected);
+        let document = read_trust_doc(&store).await;
+        assert_eq!(document["host_did"], runtime.host_did());
+        assert_eq!(document["root_dids"].as_array().unwrap().len(), 2);
+
+        let empty_error = runtime
+            .replace_trust_roots(AnchorProofRoots::new())
+            .await
+            .expect_err("an empty replacement set must be rejected");
+        assert!(matches!(empty_error, DidSdkError::HostTrustRootsInvalid(_)));
+        assert_eq!(trust_roots_set(&runtime).await, expected);
+
+        let session = runtime.issue_child_session().unwrap();
+        let child = HostRuntime::from_child_session(session).unwrap();
+        let child_replacement = AnchorProofRoots::from_dids([root_did(0x79)]).unwrap();
+        let child_error = child
+            .replace_trust_roots(child_replacement)
+            .await
+            .expect_err("a Host child must not replace trust roots");
+        assert!(matches!(child_error, DidSdkError::HostTrustRootsNotAllowed));
+        assert!(child.trust_roots().await.is_err());
+        assert_eq!(trust_roots_set(&runtime).await, expected);
+        drop(child);
+        drop(runtime);
+        drop(store);
+
+        let reopened = open_main_with_components(paths(&env.home), providers, &env.open())
+            .await
+            .unwrap();
+        assert_eq!(trust_roots_set(&reopened).await, expected);
+    }
+
+    #[tokio::test]
+    async fn rotation_keeps_the_old_trust_roots_signature_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
+        let providers = vec![provider("test.first", Some("first"))];
+        let first_root = root_did(0x7a);
+        let second_root = root_did(0x7b);
+        let file = write_roots_file(dir.path(), &[first_root.clone()]);
+        let runtime = initialize_main_with_components_and_trust_roots(
+            paths(&env.home),
+            providers.clone(),
+            &store,
+            TrustRootSource::File(file),
+        )
+        .await
+        .unwrap();
+        let old_did = runtime.host_did();
+        let old_document = read_trust_doc(&store).await;
+        let old_bytes = serde_json::to_vec(&old_document).unwrap();
+
+        let rotated = runtime.rotate().await.unwrap();
+        assert_ne!(rotated.host_did, old_did);
+        let after_rotation = read_trust_doc(&store).await;
+        assert_eq!(after_rotation["host_did"], old_did.as_str());
+        assert_eq!(after_rotation["generation"], 1);
+        assert_eq!(serde_json::to_vec(&after_rotation).unwrap(), old_bytes);
+        assert_eq!(
+            trust_roots_set(&runtime).await,
+            roots_set(std::slice::from_ref(&first_root))
+        );
+
+        drop(runtime);
+        drop(store);
+        let reopened_store = env.open();
+        let reopened =
+            open_main_with_components(paths(&env.home), providers.clone(), &reopened_store)
+                .await
+                .unwrap();
+        assert_eq!(reopened.host_did(), rotated.host_did);
+        assert_eq!(
+            trust_roots_set(&reopened).await,
+            roots_set(std::slice::from_ref(&first_root))
+        );
+        assert_eq!(
+            serde_json::to_vec(&read_trust_doc(&reopened_store).await).unwrap(),
+            old_bytes
+        );
+
+        let replacement = AnchorProofRoots::from_dids([second_root.clone()]).unwrap();
+        reopened.replace_trust_roots(replacement).await.unwrap();
+        let document = read_trust_doc(&reopened_store).await;
+        assert_eq!(document["host_did"], rotated.host_did.as_str());
+        assert_eq!(document["generation"], 2);
+        assert_eq!(
+            document["root_dids"],
+            serde_json::json!([second_root.clone()])
+        );
+        assert_eq!(
+            trust_roots_set(&reopened).await,
+            roots_set(std::slice::from_ref(&second_root))
+        );
+        drop(reopened);
+        drop(reopened_store);
+
+        let reopened_store = env.open();
+        let reopened = open_main_with_components(paths(&env.home), providers, &reopened_store)
+            .await
+            .unwrap();
+        assert_eq!(
+            trust_roots_set(&reopened).await,
+            roots_set(std::slice::from_ref(&second_root))
+        );
+        assert_eq!(read_trust_doc(&reopened_store).await["generation"], 2);
+    }
+
+    #[tokio::test]
+    async fn tampered_trust_roots_document_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
+        let providers = vec![provider("test.first", Some("first"))];
+        let file = write_roots_file(dir.path(), &[root_did(0x7c)]);
+        let runtime = initialize_main_with_components_and_trust_roots(
+            paths(&env.home),
+            providers.clone(),
+            &store,
+            TrustRootSource::File(file),
+        )
+        .await
+        .unwrap();
+        drop(runtime);
+
+        let mut document = read_trust_doc(&store).await;
+        document["root_dids"] = serde_json::json!([root_did(0x7d)]);
+        put_trust_doc(&store, &document).await;
+        let error = open_main_with_components(paths(&env.home), providers, &store)
+            .await
+            .expect_err("tampered trust roots must fail closed");
+        assert!(matches!(error, DidSdkError::HostTrustRootsInvalid(_)));
+        assert!(host_trust_roots(&env.home, &store).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn host_scope_has_exactly_one_trust_roots_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
+        let providers = vec![provider("test.first", Some("first"))];
+        let file = write_roots_file(dir.path(), &[root_did(0x7e)]);
+        let runtime = initialize_main_with_components_and_trust_roots(
+            paths(&env.home),
+            providers,
+            &store,
+            TrustRootSource::File(file),
+        )
+        .await
+        .unwrap();
+        let kind = DocumentKind::new(trust_roots::HOST_TRUST_ROOTS_DOCUMENT_KIND).unwrap();
+        assert_eq!(store.documents().list(&kind).await.unwrap().len(), 1);
+        runtime
+            .replace_trust_roots(AnchorProofRoots::from_dids([root_did(0x7f)]).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(store.documents().list(&kind).await.unwrap().len(), 1);
+
+        let document = read_trust_doc(&store).await;
+        let mut keys: Vec<String> = document.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                "generation",
+                "host_did",
+                "host_id",
+                "root_dids",
+                "schema",
+                "signature",
+            ]
+        );
+
+        let other_home = dir.path().join("other-home");
+        std::fs::create_dir_all(&other_home).unwrap();
+        let other_config = StoreConfig {
+            root: dir.path().join("other-store"),
+            scope: StoreScope::for_host_home(&other_home).unwrap(),
+        };
+        let other_store = DidStore::open_file(&other_config, &env.password).unwrap();
+        let error = host_trust_roots(&env.home, &other_store)
+            .await
+            .expect_err("a non-Host store scope must be rejected for trust-roots reads");
+        assert!(matches!(error, DidSdkError::HostStateInvalid(_)));
+    }
+
+    #[tokio::test]
+    async fn failed_replace_keeps_the_previous_trust_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = StoreEnv::new(dir.path());
+        let inner_documents =
+            Arc::new(FileDocumentStore::new(dir.path().join("documents"), &env.password).unwrap());
+        let failing = Arc::new(FailingDocumentStore {
+            inner: inner_documents,
+            fail_puts: AtomicBool::new(false),
+        });
+        let credentials = Arc::new(crate::vc::FileCredentialStore::new(
+            dir.path().join("credentials"),
+            Some(env.password.clone()),
+        ));
+        let store = DidStore::from_parts_with_scope(
+            Arc::new(MemoryKeystore::new()),
+            credentials,
+            failing.clone(),
+            env.config.scope.clone(),
+        );
+        let providers = vec![provider("test.first", Some("first"))];
+        let file = write_roots_file(dir.path(), &[root_did(0x80)]);
+        let runtime = initialize_main_with_components_and_trust_roots(
+            paths(&env.home),
+            providers,
+            &store,
+            TrustRootSource::File(file),
+        )
+        .await
+        .unwrap();
+        let before = trust_roots_set(&runtime).await;
+
+        failing.fail_puts.store(true, Ordering::SeqCst);
+        let error = runtime
+            .replace_trust_roots(AnchorProofRoots::from_dids([root_did(0x81)]).unwrap())
+            .await
+            .expect_err("a failed trust-roots write must not change the set");
+        assert!(matches!(error, DidSdkError::HostTrustRootsInvalid(_)));
+        assert_eq!(trust_roots_set(&runtime).await, before);
+
+        failing.fail_puts.store(false, Ordering::SeqCst);
+        runtime
+            .replace_trust_roots(AnchorProofRoots::from_dids([root_did(0x82)]).unwrap())
+            .await
+            .unwrap();
+        assert_ne!(trust_roots_set(&runtime).await, before);
     }
 
     struct FailingDocumentStore {

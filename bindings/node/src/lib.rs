@@ -1359,16 +1359,24 @@ impl HostRuntime {
     /// Initialize a new Host in an explicit Host home.
     ///
     /// The Host scope DidStore is opened from this configuration (storeRoot/password); the
-    /// host scope itself is always `StoreScope::for_host_home(hostHome)`.
+    /// host scope itself is always `StoreScope::for_host_home(hostHome)`. `trustRootsFile`
+    /// first-provisions the single Host trust-roots document from a JSON array of Ed25519
+    /// did:key signer DIDs in exactly that file; when omitted, the compile-time bundle is used.
     #[napi(factory)]
     pub async fn initialize_main(
         host_home: String,
         config: Option<JsConfigOverrides>,
+        trust_roots_file: Option<String>,
     ) -> napi::Result<Self> {
         let store = open_host_store(&host_home, config)?;
-        let inner = did_sdk::host::HostRuntime::initialize_main_with_store(host_home, &store)
-            .await
-            .map_err(to_napi_err)?;
+        let source = trust_roots_file.map_or(did_sdk::TrustRootSource::Compiled, |path| {
+            did_sdk::TrustRootSource::File(path.into())
+        });
+        let inner = did_sdk::host::HostRuntime::initialize_main_with_store_and_trust_roots(
+            host_home, &store, source,
+        )
+        .await
+        .map_err(to_napi_err)?;
         Ok(Self { inner })
     }
 
@@ -1428,6 +1436,27 @@ impl HostRuntime {
             "generation": host_ref.generation,
             "host_ref": host_ref,
         }))
+    }
+
+    /// Read the verified Host trust-root signer DIDs from the Host store document.
+    #[napi]
+    pub async fn trust_roots(&self) -> napi::Result<Vec<String>> {
+        self.inner
+            .trust_roots()
+            .await
+            .map(|roots| roots.iter().map(str::to_owned).collect())
+            .map_err(to_napi_err)
+    }
+
+    /// Replace the whole Host trust-root set (Host main only), signed by the current HostDID.
+    #[napi]
+    pub async fn replace_trust_roots(&self, root_dids: Vec<String>) -> napi::Result<()> {
+        let roots = did_sdk::AnchorProofRoots::from_dids(root_dids)
+            .map_err(|error| napi::Error::from_reason(format!("InvalidArgument: {error}")))?;
+        self.inner
+            .replace_trust_roots(roots)
+            .await
+            .map_err(to_napi_err)
     }
 
     /// Sign arbitrary bytes with the current HostDID.

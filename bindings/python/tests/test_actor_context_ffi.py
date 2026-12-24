@@ -7,6 +7,8 @@ import pytest
 
 from did_sdk import DidSdk, HostRuntime, InvalidArgumentError
 
+from host_trust_roots import trust_roots_file
+
 SEED = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
 AUTHORITY_DID = "did:key:z6MkehRgf7yJbgaGfYsdoAsKdBPE3dj2CYhowQdcjqSJgvVd"
 
@@ -20,11 +22,13 @@ async def binding_fixture():
         tempfile.mkdtemp(prefix="did-sdk-actor-authority-"),
         store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
         password="did-sdk-host-store-password",
+        trust_roots_file=trust_roots_file(),
     )
     bound = await HostRuntime.initialize_main(
         tempfile.mkdtemp(prefix="did-sdk-actor-bound-"),
         store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
         password="did-sdk-host-store-password",
+        trust_roots_file=trust_roots_file(),
     )
     bound_ref = bound.host_ref()
     claims = {

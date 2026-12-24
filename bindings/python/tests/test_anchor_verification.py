@@ -8,6 +8,8 @@ import pytest
 
 from did_sdk import DidSdk, HostRuntime, InvalidArgumentError, TrustAnchorStore
 
+from host_trust_roots import trust_roots_file
+
 SEED = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
 SIGNER_DID = "did:key:z6MkehRgf7yJbgaGfYsdoAsKdBPE3dj2CYhowQdcjqSJgvVd"
 EMAIL = "alice@example.com"
@@ -101,6 +103,7 @@ def test_verify_hosted_anchor_claim_checks_profile_host_evidence():
             tempfile.mkdtemp(prefix="did-sdk-anchor-"),
             store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
             password="did-sdk-host-store-password",
+            trust_roots_file=trust_roots_file(),
         )
         issuer_host = host.host_ref()
         claims = {

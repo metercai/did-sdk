@@ -7,6 +7,8 @@ import pytest
 
 from did_sdk import ConfirmationUnavailableError, DidSdk, HostRuntime
 
+from host_trust_roots import trust_roots_file
+
 SEED = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
 ISSUER_DID = "did:key:z6MkehRgf7yJbgaGfYsdoAsKdBPE3dj2CYhowQdcjqSJgvVd"
 HOLDER_DID = "did:key:z6MkTestHolder"
@@ -28,6 +30,7 @@ def test_issuer_host_issues_and_verifies_email_binding_vc():
             tempfile.mkdtemp(prefix="did-sdk-email-issuer-host-"),
             store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
             password="did-sdk-host-store-password",
+            trust_roots_file=trust_roots_file(),
         )
         request = {
             "holder_did": HOLDER_DID,
@@ -65,6 +68,7 @@ def test_email_binding_vc_requires_confirmation_and_valid_signature():
             tempfile.mkdtemp(prefix="did-sdk-email-issuer-host-"),
             store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
             password="did-sdk-host-store-password",
+            trust_roots_file=trust_roots_file(),
         )
         request = {
             "holder_did": HOLDER_DID,

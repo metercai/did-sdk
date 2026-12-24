@@ -93,6 +93,12 @@ pub enum DidSdkError {
     /// Host 子进程不能执行轮换或写 Host state。
     #[error("Host child process cannot rotate Host identity")]
     HostRotationNotAllowed,
+    /// Host trust-roots document 缺失、损坏、未签名或 signer 不在 HostState 的 HKB chain 中。
+    #[error("Host trust roots are invalid: {0}")]
+    HostTrustRootsInvalid(String),
+    /// Host 子进程不能修改 trust roots。
+    #[error("Host child process cannot change trust roots")]
+    HostTrustRootsNotAllowed,
     /// Host execution proof 字段、签名或 HKB 绑定无效。
     #[error("Host execution proof is invalid: {0}")]
     HostProofInvalid(String),

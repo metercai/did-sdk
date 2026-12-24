@@ -7,6 +7,8 @@ import pytest
 
 from did_sdk import DidSdkError, HostRuntime, InvalidArgumentError
 
+from host_trust_roots import TEST_TRUST_ROOT_DID, trust_roots_file
+
 
 def test_host_runtime_initializes_and_signs():
     async def run():
@@ -14,6 +16,7 @@ def test_host_runtime_initializes_and_signs():
             tempfile.mkdtemp(prefix="did-sdk-host-"),
             store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
             password="did-sdk-host-store-password",
+            trust_roots_file=trust_roots_file(),
         )
 
         assert host.host_id.startswith("host_")
@@ -57,6 +60,7 @@ def test_host_runtime_rotates_generation():
             tempfile.mkdtemp(prefix="did-sdk-host-"),
             store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
             password="did-sdk-host-store-password",
+            trust_roots_file=trust_roots_file(),
         )
         previous_did = host.host_did
 
@@ -82,6 +86,7 @@ def test_host_runtime_child_session_inherits_identity():
             tempfile.mkdtemp(prefix="did-sdk-host-"),
             store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
             password="did-sdk-host-store-password",
+            trust_roots_file=trust_roots_file(),
         )
         session = parent.issue_child_session()
         assert isinstance(session, bytes)
@@ -106,6 +111,7 @@ def test_host_runtime_accepts_binding_and_signs_host_identity_anchor():
             tempfile.mkdtemp(prefix="did-sdk-host-"),
             store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
             password="did-sdk-host-store-password",
+            trust_roots_file=trust_roots_file(),
         )
         host_ref = host.host_ref()
         claims = {
@@ -141,5 +147,22 @@ def test_host_runtime_accepts_binding_and_signs_host_identity_anchor():
 
         with pytest.raises(InvalidArgumentError):
             host.sign_initial_host_identity_anchor([])
+
+    asyncio.run(run())
+
+
+def test_host_runtime_reads_and_replaces_trust_roots():
+    async def run():
+        host = await HostRuntime.initialize_main(
+            tempfile.mkdtemp(prefix="did-sdk-host-"),
+            store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
+            password="did-sdk-host-store-password",
+            trust_roots_file=trust_roots_file(),
+        )
+        assert await host.trust_roots() == [TEST_TRUST_ROOT_DID]
+
+        replacement = "did:key:z6MkehRgf7yJbgaGfYsdoAsKdBPE3dj2CYhowQdcjqSJgvVd"
+        await host.replace_trust_roots([replacement])
+        assert await host.trust_roots() == [replacement]
 
     asyncio.run(run())

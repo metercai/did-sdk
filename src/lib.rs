@@ -62,7 +62,11 @@ pub use email_binding_vc::{
     verify_email_binding_vc_host_evidence,
 };
 pub use error::DidSdkError;
-pub use host::{HOST_STATE_DOCUMENT_ID, HOST_STATE_DOCUMENT_KIND, host_initialized};
+pub use host::{
+    HOST_STATE_DOCUMENT_ID, HOST_STATE_DOCUMENT_KIND, HOST_TRUST_ROOTS_DOCUMENT_ID,
+    HOST_TRUST_ROOTS_DOCUMENT_KIND, HOST_TRUST_ROOTS_SCHEMA, TrustRootSource, host_initialized,
+    host_trust_roots,
+};
 pub use profile::{
     AUTHORITY_DELEGATION_PROFILE, CredentialFormat, CredentialIssuerAuthority, CredentialKind,
     CredentialProfile, CredentialProfileKind, CredentialSubjectKind, DOMAIN_CONTROL_PROFILE,

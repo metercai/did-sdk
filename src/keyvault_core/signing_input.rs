@@ -260,6 +260,35 @@ pub fn host_identity_status_v1(nonce: &str, attested_at: u64, status_json: &str)
     format!("HostIdentityStatus-v1\n{nonce}\n{attested_at}\n{status_json}").into_bytes()
 }
 
+/// 构造 Host trust-roots document 的待签名字节。
+///
+/// 这是 HostDID 签名的 `host-trust-roots` 文档域。`root_dids` 必须按字典序排列
+/// （`AnchorProofRoots` 的集合迭代顺序），末尾不带换行。
+///
+/// 格式：
+/// ```text
+/// HostTrustRoots-v1
+/// {host_id}
+/// {host_did}
+/// {generation}
+/// {root_did_1}
+/// ...
+/// {root_did_n}
+/// ```
+pub fn host_trust_roots_v1(
+    host_id: &str,
+    host_did: &str,
+    generation: u64,
+    root_dids: &[String],
+) -> Vec<u8> {
+    let mut out = format!("HostTrustRoots-v1\n{host_id}\n{host_did}\n{generation}");
+    for root_did in root_dids {
+        out.push('\n');
+        out.push_str(root_did);
+    }
+    out.into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -355,6 +384,20 @@ mod tests {
         assert_eq!(
             String::from_utf8(bytes).unwrap(),
             "HostIdentityStatus-v1\nnonce-1\n100\n{\"host_id\":\"host_a\"}"
+        );
+    }
+
+    #[test]
+    fn host_trust_roots_layout() {
+        let bytes = host_trust_roots_v1(
+            "host_abc",
+            "did:key:zHost",
+            2,
+            &["did:key:zRootA".into(), "did:key:zRootB".into()],
+        );
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "HostTrustRoots-v1\nhost_abc\ndid:key:zHost\n2\ndid:key:zRootA\ndid:key:zRootB"
         );
     }
 }

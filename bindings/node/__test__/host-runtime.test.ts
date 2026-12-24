@@ -4,6 +4,8 @@ import { join } from "node:path";
 
 import { describe, expect, test } from "vitest";
 
+import { TEST_TRUST_ROOT_DID, trustRootsFile } from "./trust-roots.js";
+
 import { HostRuntime } from "../wrapper.js";
 
 function hostHome(): string {
@@ -12,7 +14,7 @@ function hostHome(): string {
 
 describe("HostRuntime", () => {
   test("initializes an explicit Host and exposes signing helpers", async () => {
-    const runtime = await HostRuntime.initializeMain(hostHome(), { storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-host-store-")), password: "did-sdk-host-store-password" });
+    const runtime = await HostRuntime.initializeMain(hostHome(), { storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-host-store-")), password: "did-sdk-host-store-password" }, trustRootsFile());
 
     expect(runtime.hostId).toMatch(/^host_[0-9a-f]{64}$/);
     expect(runtime.hostDid).toMatch(/^did:key:/);
@@ -47,7 +49,7 @@ describe("HostRuntime", () => {
   });
 
   test("rotates to the next HostKeyBinding generation", async () => {
-    const runtime = await HostRuntime.initializeMain(hostHome(), { storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-host-store-")), password: "did-sdk-host-store-password" });
+    const runtime = await HostRuntime.initializeMain(hostHome(), { storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-host-store-")), password: "did-sdk-host-store-password" }, trustRootsFile());
     const previousDid = runtime.hostDid;
 
     const binding = await runtime.rotate();
@@ -67,7 +69,7 @@ describe("HostRuntime", () => {
   });
 
   test("child sessions inherit identity without main rotation rights", async () => {
-    const parent = await HostRuntime.initializeMain(hostHome(), { storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-host-store-")), password: "did-sdk-host-store-password" });
+    const parent = await HostRuntime.initializeMain(hostHome(), { storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-host-store-")), password: "did-sdk-host-store-password" }, trustRootsFile());
     const session = parent.issueChildSession();
     expect(Buffer.isBuffer(session)).toBe(true);
 
@@ -86,7 +88,7 @@ describe("HostRuntime", () => {
   });
 
   test("accepts HostBinding claims and signs HostIdentityAnchor claims", async () => {
-    const host = await HostRuntime.initializeMain(hostHome(), { storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-host-store-")), password: "did-sdk-host-store-password" });
+    const host = await HostRuntime.initializeMain(hostHome(), { storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-host-store-")), password: "did-sdk-host-store-password" }, trustRootsFile());
     const hostRef = host.hostRef();
     const claims = {
       issuer: "did:key:z6MkTestAuthority",
@@ -119,5 +121,22 @@ describe("HostRuntime", () => {
     expect(anchor.host_proof.purpose).toBe("host.identity-anchor");
 
     expect(() => host.signInitialHostIdentityAnchor([])).toThrow();
+  });
+
+  test("reads and replaces the Host trust-root set", async () => {
+    const runtime = await HostRuntime.initializeMain(
+      hostHome(),
+      {
+        storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-host-store-")),
+        password: "did-sdk-host-store-password",
+      },
+      trustRootsFile()
+    );
+    expect(await runtime.trustRoots()).toEqual([TEST_TRUST_ROOT_DID]);
+
+    const replacement =
+      "did:key:z6MkehRgf7yJbgaGfYsdoAsKdBPE3dj2CYhowQdcjqSJgvVd";
+    await runtime.replaceTrustRoots([replacement]);
+    expect(await runtime.trustRoots()).toEqual([replacement]);
   });
 });
