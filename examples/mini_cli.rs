@@ -20,7 +20,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vault: Arc<dyn KeyVault> = Arc::new(MemoryKeystore::new());
 
     let config = DidSdkConfig {
-        vc_storage_path: dir.path().join("vc-store"),
+        store_root: dir.path().join("store"),
         resolved_password: Some(SecretString::from("self-identity-demo".to_owned())),
         ..DidSdkConfig::default()
     };

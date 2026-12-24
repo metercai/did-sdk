@@ -12,8 +12,8 @@ def test_selective_disclosure_roundtrip():
         with tempfile.TemporaryDirectory() as tmp:
             client = DidSdk(
                 key_vault_scheme="memory-keystore",
-                key_vault_password="p",
-                vc_storage_path=tmp + "/client",
+                password="p",
+                store_root=tmp + "/client",
             )
             client.set_request_handler(lambda event: True)
             await client.generate_did_key()

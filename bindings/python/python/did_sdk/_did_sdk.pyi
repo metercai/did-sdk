@@ -110,11 +110,11 @@ class DidSdk:
     def __init__(
         self,
         *,
-        vc_storage_path: Optional[str] = ...,
-        key_vault_path: Optional[str] = ...,
+        store_root: Optional[str] = ...,
+        store_scope: Optional[str] = ...,
         key_vault_scheme: Optional[str] = ...,
-        key_vault_password: Optional[str] = ...,
-        key_vault_password_file: Optional[str] = ...,
+        password: Optional[str] = ...,
+        password_file: Optional[str] = ...,
     ) -> None: ...
     def set_request_handler(self, callback: RequestHandlerCallback) -> None: ...
     async def generate_did_key(self) -> str: ...

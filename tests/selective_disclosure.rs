@@ -15,8 +15,8 @@ use secrecy::SecretString;
 
 fn client_config(dir: &Path) -> DidSdkConfig {
     let mut config = DidSdkConfig::default();
-    config.vc_storage_path = dir.join("client-vc");
-    config.key_vault.scheme = "memory-keystore".into();
+    config.store_root = dir.join("client-vc");
+    config.key_vault_scheme = "memory-keystore".into();
     config.resolved_password = Some(SecretString::from("test".to_string()));
     config
 }

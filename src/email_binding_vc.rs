@@ -373,8 +373,8 @@ mod tests {
     async fn host_context_issuance_builds_and_verifies_email_binding_vc() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = DidSdkConfig::default();
-        config.vc_storage_path = dir.path().join("vc");
-        config.key_vault.scheme = "memory-keystore".into();
+        config.store_root = dir.path().join("store");
+        config.key_vault_scheme = "memory-keystore".into();
         config.resolved_password = Some(SecretString::from("test".to_string()));
         let sdk = build_did_sdk_with_vault(&config, Arc::new(MemoryKeystore::new())).unwrap();
         sdk.set_request_handler(Arc::new(AutoConfirmHandler));

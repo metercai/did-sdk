@@ -32,8 +32,8 @@ VALID_OPERATOR = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
 def _sdk(tmp: str) -> DidSdk:
     return DidSdk(
         key_vault_scheme="memory-keystore",
-        key_vault_password="p",
-        vc_storage_path=tmp,
+        password="p",
+        store_root=tmp,
     )
 
 

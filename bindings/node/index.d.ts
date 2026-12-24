@@ -5,11 +5,11 @@
 
 /** JS 构造参数。 */
 export interface JsConfigOverrides {
-  vcStoragePath?: string
-  keyVaultPath?: string
+  storeRoot?: string
+  storeScope?: string
   keyVaultScheme?: string
-  keyVaultPassword?: string
-  keyVaultPasswordFile?: string
+  password?: string
+  passwordFile?: string
 }
 /** JS 签名上下文。 */
 export interface JsSigningContext {

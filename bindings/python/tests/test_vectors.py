@@ -120,11 +120,11 @@ def test_async_roundtrip():
         with tempfile.TemporaryDirectory() as tmp:
             sdk = DidSdk(
                 key_vault_scheme="memory-keystore",
-                key_vault_password="test-password",
-                vc_storage_path=tmp,
+                password="test-password",
+                store_root=tmp,
             )
             sdk.set_request_handler(lambda event: True)
-            assert sdk.resolved_config()["key_vault"]["scheme"] == "memory-keystore"
+            assert sdk.resolved_config()["key_vault_scheme"] == "memory-keystore"
 
             did = await sdk.generate_did_key()
             assert did.startswith("did:key:z")

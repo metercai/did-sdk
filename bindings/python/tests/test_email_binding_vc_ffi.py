@@ -20,8 +20,8 @@ def test_issuer_host_issues_and_verifies_email_binding_vc():
     async def run():
         sdk = DidSdk(
             key_vault_scheme="memory-keystore",
-            key_vault_password="p",
-            vc_storage_path=tempfile.mkdtemp(prefix="did-sdk-email-vc-"),
+            password="p",
+            store_root=tempfile.mkdtemp(prefix="did-sdk-email-vc-"),
         )
         sdk.set_request_handler(lambda event: True)
         issuer = await HostRuntime.initialize_main(
@@ -56,8 +56,8 @@ def test_email_binding_vc_requires_confirmation_and_valid_signature():
     async def run():
         sdk = DidSdk(
             key_vault_scheme="memory-keystore",
-            key_vault_password="p",
-            vc_storage_path=tempfile.mkdtemp(prefix="did-sdk-email-vc-"),
+            password="p",
+            store_root=tempfile.mkdtemp(prefix="did-sdk-email-vc-"),
         )
         issuer = await HostRuntime.initialize_main(
             tempfile.mkdtemp(prefix="did-sdk-email-issuer-host-")

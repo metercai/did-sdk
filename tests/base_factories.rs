@@ -20,8 +20,8 @@ use serde_json::json;
 
 fn config(dir: &tempfile::TempDir) -> DidSdkConfig {
     let mut config = DidSdkConfig::default();
-    config.vc_storage_path = dir.path().join("vc");
-    config.key_vault.scheme = "memory-keystore".into();
+    config.store_root = dir.path().join("vc");
+    config.key_vault_scheme = "memory-keystore".into();
     config.resolved_password = Some(SecretString::from("test".to_string()));
     config
 }

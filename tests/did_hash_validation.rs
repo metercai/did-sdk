@@ -22,8 +22,8 @@ const VC_HASH_2: &str = "blake2b:fedcba9876543210fedcba9876543210fedcba987654321
 
 fn config(dir: &Path) -> DidSdkConfig {
     let mut config = DidSdkConfig::default();
-    config.vc_storage_path = dir.join("vc");
-    config.key_vault.scheme = "memory-keystore".into();
+    config.store_root = dir.join("vc");
+    config.key_vault_scheme = "memory-keystore".into();
     config.resolved_password = Some(SecretString::from("test".to_string()));
     config
 }

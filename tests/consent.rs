@@ -30,8 +30,8 @@ const VALID_OPERATOR: &str = "5CDvHBym6RLoxTdX9MS1acpaDbNxaFagqM5LpBiFGjWT6o1n";
 
 fn config(dir: &Path) -> DidSdkConfig {
     let mut config = DidSdkConfig::default();
-    config.vc_storage_path = dir.join("vc");
-    config.key_vault.scheme = "memory-keystore".into();
+    config.store_root = dir.join("vc");
+    config.key_vault_scheme = "memory-keystore".into();
     config.resolved_password = Some(SecretString::from("test".to_string()));
     config
 }

@@ -107,6 +107,8 @@ pub trait DocumentStore: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StoreScope(String);
 
+const DEFAULT_CLIENT_SCOPE_LABEL: &str = "did-sdk/client";
+
 impl StoreScope {
     /// Construct a scope from its 64 hex key.
     pub fn from_hex(hex: impl AsRef<str>) -> Result<Self, DidSdkError> {
@@ -125,6 +127,29 @@ impl StoreScope {
         &self.0
     }
 
+    /// Derive a stable scope from an owner label.
+    ///
+    /// The label is domain separated; use a distinct label per owner (for
+    /// example one client per store). An empty label is rejected.
+    pub fn for_label(label: &str) -> Result<Self, DidSdkError> {
+        if label.trim().is_empty() {
+            return Err(DidSdkError::InvalidArgument(
+                "store scope label must not be empty".into(),
+            ));
+        }
+        let mut input = Vec::with_capacity(32 + label.len());
+        input.extend_from_slice(b"did-ddk/store-scope/label/v1\0");
+        input.extend_from_slice(label.as_bytes());
+        Ok(Self(hex::encode(blake2b256(&input))))
+    }
+
+    /// The fixed default scope used by a single-client did-sdk store.
+    #[must_use]
+    pub fn default_client() -> Self {
+        Self::for_label(DEFAULT_CLIENT_SCOPE_LABEL)
+            .expect("the default client scope label is a non-empty constant")
+    }
+
     /// Derive the stable Host scope from a canonical host home.
     pub fn for_host_home(host_home: &Path) -> Result<Self, DidSdkError> {
         let canonical = std::fs::canonicalize(host_home).map_err(|error| {
@@ -140,6 +165,31 @@ impl StoreScope {
         input.extend_from_slice(b"did-ddk/store-scope/host/v1\0");
         input.extend_from_slice(text.as_bytes());
         Ok(Self(hex::encode(blake2b256(&input))))
+    }
+}
+
+impl Default for StoreScope {
+    fn default() -> Self {
+        Self::default_client()
+    }
+}
+
+impl Serialize for StoreScope {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for StoreScope {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::from_hex(value).map_err(serde::de::Error::custom)
     }
 }
 
@@ -201,6 +251,20 @@ impl DidStore {
 
     /// Open the built-in encrypted file store for one scope.
     pub fn open_file(config: &StoreConfig, password: &SecretString) -> Result<Self, DidSdkError> {
+        Self::open_file_with_ports(config, password, None, None)
+    }
+
+    /// Open the built-in encrypted file store for one scope, replacing the
+    /// default KeyVault and/or CredentialStore ports with host implementations.
+    ///
+    /// The supplied password unlocks the remaining built-in file ports
+    /// (credentials and documents) as well as the default KeyVault.
+    pub fn open_file_with_ports(
+        config: &StoreConfig,
+        password: &SecretString,
+        keys: Option<Arc<dyn KeyVault>>,
+        credentials: Option<Arc<dyn CredentialStore>>,
+    ) -> Result<Self, DidSdkError> {
         if password.expose_secret().is_empty()
             || password.expose_secret().len() > DOC_PASSWORD_LEN_MAX
         {
@@ -234,17 +298,23 @@ impl DidStore {
                 ))
             })?;
         }
-        let keys: Arc<dyn KeyVault> = Arc::new(
-            FileKeystore::new(
-                keys_dir,
-                SecretString::from(password.expose_secret().to_owned()),
-            )
-            .map_err(|error| DidSdkError::ConfigError(error.to_string()))?,
-        );
-        let credentials: Arc<dyn CredentialStore> = Arc::new(FileCredentialStore::new(
-            credentials_dir,
-            Some(SecretString::from(password.expose_secret().to_owned())),
-        ));
+        let keys: Arc<dyn KeyVault> = match keys {
+            Some(keys) => keys,
+            None => Arc::new(
+                FileKeystore::new(
+                    keys_dir,
+                    SecretString::from(password.expose_secret().to_owned()),
+                )
+                .map_err(|error| DidSdkError::ConfigError(error.to_string()))?,
+            ),
+        };
+        let credentials: Arc<dyn CredentialStore> = match credentials {
+            Some(credentials) => credentials,
+            None => Arc::new(FileCredentialStore::new(
+                credentials_dir,
+                Some(SecretString::from(password.expose_secret().to_owned())),
+            )),
+        };
         let documents: Arc<dyn DocumentStore> =
             Arc::new(FileDocumentStore::new(documents_dir, password)?);
         Ok(Self::from_parts(keys, credentials, documents))
@@ -493,6 +563,26 @@ mod tests {
         let second = StoreScope::for_host_home(a.path()).unwrap();
         assert_eq!(first, second);
         assert_ne!(first, StoreScope::for_host_home(b.path()).unwrap());
+    }
+
+    #[test]
+    fn label_scope_and_default_client_scope_are_stable() {
+        assert_eq!(
+            StoreScope::for_label("client-a").unwrap(),
+            StoreScope::for_label("client-a").unwrap()
+        );
+        assert_ne!(
+            StoreScope::for_label("client-a").unwrap(),
+            StoreScope::for_label("client-b").unwrap()
+        );
+        assert_eq!(StoreScope::default(), StoreScope::default_client());
+        assert_eq!(StoreScope::default_client().as_str().len(), 64);
+        assert!(StoreScope::for_label(" ").is_err());
+        let serialized = serde_json::to_string(&StoreScope::default()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<StoreScope>(&serialized).unwrap(),
+            StoreScope::default()
+        );
     }
 
     #[tokio::test]

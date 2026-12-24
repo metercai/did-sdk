@@ -60,7 +60,7 @@ pub use anchor_verifier::{
     anchor_proof_v1_signing_input,
 };
 pub use config::{
-    DidSdkConfig, KeyVaultConfig, build_did_sdk, build_did_sdk_with_vault,
+    DidSdkConfig, build_did_sdk, build_did_sdk_with_vault,
     build_did_sdk_with_vault_and_credential_store, build_did_sdk_with_vault_and_resolver,
     build_did_sdk_with_vault_credential_store_and_resolver,
 };

@@ -17,8 +17,8 @@ function seedSigner(inputHex: string): string {
 function newSdk(): DidSdk {
   return new DidSdk({
     keyVaultScheme: "memory-keystore",
-    keyVaultPassword: "p",
-    vcStoragePath: mkdtempSync(join(tmpdir(), "did-sdk-email-vc-")),
+    password: "p",
+    storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-email-vc-")),
   });
 }
 

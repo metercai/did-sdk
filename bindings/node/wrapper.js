@@ -8,11 +8,11 @@ const NativeHostRuntime = native.HostRuntime;
 const NativeTrustAnchorStore = native.TrustAnchorStore;
 
 const CONFIG_OVERRIDE_KEYS = new Set([
-  "vcStoragePath",
-  "keyVaultPath",
+  "storeRoot",
+  "storeScope",
   "keyVaultScheme",
-  "keyVaultPassword",
-  "keyVaultPasswordFile",
+  "password",
+  "passwordFile",
 ]);
 
 function codedError(code, message) {

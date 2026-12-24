@@ -1,7 +1,7 @@
 //! 密码来源解析。
 //!
-//! 密码优先级（由 `did-sdk` 配置层组织）：
-//! `DID_SDK_KEYVAULT_PASSWORD` → `password_file` → 自动生成 → 报错。
+//! 密码优先级由调用方（例如 `did-sdk` 配置层）组织：
+//! `password_env` → `password_file` → 自动生成 → 报错。
 
 use std::path::{Path, PathBuf};
 
@@ -95,8 +95,8 @@ fn auto_generate(target_file: &Path) -> Result<SecretString, KeyVaultError> {
     if create_private_file(target_file, password.as_bytes())? {
         tracing::warn!(
             path = %target_file.display(),
-            "did-sdk generated a new keyvault password file (POC convenience); \
-             set DID_SDK_KEYVAULT_PASSWORD or password_file in production"
+            "did-sdk generated a new password file (POC convenience); \
+             set password_env or password_file in production"
         );
         Ok(SecretString::from(std::mem::take(&mut *password)))
     } else {

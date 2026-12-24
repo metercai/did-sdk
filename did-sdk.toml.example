@@ -1,15 +1,18 @@
 # did-sdk configuration example.
 # Load with `DidSdkConfig::from_toml_file`; all fields have defaults.
-# `resolved_password` is not serialized; configure the vault through the fields below
-# or inject a host `KeyVault` with `build_did_sdk_with_vault`.
+# One unified store (keys, credentials, documents) lives under `store_root` in
+# the owner scope below; one password source unlocks every part of the store.
+# `resolved_password` is not serialized: set it in code or configure the
+# password source fields below. Hosts inject their own KeyVault,
+# CredentialStore or DidResolver with the `build_did_sdk*` factories.
 
 [did_sdk]
-vc_storage_path = "./vc_store"
-
-[did_sdk.key_vault]
-scheme = "file-keystore"        # file-keystore | memory-keystore
-path = "./identity-keys"
-password_env = "DID_SDK_KEYVAULT_PASSWORD"
-password_file = "./keyvault.password"
+store_root = "./did-store"
+# Optional 64-hex owner scope. When omitted, the fixed default client scope
+# (StoreScope::default_client()) is used.
+# store_scope = "..."
+key_vault_scheme = "file-keystore"        # file-keystore | memory-keystore
+password_env = "DID_SDK_STORE_PASSWORD"
+password_file = "./store.password"
 allow_auto_generate_password = true
 password_prompt = false

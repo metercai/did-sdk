@@ -74,8 +74,8 @@ fn attach_test_host_proof(vc: &mut VerifiableCredential, seed: &[u8; 32]) {
 
 fn config(dir: &Path) -> DidSdkConfig {
     let mut config = DidSdkConfig::default();
-    config.vc_storage_path = dir.join("vc");
-    config.key_vault.scheme = "memory-keystore".into();
+    config.store_root = dir.join("vc");
+    config.key_vault_scheme = "memory-keystore".into();
     config.resolved_password = Some(SecretString::from("test".to_string()));
     config
 }
@@ -367,7 +367,11 @@ async fn email_binding_vc_is_content_addressed_and_credential_status_is_signed()
         .await
         .unwrap();
     assert_eq!(stored_key, vc_hash);
-    let stored_path = issuer_dir.path().join("vc").join(format!("{vc_hash}.json"));
+    let stored_path = config(issuer_dir.path())
+        .store_config()
+        .scope_dir()
+        .join("credentials")
+        .join(format!("{vc_hash}.json"));
     assert!(
         stored_path.exists(),
         "content-hash file {} must exist",
@@ -547,13 +551,13 @@ async fn service_issued_sd_vc_uses_anchor_provider_and_sd_v2() {
 }
 
 #[tokio::test]
-async fn lazy_file_credential_store_does_not_touch_disk_until_used() {
+async fn lazy_file_credential_store_does_not_initialize_meta_until_used() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path());
     let sdk = build_did_sdk_with_vault(&config, Arc::new(MemoryKeystore::new())).unwrap();
-    let root = config.vc_storage_path.clone();
+    let root = config.store_config().scope_dir().join("credentials");
+    assert!(root.is_dir());
     assert!(!root.join(".vc_meta").exists());
-    assert!(!root.exists());
     // First credential operation unlocks/creates the local store.
     let result = sdk.get_vc(ABSENT_VC_HASH).await;
     assert!(result.unwrap().is_none());

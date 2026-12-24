@@ -16,7 +16,7 @@ use secrecy::SecretString;
 
 use did_sdk::{
     DidSdkConfig, DidSdkError as CoreError, Disclosure, PeerNumalgo, SelectiveVpRequest,
-    VerifiableCredential, build_did_sdk,
+    StoreScope, VerifiableCredential, build_did_sdk,
     server_request::{
         AuthorizationRequest, AuthorizationResponse, RequestHandler, SignatureRequest,
         SignatureResponse, VcIssueRequest, VpRequest, VpResponse,
@@ -80,11 +80,11 @@ fn parse_json<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> napi:
 /// JS 构造参数。
 #[napi(object)]
 pub struct JsConfigOverrides {
-    pub vc_storage_path: Option<String>,
-    pub key_vault_path: Option<String>,
+    pub store_root: Option<String>,
+    pub store_scope: Option<String>,
     pub key_vault_scheme: Option<String>,
-    pub key_vault_password: Option<String>,
-    pub key_vault_password_file: Option<String>,
+    pub password: Option<String>,
+    pub password_file: Option<String>,
 }
 
 /// JS 签名上下文。
@@ -303,27 +303,27 @@ impl RequestHandler for JsRequestHandler {
     }
 }
 
-fn to_config(overrides: Option<JsConfigOverrides>) -> DidSdkConfig {
+fn to_config(overrides: Option<JsConfigOverrides>) -> napi::Result<DidSdkConfig> {
     let mut config = DidSdkConfig::default();
     let Some(overrides) = overrides else {
-        return config;
+        return Ok(config);
     };
-    if let Some(path) = overrides.vc_storage_path {
-        config.vc_storage_path = path.into();
+    if let Some(path) = overrides.store_root {
+        config.store_root = path.into();
     }
-    if let Some(path) = overrides.key_vault_path {
-        config.key_vault.path = path.into();
+    if let Some(scope) = overrides.store_scope {
+        config.store_scope = StoreScope::from_hex(scope).map_err(to_napi_err)?;
     }
     if let Some(scheme) = overrides.key_vault_scheme {
-        config.key_vault.scheme = scheme;
+        config.key_vault_scheme = scheme;
     }
-    if let Some(password) = overrides.key_vault_password {
+    if let Some(password) = overrides.password {
         config.resolved_password = Some(SecretString::from(password));
     }
-    if let Some(file) = overrides.key_vault_password_file {
-        config.key_vault.password_file = file.into();
+    if let Some(file) = overrides.password_file {
+        config.password_file = file.into();
     }
-    config
+    Ok(config)
 }
 
 fn to_napi_err(error: CoreError) -> napi::Error {
@@ -378,7 +378,7 @@ pub struct DidSdk {
 impl DidSdk {
     #[napi(constructor)]
     pub fn new(overrides: Option<JsConfigOverrides>) -> napi::Result<Self> {
-        let config = to_config(overrides);
+        let config = to_config(overrides)?;
         let sdk = build_did_sdk(&config).map_err(to_napi_err)?;
         Ok(Self { inner: sdk, config })
     }

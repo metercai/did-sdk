@@ -138,8 +138,8 @@ describe("SDK roundtrip", () => {
   test("selective disclosure issue/store/VP", async () => {
     const sdk = new DidSdk({
       keyVaultScheme: "memory-keystore",
-      keyVaultPassword: "p",
-      vcStoragePath: tempDir(),
+      password: "p",
+      storeRoot: tempDir(),
     });
     sdk.setRequestHandler(() => ({ approved: true }));
     await sdk.generateDidKey();
@@ -181,11 +181,11 @@ describe("SDK roundtrip", () => {
   test("async API and local VC/VP flow", async () => {
     const sdk = new DidSdk({
       keyVaultScheme: "memory-keystore",
-      keyVaultPassword: "test-password",
-      vcStoragePath: tempDir(),
+      password: "test-password",
+      storeRoot: tempDir(),
     });
     sdk.setRequestHandler(() => ({ approved: true }));
-    expect(sdk.resolvedConfig().key_vault.scheme).toBe("memory-keystore");
+    expect(sdk.resolvedConfig().key_vault_scheme).toBe("memory-keystore");
 
     const did = await sdk.generateDidKey();
     expect(did.startsWith("did:key:z")).toBe(true);
@@ -234,8 +234,8 @@ describe("SDK roundtrip", () => {
   test("invalid VC maps to InvalidArgument", async () => {
     const sdk = new DidSdk({
       keyVaultScheme: "memory-keystore",
-      keyVaultPassword: "test-password",
-      vcStoragePath: tempDir(),
+      password: "test-password",
+      storeRoot: tempDir(),
     });
     await expect(sdk.storeVc({ id: "nope" })).rejects.toMatchObject({
       code: "InvalidArgument",

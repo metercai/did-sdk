@@ -1090,8 +1090,12 @@ disclosures at build time rather than constructing a VP that verification will r
 
 ### 5.2 Encrypted storage
 
-This section describes the built-in local file credential store. Hosts can replace the storage
-port while retaining the VC/VP semantics; see §5.5.
+This section describes the built-in local file credential store. Through the unified store it is
+opened at `<store_root>/scopes/<scope>/credentials` with the store password (the same password
+that unlocks the KeyVault and documents). Hosts can replace the storage port while retaining the
+VC/VP semantics; see §5.5. The standalone fallback (`DID_SDK_VC_STORAGE_PASSWORD` or an
+auto-generated `.vc_password`) applies only when a `FileCredentialStore` is constructed directly
+with no password; the unified store always supplies its resolved password.
 
 Each wallet file is:
 
@@ -1101,9 +1105,9 @@ DVCS | version(1) | nonce(12) | ciphertext | tag(16)
 
 - ChaCha20-Poly1305 with AAD `DVCS`.
 - Wallet files are written atomically and use mode `0600` on Unix.
-- The wallet key is derived by Argon2id with the `.vc_meta` salt from the KeyVault password by
-  default. Without a resolved password, `DID_SDK_VC_STORAGE_PASSWORD` or an auto-generated
-  `.vc_password` (mode 0600) is used.
+- The wallet key is derived by Argon2id with the `.vc_meta` salt from the store password. A
+  standalone `FileCredentialStore` constructed without a password falls back to
+  `DID_SDK_VC_STORAGE_PASSWORD` or an auto-generated `.vc_password` (mode 0600).
 - The encrypted envelope contains `{ vc, disclosures }`; disclosures share the VC's encryption
   boundary.
 - Plaintext VC files are not accepted: storage reads require a valid `DVCS` envelope. Unreadable,
@@ -1747,26 +1751,36 @@ impl DidSdkConfig {
 ```
 
 Both loaders expect the top-level `[did_sdk]` table shown below. A missing file, malformed TOML or
-missing `[did_sdk]` table returns `DidSdkError::ConfigError`. Unknown fields at the top level, in
-`[did_sdk]` or in `[did_sdk.key_vault]` are rejected with `DidSdkError::ConfigError` rather than
-ignored, so misspelled configuration keys cannot silently fall back to defaults.
+missing `[did_sdk]` table returns `DidSdkError::ConfigError`. Unknown fields at the top level or in
+`[did_sdk]` are rejected with `DidSdkError::ConfigError` rather than ignored, so misspelled
+configuration keys cannot silently fall back to defaults. The old separate `vc_storage_path` field
+and `[did_sdk.key_vault]` table are not accepted.
 
 ```toml
 [did_sdk]
-vc_storage_path = "./vc_store"
-
-[did_sdk.key_vault]
-scheme = "file-keystore"
-path = "./identity-keys"
-password_env = "DID_SDK_KEYVAULT_PASSWORD"
-password_file = "./keyvault.password"
+store_root = "./did-store"
+# store_scope = "<64 lowercase hex>"   # optional; StoreScope::default_client() otherwise
+key_vault_scheme = "file-keystore"     # file-keystore | memory-keystore
+password_env = "DID_SDK_STORE_PASSWORD"
+password_file = "./store.password"
 allow_auto_generate_password = true
 password_prompt = false
 ```
 
-Host-supplied `KeyVault` implementations are injected through the constructors. The configuration
-file only configures the built-in local file keystore. A complete repository example is
-[did-sdk.toml.example](../did-sdk.toml.example).
+`store_root` plus `store_scope` select one owner scope of the unified store
+(`<store_root>/scopes/<scope>/{keys,credentials,documents}`; `DidSdkConfig::store_config()`
+returns the `StoreConfig`). One password source unlocks all three ports: `resolved_password` in
+code, otherwise `password_prompt` when enabled, then `password_env`, `password_file`, or an
+auto-generated password file. `allow_auto_generate_password` never mints a new password when the store
+manifest already exists; a missing password for an existing store fails with `ConfigError`.
+`key_vault_scheme` selects the built-in file KeyVault (default) or the in-memory
+`memory-keystore`; credentials and documents always use the built-in encrypted file ports.
+`StoreScope::for_label` derives a stable owner scope from a label; omitted `store_scope` uses
+the fixed `StoreScope::default_client()` client scope.
+
+Host-supplied `KeyVault` and `CredentialStore` implementations are injected through the
+constructors. The configuration file only configures the built-in local store. A complete
+repository example is [did-sdk.toml.example](../did-sdk.toml.example).
 
 ### 8.2 Factories
 
@@ -1803,8 +1817,11 @@ pub trait DidResolver: Send + Sync {
 `build_did_sdk` uses the built-in keystore and built-in `did:key`/`did:peer` resolution.
 `build_did_sdk_with_vault` adds a host `KeyVault`; `build_did_sdk_with_vault_and_resolver` adds a
 host resolver for methods the base does not implement. The base never installs an implicit
-remote resolver. The two `credential_store` variants replace the built-in local file store;
-`build_did_sdk` and the other factories use `FileCredentialStore` with `vc_storage_path`.
+remote resolver. The two `credential_store` variants replace the built-in local file credential
+port; `build_did_sdk` and the other factories use `FileCredentialStore` at
+`<store_root>/scopes/<store_scope>/credentials` with the store password. Every factory opens a
+`DidStore` for `store_config()` and loads its `did-document` documents, so did:peer:1 documents
+persist through the ordinary builder path as well as through `DidSdk::from_store`.
 Credential-status resolvers are installed on the runtime instance with
 `set_credential_status_resolver`.
 

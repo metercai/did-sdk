@@ -18,8 +18,8 @@ use secrecy::SecretString;
 
 fn client_config(dir: &Path) -> DidSdkConfig {
     let mut config = DidSdkConfig::default();
-    config.vc_storage_path = dir.join("vc");
-    config.key_vault.scheme = "memory-keystore".into();
+    config.store_root = dir.join("vc");
+    config.key_vault_scheme = "memory-keystore".into();
     config.resolved_password = Some(SecretString::from("test".to_string()));
     config
 }
@@ -81,7 +81,7 @@ async fn did_peer_one_document_can_be_restored_after_restart() {
     drop(sdk);
 
     let reopened = build_did_sdk_with_vault(&client_config(dir.path()), vault).unwrap();
-    assert!(reopened.resolve_did_peer(&did).is_err());
+    assert_eq!(reopened.resolve_did_peer(&did).unwrap(), document);
     reopened.register_did_document(document.clone()).unwrap();
     assert_eq!(reopened.resolve_did_peer(&did).unwrap(), document);
     reopened

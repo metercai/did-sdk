@@ -19,7 +19,7 @@ use secrecy::SecretString;
 
 use did_sdk::{
     DidDocument, DidSdkConfig, DidSdkError as CoreError, Disclosure, PeerNumalgo,
-    SelectiveVpRequest, VerifiableCredential, VerifiablePresentation, build_did_sdk,
+    SelectiveVpRequest, StoreScope, VerifiableCredential, VerifiablePresentation, build_did_sdk,
     server_request::{
         AuthorizationRequest, AuthorizationResponse, RequestHandler, SignatureRequest,
         SignatureResponse, VcIssueRequest, VpRequest, VpResponse,
@@ -146,18 +146,19 @@ fn parse_overrides(dict: Option<&Bound<'_, PyDict>>) -> PyResult<DidSdkConfig> {
             continue;
         }
         match key.as_str() {
-            "vc_storage_path" => {
-                config.vc_storage_path = PathBuf::from(value.extract::<String>()?);
+            "store_root" => {
+                config.store_root = PathBuf::from(value.extract::<String>()?);
             }
-            "key_vault_path" => {
-                config.key_vault.path = PathBuf::from(value.extract::<String>()?);
+            "store_scope" => {
+                config.store_scope =
+                    StoreScope::from_hex(value.extract::<String>()?).map_err(to_pyerr)?;
             }
-            "key_vault_scheme" => config.key_vault.scheme = value.extract()?,
-            "key_vault_password" => {
+            "key_vault_scheme" => config.key_vault_scheme = value.extract()?,
+            "password" => {
                 config.resolved_password = Some(SecretString::from(value.extract::<String>()?));
             }
-            "key_vault_password_file" => {
-                config.key_vault.password_file = PathBuf::from(value.extract::<String>()?);
+            "password_file" => {
+                config.password_file = PathBuf::from(value.extract::<String>()?);
             }
             other => {
                 return Err(PyValueError::new_err(format!(

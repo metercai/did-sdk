@@ -21,8 +21,8 @@ function tempDir(): string {
 function newSdk(): DidSdk {
   return new DidSdk({
     keyVaultScheme: "memory-keystore",
-    keyVaultPassword: "p",
-    vcStoragePath: tempDir(),
+    password: "p",
+    storeRoot: tempDir(),
   });
 }
 
@@ -308,8 +308,8 @@ describe("request handler and verification APIs", () => {
     try {
       new DidSdk({
         keyVaultScheme: "bogus",
-        keyVaultPassword: "p",
-        vcStoragePath: tempDir(),
+        password: "p",
+        storeRoot: tempDir(),
       });
     } catch (error) {
       constructorError = error;
@@ -333,8 +333,8 @@ describe("request handler and verification APIs", () => {
     class SubSdk extends DidSdk {}
     const sub = new SubSdk({
       keyVaultScheme: "memory-keystore",
-      keyVaultPassword: "p",
-      vcStoragePath: tempDir(),
+      password: "p",
+      storeRoot: tempDir(),
     });
     expect(sub).toBeInstanceOf(SubSdk);
     expect(sub).toBeInstanceOf(DidSdk);
@@ -356,8 +356,8 @@ const path = require("node:path");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "did-sdk-exit-"));
   const sdk = new DidSdk({
     keyVaultScheme: "memory-keystore",
-    keyVaultPassword: "p",
-    vcStoragePath: dir,
+    password: "p",
+    storeRoot: dir,
   });
   sdk.setRequestHandler(() => true);
   await sdk.generateDidKey();
