@@ -209,6 +209,13 @@ impl DerivedSecret {
         Self(Zeroizing::new(bytes))
     }
 
+    /// Construct a derived secret returned by an external [`KeyVault`] implementation.
+    ///
+    /// The bytes stay owned by this value, are never serializable, and are zeroized on drop.
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self::new(bytes)
+    }
+
     /// 只读访问派生秘密字节。
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
