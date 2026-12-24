@@ -1,296 +1,291 @@
 {
-  "$schema_note": "签名对象构造的唯一事实源；三语言测试都读取本文件。expected 值由 Rust 参考实现生成后冻结。",
-  "issued_vc_v1": [
-    {
-      "input": {
-        "issuer_did": "did:key:z6MkIssuer",
-        "subject_did": "did:key:z6MkSubject",
-        "vc_type": "SelfAssertedCredential",
-        "vc_hash": "blake2b:abcd"
-      },
-      "expected_bytes_utf8": "IssuedVc-v1\ndid:key:z6MkIssuer\ndid:key:z6MkSubject\nSelfAssertedCredential\nblake2b:abcd"
-    }
-  ],
-  "vp_v1": [
-    {
-      "input": {
-        "holder": "did:key:z6MkHolder",
-        "challenge": "challenge-123",
-        "domain": "example.com",
-        "vc_hashes": [
-          "hash-1",
-          "hash-2"
-        ]
-      },
-      "expected_bytes_utf8": "VP-v1\ndid:key:z6MkHolder\nchallenge-123\nexample.com\nhash-1\nhash-2"
-    }
-  ],
-  "fixed_seed_signature": [
-    {
-      "comment": "Ed25519 确定性签名：固定 32 字节种子，payload 相同则签名逐字节相同",
-      "seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-      "payload_utf8": "hello did-sdk",
-      "expected_signature_hex": "6087965f286078d9c25f39a05d5fabc2492a6f0524f12efabb53e7e057c959ebe01d16d83abb2d2cb26cf540a65612986783e6449ec67280c5dd9ff6c77e1300"
-    }
-  ],
-  "participant_registration_v1": [
-    {
-      "input": {
-        "participant_id": 7,
-        "controller_did": "did:web:issuer.example.com",
-        "operator": "5Operator",
-        "chain_role": "Issuer",
-        "business_types": [
-          "EmailGateway",
-          "Warrant"
-        ],
-        "authorized_domains": [
-          "example.com"
-        ]
-      },
-      "expected_bytes_utf8": "ParticipantRegistration-v1\n7\ndid:web:issuer.example.com\n5Operator\nIssuer\nEmailGateway,Warrant\nexample.com"
-    }
-  ],
-  "operator_rotation_v1": [
-    {
-      "input": {
-        "participant_id": 7,
-        "new_operator": "5New",
-        "timestamp": 9
-      },
-      "expected_bytes_utf8": "OperatorRotation-v1\n7\n5New\n9"
-    }
-  ],
-  "controller_did_rotation_v1": [
-    {
-      "input": {
-        "participant_id": 7,
-        "new_controller_did": "did:web:new",
-        "timestamp": 9
-      },
-      "expected_bytes_utf8": "ControllerDidRotation-v1\n7\ndid:web:new\n9"
-    }
-  ],
-  "delegation_authorization_v1": [
-    {
-      "input": {
-        "vc_hash": "h",
-        "delegate_did": "did:key:z",
-        "delegate_operator": "op",
-        "timestamp": 9
-      },
-      "expected_bytes_utf8": "DelegationAuthorization-v1\nh\ndid:key:z\nop\n9"
-    }
-  ],
-  "host_key_binding_v1": [
-    {
-      "input": {
-        "profile": "host.key-binding/v1",
-        "host_id": "host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8",
-        "host_did": "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP",
-        "generation": 1,
-        "previous_binding_id": null,
-        "previous_host_did": null,
-        "issued_at": 1700000000,
-        "valid_from": 1700000000,
-        "valid_until": null,
-        "key_nonce": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
-        "host_root_scheme": 1,
-        "host_fingerprint_provider": "test.provider"
-      },
-      "expected_bytes_utf8": "HostKeyBinding-v1\nhost.key-binding/v1\nhost_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8\ndid:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP\n1\n-\n-\n1700000000\n1700000000\n-\n202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\n1\ntest.provider"
-    }
-  ],
-  "gateway_access_v1": [
-    {
-      "input": {
-        "did": "did:key:z6MkAgent",
-        "agent_email": "agent@example.com",
-        "challenge": "challenge-123"
-      },
-      "expected_bytes_utf8": "GatewayAccess-v1\ndid:key:z6MkAgent\nagent@example.com\nchallenge-123"
-    }
-  ],
-  "vp_sd_v1": [
-    {
-      "input": {
-        "holder": "did:key:z6MkFixedHolder",
-        "challenge": "challenge-sd-v1",
-        "domain": "example.com",
-        "disclosures_hash": "2938063d878f90935e0f3b6e53c47483dcae35a6a7f4fe57ff8d6890f9a691ee",
-        "vc_hashes": [
-          "80de7db33013020fc6a3f9e694e5eb391bd7aabeef2903fbf3557f6a2d42a0f7",
-          "be8b8973662db1eeb535df57680eedc163264534b0c9430e3ac3d527cb161a5b"
-        ]
-      },
-      "expected_bytes_utf8": "VP-SD-v1\ndid:key:z6MkFixedHolder\nchallenge-sd-v1\nexample.com\n2938063d878f90935e0f3b6e53c47483dcae35a6a7f4fe57ff8d6890f9a691ee\n80de7db33013020fc6a3f9e694e5eb391bd7aabeef2903fbf3557f6a2d42a0f7\nbe8b8973662db1eeb535df57680eedc163264534b0c9430e3ac3d527cb161a5b",
-      "source": {
-        "disclosures": [
-          [
-            "AAECAwQFBgcICQoLDA0ODw",
-            "name",
-            "Alice"
-          ]
-        ],
-        "credentials": [
-          {
-            "@context": [
-              "https://www.w3.org/ns/credentials/v2"
-            ],
-            "id": "urn:did-sdk:vc:9f2c1a",
-            "type": [
-              "VerifiableCredential",
-              "IdentityCredential"
-            ],
-            "issuer": "did:key:z6MkFixedIssuer",
-            "issuanceDate": "2026-11-13T00:00:00Z",
-            "expirationDate": "2030-11-13T00:00:00Z",
-            "credentialSubject": {
-              "_sd": [
-                "6PQn1bHhZ7HvRIw18Pli-D5E1WuhAkLI70p_GqfCvAc"
-              ],
-              "_sd_alg": "sha-256-v2",
-              "id": "did:key:z6MkFixedSubject",
-              "role": "holder"
-            },
-            "proof": {
-              "type": "Ed25519Signature2020",
-              "created": 1763000000,
-              "verificationMethod": "did:key:z6MkFixedIssuer#key-1",
-              "jws": "3sigFixedValue"
-            },
-            "anchor_id": "anchor-fixed-001"
-          },
-          {
-            "@context": [
-              "https://www.w3.org/ns/credentials/v2"
-            ],
-            "id": "urn:did-sdk:vc:9f2c1b",
-            "type": [
-              "VerifiableCredential",
-              "IdentityCredential"
-            ],
-            "issuer": "did:key:z6MkFixedIssuer2",
-            "issuanceDate": "2026-11-13T00:00:00Z",
-            "expirationDate": "2030-11-13T00:00:00Z",
-            "credentialSubject": {
-              "id": "did:key:z6MkFixedSubject",
-              "name": "Bob"
-            },
-            "proof": {
-              "type": "Ed25519Signature2020",
-              "created": 1763000000,
-              "verificationMethod": "did:key:z6MkFixedIssuer2#key-1",
-              "jws": "3sigFixedValue"
-            },
-            "anchor_id": "anchor-fixed-002"
-          }
-        ]
-      }
-    }
-  ],
-  "sd_disclosure_v2": [
-    {
-      "salt_hex": "000102030405060708090a0b0c0d0e0f",
-      "salt_b64u": "AAECAwQFBgcICQoLDA0ODw",
-      "name": "name",
-      "value": "Alice",
-      "expected_hash_hex": "e8f427d5b1e167b1ef448c35f0f962f83e44d56ba10242c8ef4a7f1aa7c2bc07",
-      "expected_hash_b64u": "6PQn1bHhZ7HvRIw18Pli-D5E1WuhAkLI70p_GqfCvAc"
-    },
-    {
-      "salt_hex": "000102030405060708090a0b0c0d0e0f",
-      "salt_b64u": "AAECAwQFBgcICQoLDA0ODw",
-      "name": "payload",
-      "value": {
-        "a": [
-          true,
-          null,
-          "x"
-        ],
-        "b": 1
-      },
-      "expected_hash_hex": "b836c4d80e9d8a1476169fc2af7044da6b947180bf3004a2399d4535bc3e04f2",
-      "expected_hash_b64u": "uDbE2A6dihR2Fp_Cr3BE2muUcYC_MASiOZ1FNbw-BPI"
-    }
-  ],
-  "provider_credential_claims_v1": [
-    {
-        "input": {
-            "profile": "credential.service-identity-binding/v1",
-            "claims": {
-                "binding_id": "binding-1",
-                "service_id": "service:test",
-                "subject_did": "did:key:z6MkTestService",
-                "binding_target": "service_did",
-                "roles": [
-                    "service"
-                ],
-                "scope_kind": "system",
-                "scope_id": "scope",
-                "authority_kind": "chain_account",
-                "authority": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
-                "issued_at": 1,
-                "valid_from": 10,
-                "epoch": 1,
-                "issuer_host": {
-                    "host_id": "host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8",
-                    "host_did": "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP",
-                    "host_key_binding_hash": "blake2b:1111111111111111111111111111111111111111111111111111111111111111",
-                    "generation": 1
-                }
-            }
-        },
-        "expected_bytes_utf8": "ProviderCredentialClaims-v1\ncredential.service-identity-binding/v1\n{\"authority\":\"5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY\",\"authority_kind\":\"chain_account\",\"binding_id\":\"binding-1\",\"binding_target\":\"service_did\",\"epoch\":1,\"issued_at\":1,\"issuer_host\":{\"generation\":1,\"host_did\":\"did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP\",\"host_id\":\"host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8\",\"host_key_binding_hash\":\"blake2b:1111111111111111111111111111111111111111111111111111111111111111\"},\"roles\":[\"service\"],\"scope_id\":\"scope\",\"scope_kind\":\"system\",\"service_id\":\"service:test\",\"subject_did\":\"did:key:z6MkTestService\",\"valid_from\":10}\n"
-    },
-    {
-        "input": {
-            "profile": "credential.authority-delegation/v2",
-            "claims": {
-                "issuer": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
-                "delegate": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
-                "delegate_participant_id": 7,
-                "delegation_mode": "platform_record",
-                "service_kind": "BaseGateway",
-                "scope_id": "service:test",
-                "issuer_host": {
-                    "host_id": "host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8",
-                    "host_did": "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP",
-                    "host_key_binding_hash": "blake2b:1111111111111111111111111111111111111111111111111111111111111111",
-                    "generation": 1
-                }
-            }
-        },
-        "expected_bytes_utf8": "ProviderCredentialClaims-v1\ncredential.authority-delegation/v2\n{\"delegate\":\"5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty\",\"delegate_participant_id\":7,\"delegation_mode\":\"platform_record\",\"issuer\":\"5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY\",\"issuer_host\":{\"generation\":1,\"host_did\":\"did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP\",\"host_id\":\"host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8\",\"host_key_binding_hash\":\"blake2b:1111111111111111111111111111111111111111111111111111111111111111\"},\"scope_id\":\"service:test\",\"service_kind\":\"BaseGateway\"}\n"
-    }
-],
-  "anchor_host_evidence_v1": [
-    {
-        "input": {
-            "profile": "anchor.email-binding/v1",
-            "claims": {
-                "anchor_type": {
-                    "kind": "EmailBinding"
-                },
+    "$schema_note": "签名对象构造的唯一事实源；三语言测试都读取本文件。expected 值由 Rust 参考实现生成后冻结。",
+    "issued_vc_v1": [
+        {
+            "input": {
                 "issuer_did": "did:key:z6MkIssuer",
-                "payload_hash": "blake2b:2222222222222222222222222222222222222222222222222222222222222222",
-                "subject": {
-                    "kind": "Email",
-                    "value": "alice@example.com"
-                },
-                "subject_host": "host_4444444444444444444444444444444444444444444444444444444444444444",
-                "service_id": "service:test",
-                "delegated_by_did": null,
-                "public_payload": null,
-                "issuer_host": {
-                    "host_id": "host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8",
-                    "host_did": "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP",
-                    "host_key_binding_hash": "blake2b:1111111111111111111111111111111111111111111111111111111111111111",
-                    "generation": 1
-                }
+                "subject_did": "did:key:z6MkSubject",
+                "vc_type": "SelfAssertedCredential",
+                "vc_hash": "blake2b:abcd"
+            },
+            "expected_bytes_utf8": "IssuedVc-v1\ndid:key:z6MkIssuer\ndid:key:z6MkSubject\nSelfAssertedCredential\nblake2b:abcd"
+        }
+    ],
+    "vp_v1": [
+        {
+            "input": {
+                "holder": "did:key:z6MkHolder",
+                "challenge": "challenge-123",
+                "domain": "example.com",
+                "vc_hashes": [
+                    "hash-1",
+                    "hash-2"
+                ]
+            },
+            "expected_bytes_utf8": "VP-v1\ndid:key:z6MkHolder\nchallenge-123\nexample.com\nhash-1\nhash-2"
+        }
+    ],
+    "fixed_seed_signature": [
+        {
+            "comment": "Ed25519 确定性签名：固定 32 字节种子，payload 相同则签名逐字节相同",
+            "seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "payload_utf8": "hello did-sdk",
+            "expected_signature_hex": "6087965f286078d9c25f39a05d5fabc2492a6f0524f12efabb53e7e057c959ebe01d16d83abb2d2cb26cf540a65612986783e6449ec67280c5dd9ff6c77e1300"
+        }
+    ],
+    "participant_registration_v1": [
+        {
+            "input": {
+                "participant_id": 7,
+                "controller_did": "did:web:issuer.example.com",
+                "operator": "5Operator",
+                "chain_role": "Issuer",
+                "business_types": [
+                    "EmailGateway",
+                    "Warrant"
+                ],
+                "authorized_domains": [
+                    "example.com"
+                ]
+            },
+            "expected_bytes_utf8": "ParticipantRegistration-v1\n7\ndid:web:issuer.example.com\n5Operator\nIssuer\nEmailGateway,Warrant\nexample.com"
+        }
+    ],
+    "operator_rotation_v1": [
+        {
+            "input": {
+                "participant_id": 7,
+                "new_operator": "5New",
+                "timestamp": 9
+            },
+            "expected_bytes_utf8": "OperatorRotation-v1\n7\n5New\n9"
+        }
+    ],
+    "controller_did_rotation_v1": [
+        {
+            "input": {
+                "participant_id": 7,
+                "new_controller_did": "did:web:new",
+                "timestamp": 9
+            },
+            "expected_bytes_utf8": "ControllerDidRotation-v1\n7\ndid:web:new\n9"
+        }
+    ],
+    "delegation_authorization_v1": [
+        {
+            "input": {
+                "vc_hash": "h",
+                "delegate_did": "did:key:z",
+                "delegate_operator": "op",
+                "timestamp": 9
+            },
+            "expected_bytes_utf8": "DelegationAuthorization-v1\nh\ndid:key:z\nop\n9"
+        }
+    ],
+    "host_key_binding_v1": [
+        {
+            "input": {
+                "profile": "host.key-binding/v1",
+                "host_id": "host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8",
+                "host_did": "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP",
+                "generation": 1,
+                "previous_binding_id": null,
+                "previous_host_did": null,
+                "issued_at": 1700000000,
+                "valid_from": 1700000000,
+                "valid_until": null,
+                "key_nonce": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+                "host_root_scheme": 1,
+                "host_fingerprint_provider": "test.provider"
+            },
+            "expected_bytes_utf8": "HostKeyBinding-v1\nhost.key-binding/v1\nhost_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8\ndid:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP\n1\n-\n-\n1700000000\n1700000000\n-\n202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\n1\ntest.provider"
+        }
+    ],
+    "gateway_access_v1": [
+        {
+            "input": {
+                "did": "did:key:z6MkAgent",
+                "agent_email": "agent@example.com",
+                "challenge": "challenge-123"
+            },
+            "expected_bytes_utf8": "GatewayAccess-v1\ndid:key:z6MkAgent\nagent@example.com\nchallenge-123"
+        }
+    ],
+    "vp_sd_v1": [
+        {
+            "input": {
+                "holder": "did:key:z6MkFixedHolder",
+                "challenge": "challenge-sd-v1",
+                "domain": "example.com",
+                "disclosures_hash": "2938063d878f90935e0f3b6e53c47483dcae35a6a7f4fe57ff8d6890f9a691ee",
+                "vc_hashes": [
+                    "80de7db33013020fc6a3f9e694e5eb391bd7aabeef2903fbf3557f6a2d42a0f7",
+                    "be8b8973662db1eeb535df57680eedc163264534b0c9430e3ac3d527cb161a5b"
+                ]
+            },
+            "expected_bytes_utf8": "VP-SD-v1\ndid:key:z6MkFixedHolder\nchallenge-sd-v1\nexample.com\n2938063d878f90935e0f3b6e53c47483dcae35a6a7f4fe57ff8d6890f9a691ee\n80de7db33013020fc6a3f9e694e5eb391bd7aabeef2903fbf3557f6a2d42a0f7\nbe8b8973662db1eeb535df57680eedc163264534b0c9430e3ac3d527cb161a5b",
+            "source": {
+                "disclosures": [
+                    [
+                        "AAECAwQFBgcICQoLDA0ODw",
+                        "name",
+                        "Alice"
+                    ]
+                ],
+                "credentials": [
+                    {
+                        "@context": [
+                            "https://www.w3.org/ns/credentials/v2"
+                        ],
+                        "id": "urn:did-sdk:vc:9f2c1a",
+                        "type": [
+                            "VerifiableCredential",
+                            "IdentityCredential"
+                        ],
+                        "issuer": "did:key:z6MkFixedIssuer",
+                        "issuanceDate": "2026-11-13T00:00:00Z",
+                        "expirationDate": "2030-11-13T00:00:00Z",
+                        "credentialSubject": {
+                            "_sd": [
+                                "6PQn1bHhZ7HvRIw18Pli-D5E1WuhAkLI70p_GqfCvAc"
+                            ],
+                            "_sd_alg": "sha-256-v2",
+                            "id": "did:key:z6MkFixedSubject",
+                            "role": "holder"
+                        },
+                        "proof": {
+                            "type": "Ed25519Signature2020",
+                            "created": 1763000000,
+                            "verificationMethod": "did:key:z6MkFixedIssuer#key-1",
+                            "jws": "3sigFixedValue"
+                        },
+                        "anchor_id": "anchor-fixed-001"
+                    },
+                    {
+                        "@context": [
+                            "https://www.w3.org/ns/credentials/v2"
+                        ],
+                        "id": "urn:did-sdk:vc:9f2c1b",
+                        "type": [
+                            "VerifiableCredential",
+                            "IdentityCredential"
+                        ],
+                        "issuer": "did:key:z6MkFixedIssuer2",
+                        "issuanceDate": "2026-11-13T00:00:00Z",
+                        "expirationDate": "2030-11-13T00:00:00Z",
+                        "credentialSubject": {
+                            "id": "did:key:z6MkFixedSubject",
+                            "name": "Bob"
+                        },
+                        "proof": {
+                            "type": "Ed25519Signature2020",
+                            "created": 1763000000,
+                            "verificationMethod": "did:key:z6MkFixedIssuer2#key-1",
+                            "jws": "3sigFixedValue"
+                        },
+                        "anchor_id": "anchor-fixed-002"
+                    }
+                ]
             }
+        }
+    ],
+    "sd_disclosure_v2": [
+        {
+            "salt_hex": "000102030405060708090a0b0c0d0e0f",
+            "salt_b64u": "AAECAwQFBgcICQoLDA0ODw",
+            "name": "name",
+            "value": "Alice",
+            "expected_hash_hex": "e8f427d5b1e167b1ef448c35f0f962f83e44d56ba10242c8ef4a7f1aa7c2bc07",
+            "expected_hash_b64u": "6PQn1bHhZ7HvRIw18Pli-D5E1WuhAkLI70p_GqfCvAc"
         },
-        "expected_bytes_utf8": "AnchorHostEvidence-v1\nanchor.email-binding/v1\n{\"anchor_type\":{\"kind\":\"EmailBinding\"},\"delegated_by_did\":null,\"issuer_did\":\"did:key:z6MkIssuer\",\"issuer_host\":{\"generation\":1,\"host_did\":\"did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP\",\"host_id\":\"host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8\",\"host_key_binding_hash\":\"blake2b:1111111111111111111111111111111111111111111111111111111111111111\"},\"payload_hash\":\"blake2b:2222222222222222222222222222222222222222222222222222222222222222\",\"public_payload\":null,\"service_id\":\"service:test\",\"subject\":{\"kind\":\"Email\",\"value\":\"alice@example.com\"},\"subject_host\":\"host_4444444444444444444444444444444444444444444444444444444444444444\"}\n"
-    }
-]
+        {
+            "salt_hex": "000102030405060708090a0b0c0d0e0f",
+            "salt_b64u": "AAECAwQFBgcICQoLDA0ODw",
+            "name": "payload",
+            "value": {
+                "a": [
+                    true,
+                    null,
+                    "x"
+                ],
+                "b": 1
+            },
+            "expected_hash_hex": "b836c4d80e9d8a1476169fc2af7044da6b947180bf3004a2399d4535bc3e04f2",
+            "expected_hash_b64u": "uDbE2A6dihR2Fp_Cr3BE2muUcYC_MASiOZ1FNbw-BPI"
+        }
+    ],
+    "provider_credential_claims_v1": [
+        {
+            "input": {
+                "profile": "credential.service-identity-binding/v2",
+                "claims": {
+                    "binding_id": "binding-1",
+                    "service_id": "did:web:service.test",
+                    "verification_method": "did:web:service.test#service",
+                    "role": "service",
+                    "authority_kind": "chain_account",
+                    "authority": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+                    "issued_at": 1,
+                    "valid_from": 10,
+                    "epoch": 1,
+                    "issuer_host": {
+                        "host_id": "host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8",
+                        "host_did": "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP",
+                        "host_key_binding_hash": "blake2b:1111111111111111111111111111111111111111111111111111111111111111",
+                        "generation": 1
+                    }
+                }
+            },
+            "expected_bytes_utf8": "ProviderCredentialClaims-v1\ncredential.service-identity-binding/v2\n{\"authority\":\"5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY\",\"authority_kind\":\"chain_account\",\"binding_id\":\"binding-1\",\"epoch\":1,\"issued_at\":1,\"issuer_host\":{\"generation\":1,\"host_did\":\"did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP\",\"host_id\":\"host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8\",\"host_key_binding_hash\":\"blake2b:1111111111111111111111111111111111111111111111111111111111111111\"},\"role\":\"service\",\"service_id\":\"did:web:service.test\",\"valid_from\":10,\"verification_method\":\"did:web:service.test#service\"}\n"
+        },
+        {
+            "input": {
+                "profile": "credential.authority-delegation/v2",
+                "claims": {
+                    "issuer": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+                    "delegate": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+                    "delegate_participant_id": 7,
+                    "delegation_mode": "platform_record",
+                    "service_kind": "BaseGateway",
+                    "scope_id": "service:test",
+                    "issuer_host": {
+                        "host_id": "host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8",
+                        "host_did": "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP",
+                        "host_key_binding_hash": "blake2b:1111111111111111111111111111111111111111111111111111111111111111",
+                        "generation": 1
+                    }
+                }
+            },
+            "expected_bytes_utf8": "ProviderCredentialClaims-v1\ncredential.authority-delegation/v2\n{\"delegate\":\"5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty\",\"delegate_participant_id\":7,\"delegation_mode\":\"platform_record\",\"issuer\":\"5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY\",\"issuer_host\":{\"generation\":1,\"host_did\":\"did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP\",\"host_id\":\"host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8\",\"host_key_binding_hash\":\"blake2b:1111111111111111111111111111111111111111111111111111111111111111\"},\"scope_id\":\"service:test\",\"service_kind\":\"BaseGateway\"}\n"
+        }
+    ],
+    "anchor_host_evidence_v1": [
+        {
+            "input": {
+                "profile": "anchor.email-binding/v1",
+                "claims": {
+                    "anchor_type": {
+                        "kind": "EmailBinding"
+                    },
+                    "issuer_did": "did:key:z6MkIssuer",
+                    "payload_hash": "blake2b:2222222222222222222222222222222222222222222222222222222222222222",
+                    "subject": {
+                        "kind": "Email",
+                        "value": "alice@example.com"
+                    },
+                    "subject_host": "host_4444444444444444444444444444444444444444444444444444444444444444",
+                    "service_id": "service:test",
+                    "delegated_by_did": null,
+                    "public_payload": null,
+                    "issuer_host": {
+                        "host_id": "host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8",
+                        "host_did": "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP",
+                        "host_key_binding_hash": "blake2b:1111111111111111111111111111111111111111111111111111111111111111",
+                        "generation": 1
+                    }
+                }
+            },
+            "expected_bytes_utf8": "AnchorHostEvidence-v1\nanchor.email-binding/v1\n{\"anchor_type\":{\"kind\":\"EmailBinding\"},\"delegated_by_did\":null,\"issuer_did\":\"did:key:z6MkIssuer\",\"issuer_host\":{\"generation\":1,\"host_did\":\"did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP\",\"host_id\":\"host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8\",\"host_key_binding_hash\":\"blake2b:1111111111111111111111111111111111111111111111111111111111111111\"},\"payload_hash\":\"blake2b:2222222222222222222222222222222222222222222222222222222222222222\",\"public_payload\":null,\"service_id\":\"service:test\",\"subject\":{\"kind\":\"Email\",\"value\":\"alice@example.com\"},\"subject_host\":\"host_4444444444444444444444444444444444444444444444444444444444444444\"}\n"
+        }
+    ]
 }

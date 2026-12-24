@@ -1,6 +1,6 @@
 //! ServiceIdentityBinding: authority-issued service identity binding with Host evidence.
 //!
-//! This is the host-grounded `credential.service-identity-binding/v1` profile. The legacy
+//! This is the host-grounded `credential.service-identity-binding/v2` profile. The legacy
 //! chain-sdk `SelfIdentityBinding-v1` line format remains a separate historical type and is not
 //! accepted as this profile.
 
@@ -28,18 +28,15 @@ pub const SERVICE_IDENTITY_BINDING_AUTHORITY_SCHEME: &str = CHAIN_ACCOUNT_SR2551
 pub struct ServiceIdentityBindingClaims {
     /// Binding id/nonce.
     pub binding_id: String,
-    /// Stable ServiceID.
+    /// Stable ServiceID: a canonical did:web DID.
     pub service_id: String,
-    /// ServiceDID or IssuerDID reference.
-    pub subject_did: String,
-    /// `service_did` or `issuer_did` (replaces the legacy ambiguous `subject_kind`).
-    pub binding_target: String,
-    /// Roles, unique and lexicographically sorted by the issuer.
-    pub roles: Vec<String>,
-    /// `system`, `platform`, or `chain_owner`.
-    pub scope_kind: String,
-    /// Scope identifier.
-    pub scope_id: String,
+    /// Full verification-method DID URL of this role within the ServiceID document.
+    pub verification_method: String,
+    /// `service` or `issuer`.
+    pub role: String,
+    /// Business scope; `None` for role=service, required for role=issuer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
     /// Must be `chain_account` in this version.
     pub authority_kind: String,
     /// SS58 chain-account authority.
@@ -62,47 +59,31 @@ impl ServiceIdentityBindingClaims {
     pub fn validate(&self) -> Result<(), ProviderCredentialError> {
         validate_line_field("binding_id", &self.binding_id)?;
         validate_line_field("service_id", &self.service_id)?;
-        validate_line_field("subject_did", &self.subject_did)?;
-        validate_line_field("binding_target", &self.binding_target)?;
-        validate_line_field("scope_kind", &self.scope_kind)?;
-        validate_line_field("scope_id", &self.scope_id)?;
+        validate_line_field("verification_method", &self.verification_method)?;
+        validate_line_field("role", &self.role)?;
         validate_line_field("authority_kind", &self.authority_kind)?;
         validate_line_field("authority", &self.authority)?;
-
-        if self.binding_target != "service_did" && self.binding_target != "issuer_did" {
-            return Err(invalid_field(
-                "binding_target",
-                "must be service_did or issuer_did",
-            ));
+        validate_did_web_service_id(&self.service_id)?;
+        validate_verification_method(&self.service_id, &self.verification_method)?;
+        match self.role.as_str() {
+            "service" => {
+                if self.scope.is_some() {
+                    return Err(invalid_field("scope", "must be absent for role=service"));
+                }
+            }
+            "issuer" => {
+                let Some(scope) = &self.scope else {
+                    return Err(invalid_field("scope", "is required for role=issuer"));
+                };
+                validate_line_field("scope", scope)?;
+                if scope.trim().is_empty() {
+                    return Err(invalid_field("scope", "must be non-empty"));
+                }
+            }
+            _ => return Err(invalid_field("role", "must be service or issuer")),
         }
         if self.authority_kind != "chain_account" {
             return Err(invalid_field("authority_kind", "must be chain_account"));
-        }
-        if self.scope_kind != "system"
-            && self.scope_kind != "platform"
-            && self.scope_kind != "chain_owner"
-        {
-            return Err(invalid_field(
-                "scope_kind",
-                "must be system, platform, or chain_owner",
-            ));
-        }
-        if self.roles.is_empty() {
-            return Err(invalid_field("roles", "must not be empty"));
-        }
-        for role in &self.roles {
-            if role.is_empty() || role.contains([',', '\r', '\n']) {
-                return Err(invalid_field(
-                    "roles",
-                    "roles must be non-empty, single-line and must not contain commas",
-                ));
-            }
-        }
-        if self.roles.windows(2).any(|pair| pair[0] >= pair[1]) {
-            return Err(invalid_field(
-                "roles",
-                "roles must be unique and lexicographically sorted",
-            ));
         }
         if self.valid_from == 0 {
             return Err(invalid_field("valid_from", "must be greater than zero"));
@@ -230,6 +211,44 @@ fn validate_line_field(field: &'static str, value: &str) -> Result<(), ProviderC
     Ok(())
 }
 
+fn validate_did_web_service_id(service_id: &str) -> Result<(), ProviderCredentialError> {
+    let Some(rest) = service_id.strip_prefix("did:web:") else {
+        return Err(invalid_field("service_id", "must be a did:web DID"));
+    };
+    if rest.is_empty()
+        || rest.contains(['#', '?', '\r', '\n'])
+        || rest.chars().any(char::is_whitespace)
+    {
+        return Err(invalid_field(
+            "service_id",
+            "must be a canonical did:web DID without fragment or query",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_verification_method(
+    service_id: &str,
+    verification_method: &str,
+) -> Result<(), ProviderCredentialError> {
+    let Some(fragment) = verification_method
+        .strip_prefix(service_id)
+        .and_then(|rest| rest.strip_prefix('#'))
+    else {
+        return Err(invalid_field(
+            "verification_method",
+            "must be a verification-method DID URL under service_id",
+        ));
+    };
+    if fragment.is_empty() || fragment.contains('#') {
+        return Err(invalid_field(
+            "verification_method",
+            "must have exactly one non-empty fragment",
+        ));
+    }
+    Ok(())
+}
+
 fn invalid_field(field: &'static str, reason: impl Into<String>) -> ProviderCredentialError {
     ProviderCredentialError::InvalidField {
         field,
@@ -352,12 +371,10 @@ mod tests {
     fn claims(authority_host: &HostContext, signer: &TestSigner) -> ServiceIdentityBindingClaims {
         ServiceIdentityBindingClaims {
             binding_id: "binding-1".into(),
-            service_id: "service:test".into(),
-            subject_did: "did:key:z6MkTestService".into(),
-            binding_target: "issuer_did".into(),
-            roles: vec!["issuer".into(), "service".into()],
-            scope_kind: "platform".into(),
-            scope_id: "scope:test".into(),
+            service_id: "did:web:service.test".into(),
+            verification_method: "did:web:service.test#issuer-mail".into(),
+            role: "issuer".into(),
+            scope: Some("mail".into()),
             authority_kind: "chain_account".into(),
             authority: signer.authority.clone(),
             issued_at: 1_700_000_000,
@@ -490,12 +507,10 @@ mod tests {
         };
         let mut claims = ServiceIdentityBindingClaims {
             binding_id: "binding-1".into(),
-            service_id: "service:test".into(),
-            subject_did: "did:key:z6MkTestService".into(),
-            binding_target: "service_did".into(),
-            roles: vec!["service".into()],
-            scope_kind: "system".into(),
-            scope_id: "scope".into(),
+            service_id: "did:web:service.test".into(),
+            verification_method: "did:web:service.test#service".into(),
+            role: "service".into(),
+            scope: None,
             authority_kind: "chain_account".into(),
             authority: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY".into(),
             issued_at: 1,
@@ -508,9 +523,16 @@ mod tests {
         assert!(claims.is_valid_at(10));
         assert!(claims.is_valid_at(u64::MAX));
 
-        claims.roles = vec!["service".into(), "issuer".into()];
+        claims.role = "issuer".into();
+        claims.scope = Some("mail".into());
+        claims.validate().unwrap();
+        claims.scope = None;
         assert!(claims.validate().is_err());
-        claims.roles = vec!["service".into()];
+        claims.role = "admin".into();
+        claims.scope = Some("mail".into());
+        assert!(claims.validate().is_err());
+        claims.role = "service".into();
+        claims.scope = None;
         claims.valid_until = Some(0);
         assert!(claims.is_valid_at(u64::MAX));
         claims.valid_until = Some(20);
@@ -521,15 +543,13 @@ mod tests {
     }
 
     #[test]
-    fn signing_input_matches_frozen_provider_v1_bytes() {
+    fn signing_input_matches_frozen_provider_v2_bytes() {
         let claims = ServiceIdentityBindingClaims {
             binding_id: "binding-1".into(),
-            service_id: "service:test".into(),
-            subject_did: "did:key:z6MkTestService".into(),
-            binding_target: "service_did".into(),
-            roles: vec!["service".into()],
-            scope_kind: "system".into(),
-            scope_id: "scope".into(),
+            service_id: "did:web:service.test".into(),
+            verification_method: "did:web:service.test#service".into(),
+            role: "service".into(),
+            scope: None,
             authority_kind: "chain_account".into(),
             authority: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY".into(),
             issued_at: 1,
@@ -545,12 +565,36 @@ mod tests {
             },
         };
         let expected = r#"ProviderCredentialClaims-v1
-credential.service-identity-binding/v1
-{"authority":"5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY","authority_kind":"chain_account","binding_id":"binding-1","binding_target":"service_did","epoch":1,"issued_at":1,"issuer_host":{"generation":1,"host_did":"did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP","host_id":"host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8","host_key_binding_hash":"blake2b:1111111111111111111111111111111111111111111111111111111111111111"},"roles":["service"],"scope_id":"scope","scope_kind":"system","service_id":"service:test","subject_did":"did:key:z6MkTestService","valid_from":10}
+credential.service-identity-binding/v2
+{"authority":"5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY","authority_kind":"chain_account","binding_id":"binding-1","epoch":1,"issued_at":1,"issuer_host":{"generation":1,"host_did":"did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP","host_id":"host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8","host_key_binding_hash":"blake2b:1111111111111111111111111111111111111111111111111111111111111111"},"role":"service","service_id":"did:web:service.test","valid_from":10,"verification_method":"did:web:service.test#service"}
 "#;
         assert_eq!(
             String::from_utf8(claims.signing_input().unwrap()).unwrap(),
             expected
         );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn regenerate_vector_fixture() {
+        let (authority_runtime, _authority_dir) = initialize_test_main().await;
+        let authority_host = authority_runtime.context();
+        let signer = TestSigner::new().await;
+        let binding = issue_service_identity_binding(
+            &authority_host,
+            &signer,
+            claims(&authority_host, &signer),
+        )
+        .await
+        .unwrap();
+        let json = serde_json::to_string_pretty(&binding).unwrap();
+        std::fs::write(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/vectors/service_identity_binding_fixture.json"
+            ),
+            json,
+        )
+        .unwrap();
     }
 }

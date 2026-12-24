@@ -58,6 +58,7 @@ thiserror = "2"
 tracing = "0.1"
 
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "fs", "time"] }
+futures = "0.3"
 # 关键：musl 静态下必须用 rustls（纯 Rust TLS），不能拉 OpenSSL/native-tls。
 dirs = "6"
 
@@ -90,6 +91,7 @@ multibase = { workspace = true }
 bs58 = { workspace = true }
 secrecy = { workspace = true }
 tokio = { workspace = true }
+futures = { workspace = true }
 dirs = { workspace = true }
 hex = { workspace = true }
 

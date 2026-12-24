@@ -7,6 +7,7 @@
 
 pub mod authority_delegation;
 pub mod host_license;
+pub mod host_license_issuer_binding;
 pub mod service_identity_binding;
 
 pub use authority_delegation::{
@@ -19,6 +20,11 @@ pub use host_license::{
     HostLicense, HostLicenseClaims, HostLicenseGrant, HostLicenseIssuerChain,
     HostLicenseIssuerSigner, HostLicenseVerificationContext, author_host_license_grant,
     complete_host_license_grant, issue_host_license,
+};
+pub use host_license_issuer_binding::{
+    HOST_LICENSE_ISSUER_BINDING_AUTHORITY_SCHEME, HOST_LICENSE_ISSUER_BINDING_ISSUE_PURPOSE,
+    HostLicenseIssuerBinding, HostLicenseIssuerBindingAuthoritySigner,
+    HostLicenseIssuerBindingClaims, issue_host_license_issuer_binding,
 };
 pub use service_identity_binding::{
     SERVICE_IDENTITY_BINDING_AUTHORITY_SCHEME, SERVICE_IDENTITY_BINDING_ISSUE_PURPOSE,

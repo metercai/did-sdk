@@ -407,6 +407,7 @@ dependencies = [
  "did-sdk-host-platform",
  "dirs",
  "ed25519-dalek",
+ "futures",
  "getrandom 0.4.3",
  "hex",
  "hkdf",

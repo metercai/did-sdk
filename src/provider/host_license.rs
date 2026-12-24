@@ -1,7 +1,7 @@
 //! HostLicense v1: Provider-format Host license with issuer chain and Host co-signature.
 //!
 //! HostLicense is a Provider VC for the stable HostID + independent machine key. The Advanced
-//! Service issuer authority proves the issuer DID through an embedded ServiceIdentityBinding and
+//! Service issuer authority proves the issuer DID through an embedded HostLicenseIssuerBinding and
 //! optional AuthorityDelegation v2; the licensed Host signs the same claims as the Provider Host
 //! proof. HostDID rotation therefore does not change the stable HostID/machine-key binding and
 //! does not require reissuing the license (the historical Host signature remains verifiable).
@@ -15,7 +15,7 @@ use crate::keyvault_core::crypto::{decode_did_key_pubkey, ss58::ss58_to_account_
 use crate::profile::{CredentialProfileKind, HOST_LICENSE_PROFILE, ProfileRegistry};
 
 use super::authority_delegation::{AuthorityDelegation, AuthorityDelegationVerificationContext};
-use super::service_identity_binding::ServiceIdentityBinding;
+use super::host_license_issuer_binding::HostLicenseIssuerBinding;
 use super::{
     ProviderAuthorityProof, ProviderCredentialError, claims_signing_input,
     verify_did_key_ed25519_authority_proof, verify_issuer_host_proof,
@@ -32,7 +32,7 @@ pub const HOST_LICENSE_AUTHORITY_SCHEME: &str = super::DID_KEY_ED25519_AUTHORITY
 /// required `issuer_host_proof` through `complete_host_license_grant`.
 pub const HOST_LICENSE_GRANT_PROFILE: &str = "credential.host-license-grant/v1";
 
-/// Advanced Service issuer authority chain: ServiceIdentityBinding plus optional
+/// Advanced Service issuer authority chain: HostLicenseIssuerBinding plus optional
 /// AuthorityDelegation v2 from root/governance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,7 +41,7 @@ pub struct HostLicenseIssuerChain {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authority_delegation: Option<AuthorityDelegation>,
     /// Service identity binding of the Advanced Service issuer DID.
-    pub issuer_binding: ServiceIdentityBinding,
+    pub issuer_binding: HostLicenseIssuerBinding,
 }
 
 impl HostLicenseIssuerChain {
@@ -70,7 +70,7 @@ impl HostLicenseIssuerChain {
             if delegation.claims.delegate != binding.authority {
                 return Err(invalid_field(
                     "issuer_chain.authority_delegation.claims.delegate",
-                    "must equal the ServiceIdentityBinding authority SS58",
+                    "must equal the HostLicenseIssuerBinding authority SS58",
                 ));
             }
         }
@@ -355,7 +355,7 @@ impl HostLicense {
 
     /// Verify proofs plus root-chain relationships and currentness.
     ///
-    /// - The ServiceIdentityBinding must be active at `now` and bind the issuer DID.
+    /// - The HostLicenseIssuerBinding must be active at `now` and bind the issuer DID.
     /// - Without an AuthorityDelegation, the binding authority must equal the configured root.
     /// - With an AuthorityDelegation v2, the caller supplies the B-upgrade context (participant
     ///   mapping, active PrincipalHostBinding, authority-record/time currentness) and the AD
@@ -383,7 +383,7 @@ impl HostLicense {
         let chain = &self.claims.issuer_chain;
         if !chain.issuer_binding.is_active_at(context.now) {
             return Err(ProviderCredentialError::AuthorityRejected(
-                "issuer ServiceIdentityBinding is not active at this time".into(),
+                "issuer HostLicenseIssuerBinding is not active at this time".into(),
             ));
         }
         if let Some(delegation) = &chain.authority_delegation {
@@ -404,13 +404,13 @@ impl HostLicense {
             }
             if delegation.claims.delegate != chain.issuer_binding.claims.authority {
                 return Err(ProviderCredentialError::AuthorityRejected(
-                    "authority delegation delegate does not match the ServiceIdentityBinding authority".into(),
+                    "authority delegation delegate does not match the HostLicenseIssuerBinding authority".into(),
                 ));
             }
             delegation.verify_with_context(delegation_context)?;
         } else if chain.issuer_binding.claims.authority != context.root_ss58 {
             return Err(ProviderCredentialError::AuthorityRejected(
-                "ServiceIdentityBinding authority does not match the configured root".into(),
+                "HostLicenseIssuerBinding authority does not match the configured root".into(),
             ));
         }
         Ok(())
@@ -430,7 +430,7 @@ pub trait HostLicenseIssuerSigner: Send + Sync {
 /// Assemble and sign a HostLicense v1 credential.
 ///
 /// `licensed_host` produces the Provider Host proof (the Host subject co-signature). The
-/// AuthorityDelegation/ServiceIdentityBinding issuer chain is embedded in the claims and its
+/// AuthorityDelegation/HostLicenseIssuerBinding issuer chain is embedded in the claims and its
 /// proof signatures are verified here; root-chain currentness is a separate verifier step.
 pub async fn issue_host_license(
     licensed_host: &HostContext,
@@ -594,9 +594,9 @@ mod tests {
         AuthorityDelegationAuthoritySigner, AuthorityDelegationClaims, AuthorityDelegationMode,
         issue_authority_delegation,
     };
-    use crate::provider::service_identity_binding::{
-        ServiceIdentityBindingAuthoritySigner, ServiceIdentityBindingClaims,
-        issue_service_identity_binding,
+    use crate::provider::host_license_issuer_binding::{
+        HostLicenseIssuerBindingAuthoritySigner, HostLicenseIssuerBindingClaims,
+        issue_host_license_issuer_binding,
     };
 
     const PARTICIPANT_ID: u32 = 7;
@@ -636,12 +636,12 @@ mod tests {
     }
 
     #[async_trait]
-    impl ServiceIdentityBindingAuthoritySigner for ChainKeySigner {
+    impl HostLicenseIssuerBindingAuthoritySigner for ChainKeySigner {
         fn authority(&self) -> &str {
             &self.authority
         }
 
-        async fn sign_service_identity_binding_claims(
+        async fn sign_host_license_issuer_binding_claims(
             &self,
             signing_input: &[u8],
         ) -> Result<Vec<u8>, DidSdkError> {
@@ -711,11 +711,11 @@ mod tests {
         authority: &ChainKeySigner,
         issuer_did: &str,
         valid_until: Option<u64>,
-    ) -> ServiceIdentityBinding {
-        issue_service_identity_binding(
+    ) -> HostLicenseIssuerBinding {
+        issue_host_license_issuer_binding(
             authority_host,
             authority,
-            ServiceIdentityBindingClaims {
+            HostLicenseIssuerBindingClaims {
                 binding_id: "binding-1".into(),
                 service_id: "service:test".into(),
                 subject_did: issuer_did.into(),

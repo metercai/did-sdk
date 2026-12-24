@@ -17,6 +17,7 @@ pub mod profile;
 pub mod provider;
 pub mod sd;
 pub mod server_request;
+pub mod store;
 pub mod trust;
 pub mod types;
 
@@ -63,22 +64,25 @@ pub use host_id::{canonical_host_home, derive_host_self_id, machine_fingerprint}
 pub use profile::{
     AUTHORITY_DELEGATION_PROFILE, CredentialFormat, CredentialIssuerAuthority, CredentialKind,
     CredentialProfile, CredentialProfileKind, CredentialSubjectKind, DOMAIN_CONTROL_PROFILE,
-    EMAIL_BINDING_PROFILE, EMAIL_BINDING_VC_PROFILE, HOST_LICENSE_PROFILE, KEY_ENCRYPTION_PROFILE,
-    PLANNED_CORE_PROFILES, ProfileRegistry, SERVICE_IDENTITY_BINDING_PROFILE, SubjectHostPolicy,
+    EMAIL_BINDING_PROFILE, EMAIL_BINDING_VC_PROFILE, HOST_LICENSE_ISSUER_BINDING_PROFILE,
+    HOST_LICENSE_PROFILE, KEY_ENCRYPTION_PROFILE, PLANNED_CORE_PROFILES, ProfileRegistry,
+    SERVICE_IDENTITY_BINDING_PROFILE, SubjectHostPolicy,
 };
 pub use provider::{
     AUTHORITY_DELEGATION_AUTHORITY_SCHEME, AUTHORITY_DELEGATION_ISSUE_PURPOSE, AuthorityDelegation,
     AuthorityDelegationAuthoritySigner, AuthorityDelegationClaims, AuthorityDelegationMode,
     AuthorityDelegationVerificationContext, CHAIN_ACCOUNT_SR25519_AUTHORITY_SCHEME,
     DID_KEY_ED25519_AUTHORITY_SCHEME, HOST_LICENSE_AUTHORITY_SCHEME, HOST_LICENSE_GRANT_PROFILE,
-    HOST_LICENSE_ISSUE_PURPOSE, HostLicense, HostLicenseClaims, HostLicenseGrant,
-    HostLicenseIssuerChain, HostLicenseIssuerSigner, HostLicenseVerificationContext,
-    ProviderAuthorityProof, ProviderCredentialError, SERVICE_IDENTITY_BINDING_AUTHORITY_SCHEME,
-    SERVICE_IDENTITY_BINDING_ISSUE_PURPOSE, ServiceIdentityBinding,
-    ServiceIdentityBindingAuthoritySigner, ServiceIdentityBindingClaims, author_host_license_grant,
-    claims_signing_input, complete_host_license_grant, issue_authority_delegation,
-    issue_host_license, issue_service_identity_binding,
-    verify_chain_account_sr25519_authority_proof,
+    HOST_LICENSE_ISSUE_PURPOSE, HOST_LICENSE_ISSUER_BINDING_AUTHORITY_SCHEME,
+    HOST_LICENSE_ISSUER_BINDING_ISSUE_PURPOSE, HostLicense, HostLicenseClaims, HostLicenseGrant,
+    HostLicenseIssuerBinding, HostLicenseIssuerBindingAuthoritySigner,
+    HostLicenseIssuerBindingClaims, HostLicenseIssuerChain, HostLicenseIssuerSigner,
+    HostLicenseVerificationContext, ProviderAuthorityProof, ProviderCredentialError,
+    SERVICE_IDENTITY_BINDING_AUTHORITY_SCHEME, SERVICE_IDENTITY_BINDING_ISSUE_PURPOSE,
+    ServiceIdentityBinding, ServiceIdentityBindingAuthoritySigner, ServiceIdentityBindingClaims,
+    author_host_license_grant, claims_signing_input, complete_host_license_grant,
+    issue_authority_delegation, issue_host_license, issue_host_license_issuer_binding,
+    issue_service_identity_binding, verify_chain_account_sr25519_authority_proof,
 };
 pub use resolver::DidResolver;
 pub use self_identity::{
@@ -89,6 +93,10 @@ pub use self_identity::{
 pub use server_request::{
     AuthorizationRequest, AutoConfirmHandler, RequestHandler, SignatureRequest, VcIssueRequest,
     VpRequest,
+};
+pub use store::{
+    DidStore, DocumentKey, DocumentKind, DocumentMeta, DocumentStore, FileDocumentStore,
+    StoreConfig, StoreScope, StoredDocument,
 };
 pub use trust::{
     CHAIN_OWNER_BUILT_IN_TRUST_DOMAINS, CHAIN_OWNER_DEVELOPMENT_TRUST_DOMAIN,
@@ -102,6 +110,14 @@ pub use vc::{
     ServiceIssuedCredential, StoredCredential, anchor_payload_hash, vc_hash, vc_hash_without_proof,
 };
 
+const DID_DOCUMENT_SCHEMA: &str = "did-ddk/did-document/v1";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DidDocumentRecord {
+    schema: String,
+    document: DidDocument,
+}
+
 /// Single user-side DID SDK.
 pub struct DidSdk {
     pub(crate) core: SdkCore,
@@ -112,6 +128,7 @@ pub struct DidSdk {
     pub(crate) local_keys: StdRwLock<HashMap<String, LocalDid>>,
     pub(crate) active: StdRwLock<Option<ActiveIdentity>>,
     credential_status_resolver: StdRwLock<Option<Arc<dyn CredentialStatusResolver>>>,
+    pub(crate) documents: Option<Arc<dyn DocumentStore>>,
 }
 
 #[derive(Debug, Clone)]
@@ -203,7 +220,93 @@ impl DidSdk {
             local_keys: StdRwLock::new(HashMap::new()),
             active: StdRwLock::new(None),
             credential_status_resolver: StdRwLock::new(None),
+            documents: None,
         })
+    }
+
+    /// Build a `DidSdk` over a unified store scope (keys, credentials, documents).
+    pub async fn from_store(
+        store: Arc<DidStore>,
+        resolver: Option<Arc<dyn DidResolver>>,
+    ) -> Result<Self, DidSdkError> {
+        let mut sdk = Self::new(
+            Some(store.keys().clone()),
+            store.credentials().clone(),
+            resolver,
+        )?;
+        sdk.documents = Some(store.documents().clone());
+        sdk.load_did_documents().await?;
+        Ok(sdk)
+    }
+
+    async fn load_did_documents(&self) -> Result<(), DidSdkError> {
+        let Some(store) = &self.documents else {
+            return Ok(());
+        };
+        let kind = DocumentKind::new("did-document")?;
+        let mut loaded = HashMap::new();
+        for meta in store.list(&kind).await? {
+            let stored = store.read(&meta.key).await?.ok_or_else(|| {
+                DidSdkError::BackendUnavailable(format!(
+                    "listed document {} disappeared",
+                    meta.key.id
+                ))
+            })?;
+            let record: DidDocumentRecord =
+                serde_json::from_slice(&stored.payload).map_err(|error| {
+                    DidSdkError::InvalidArgument(format!(
+                        "invalid did-document {}: {error}",
+                        meta.key.id
+                    ))
+                })?;
+            if record.schema != DID_DOCUMENT_SCHEMA
+                || !record.document.id.starts_with("did:peer:1")
+                || record.document.id != meta.key.id
+            {
+                return Err(DidSdkError::InvalidArgument(format!(
+                    "invalid did-document record for {}",
+                    meta.key.id
+                )));
+            }
+            if loaded
+                .insert(record.document.id.clone(), record.document)
+                .is_some()
+            {
+                return Err(DidSdkError::InvalidArgument(
+                    "duplicate did-document id".into(),
+                ));
+            }
+        }
+        for did in loaded.keys() {
+            did::resolve_peer(did, &loaded)?;
+        }
+        self.docs
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend(loaded);
+        Ok(())
+    }
+
+    async fn persist_did_document(&self, document: &DidDocument) -> Result<(), DidSdkError> {
+        let Some(store) = &self.documents else {
+            return Ok(());
+        };
+        if !document.id.starts_with("did:peer:1") {
+            return Ok(());
+        }
+        let record = DidDocumentRecord {
+            schema: DID_DOCUMENT_SCHEMA.to_string(),
+            document: document.clone(),
+        };
+        let payload = serde_json::to_vec(&record).map_err(|error| {
+            DidSdkError::InvalidArgument(format!("serialize did-document: {error}"))
+        })?;
+        store
+            .put(
+                &DocumentKey::new("did-document", document.id.clone()),
+                &payload,
+            )
+            .await
     }
 
     /// 解析 DID 记录；内置 did:key / did:peer 必须先通过本地格式校验。
@@ -1092,7 +1195,17 @@ impl DidSdk {
         self.docs
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(did.clone(), document);
+            .insert(did.clone(), document.clone());
+        if let Err(error) = self.persist_did_document(&document).await {
+            self.docs
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&did);
+            if let Some(vault) = &self.vault {
+                let _ = vault.delete(&key_id).await;
+            }
+            return Err(error);
+        }
         self.register_local_did(&did, &key_id, None);
         self.set_active(&key_id, &did);
         Ok(did)
@@ -1227,6 +1340,7 @@ impl DidSdk {
         let mut docs = HashMap::new();
         docs.insert(document.id.clone(), document.clone());
         did::resolve_peer(&document.id, &docs)?;
+        futures::executor::block_on(self.persist_did_document(&document))?;
         self.docs
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
