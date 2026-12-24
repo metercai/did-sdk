@@ -50,8 +50,7 @@ fn to_pyerr(error: CoreError) -> PyErr {
             ConfirmationUnavailableError::new_err("ConfirmationUnavailable")
         }
         CoreError::KeyNotFound(message)
-        | CoreError::VcNotFound(message)
-        | CoreError::SelfIdentityNotFound(message) => NotFoundError::new_err(message),
+        | CoreError::VcNotFound(message) => NotFoundError::new_err(message),
         CoreError::InvalidArgument(message)
         | CoreError::UnsupportedDidMethod(message)
         | CoreError::DidResolutionFailed(message) => InvalidArgumentError::new_err(message),
@@ -1363,45 +1362,6 @@ impl From<PyEmailBindingVcIssueRequest> for did_sdk::EmailBindingVcIssueRequest 
     }
 }
 
-struct PyActorRoleAuthorizer {
-    callback: Py<PyAny>,
-}
-
-#[async_trait]
-impl did_sdk::ActorRoleAuthorizer for PyActorRoleAuthorizer {
-    async fn authorize(
-        &self,
-        principal: &did_sdk::PrincipalRef,
-        role: Option<&did_sdk::RoleRef>,
-        host: &did_sdk::host::HostRef,
-        binding: Option<&did_sdk::host::HostBindingClaims>,
-    ) -> Result<(), CoreError> {
-        let event = serde_json::json!({
-            "principal": principal,
-            "role": role,
-            "host": host,
-            "binding": binding,
-        });
-        let approved = Python::with_gil(|py| -> PyResult<bool> {
-            let event = pythonize::pythonize(py, &event)?;
-            let result = self.callback.bind(py).call1((event,))?;
-            result
-                .extract::<bool>()
-                .map_err(|_| PyTypeError::new_err("actor role authorizer must return a boolean"))
-        })
-        .map_err(|error| {
-            CoreError::SigningFailed(format!("actor role authorizer failed: {error}"))
-        })?;
-        if approved {
-            Ok(())
-        } else {
-            Err(CoreError::InvalidArgument(
-                "actor role authorizer denied the actor".into(),
-            ))
-        }
-    }
-}
-
 struct ExpectedHostBindingAuthority {
     issuer_did: String,
 }
@@ -1650,54 +1610,6 @@ impl HostRuntime {
             .await
             .map_err(invalid_argument)?;
             Python::with_gil(|py| to_py_object(py, &binding))
-        })
-    }
-
-    /// Verify an ActorContext against this live Host and a signed PrincipalHostBinding.
-    ///
-    /// The supplied binding's did:key authority proof is checked against `authority_did`;
-    /// authority lifecycle/registry policy and global Host currentness remain caller duties.
-    /// `role_authorizer` receives `{principal, role, host, binding}` and returns a boolean.
-    fn verify_actor_context<'py>(
-        &self,
-        py: Python<'py>,
-        actor: &Bound<'_, PyAny>,
-        binding: &Bound<'_, PyAny>,
-        authority_did: String,
-        role_authorizer: Py<PyAny>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let actor: did_sdk::ActorContext = parse_py_object(actor)?;
-        let binding = if binding.is_none() {
-            None
-        } else {
-            Some(parse_py_object::<did_sdk::host::PrincipalHostBinding>(
-                binding,
-            )?)
-        };
-        if !role_authorizer.bind(py).is_callable() {
-            return Err(PyTypeError::new_err("role authorizer must be callable"));
-        }
-        let host = self.inner.context().clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let verifier = ExpectedHostBindingAuthority {
-                issuer_did: authority_did,
-            };
-            let authorizer = PyActorRoleAuthorizer {
-                callback: role_authorizer,
-            };
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_secs())
-                .unwrap_or_default();
-            let verified = actor
-                .verify(&host, binding.as_ref(), &verifier, &authorizer, now)
-                .await
-                .map_err(invalid_argument)?;
-            let result = serde_json::json!({
-                "actor": verified.actor,
-                "principal_host_binding": verified.principal_host_binding,
-            });
-            Python::with_gil(|py| to_py_object(py, &result))
         })
     }
 

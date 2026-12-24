@@ -330,8 +330,7 @@ fn to_napi_err(error: CoreError) -> napi::Error {
         CoreError::DecryptionFailed => "DecryptionFailed",
         CoreError::KeystoreLocked => "KeystoreLocked",
         CoreError::KeyNotFound(_)
-        | CoreError::VcNotFound(_)
-        | CoreError::SelfIdentityNotFound(_) => "NotFound",
+        | CoreError::VcNotFound(_) => "NotFound",
         CoreError::DisclosureHashMismatch(_) => "DisclosureHashMismatch",
         CoreError::DisclosureDuplicate(_) => "DisclosureDuplicate",
         CoreError::DisclosureAmbiguous(_) => "DisclosureAmbiguous",
@@ -1269,54 +1268,6 @@ impl From<JsEmailBindingVcIssueRequest> for did_sdk::EmailBindingVcIssueRequest 
     }
 }
 
-struct JsActorRoleAuthorizer {
-    callback: ThreadsafeFunction<serde_json::Value, ErrorStrategy::Fatal>,
-}
-
-#[async_trait]
-impl did_sdk::ActorRoleAuthorizer for JsActorRoleAuthorizer {
-    async fn authorize(
-        &self,
-        principal: &did_sdk::PrincipalRef,
-        role: Option<&did_sdk::RoleRef>,
-        host: &did_sdk::host::HostRef,
-        binding: Option<&did_sdk::host::HostBindingClaims>,
-    ) -> Result<(), CoreError> {
-        let event = serde_json::json!({
-            "principal": principal,
-            "role": role,
-            "host": host,
-            "binding": binding,
-        });
-        let result: serde_json::Value = self.callback.call_async(event).await.map_err(|error| {
-            CoreError::SigningFailed(format!("actor role authorizer failed: {error}"))
-        })?;
-        let approved = match result {
-            serde_json::Value::Bool(approved) => approved,
-            serde_json::Value::Object(map) => map
-                .get("approved")
-                .and_then(serde_json::Value::as_bool)
-                .ok_or_else(|| {
-                    CoreError::SigningFailed(
-                        "actor role authorizer object must contain approved: boolean".into(),
-                    )
-                })?,
-            _ => {
-                return Err(CoreError::SigningFailed(
-                    "actor role authorizer must return a boolean or {approved}".into(),
-                ));
-            }
-        };
-        if approved {
-            Ok(())
-        } else {
-            Err(CoreError::InvalidArgument(
-                "actor role authorizer denied the actor".into(),
-            ))
-        }
-    }
-}
-
 struct ExpectedHostBindingAuthority {
     issuer_did: String,
 }
@@ -1552,45 +1503,6 @@ impl HostRuntime {
                 .await
                 .map_err(invalid_argument)?;
         to_json(&binding)
-    }
-
-    /// Verify an ActorContext against this live Host and a signed PrincipalHostBinding.
-    ///
-    /// The supplied binding's did:key authority proof is checked against `authorityDid`;
-    /// authority lifecycle/registry policy and global Host currentness remain caller duties.
-    /// `roleAuthorizer` receives `{principal, role, host, binding}` and returns a boolean or
-    /// `{ approved }`.
-    #[napi(js_name = "verifyActorContext")]
-    pub async fn verify_actor_context(
-        &self,
-        actor: serde_json::Value,
-        binding: Option<serde_json::Value>,
-        authority_did: String,
-        role_authorizer: ThreadsafeFunction<serde_json::Value, ErrorStrategy::Fatal>,
-    ) -> napi::Result<serde_json::Value> {
-        let actor: did_sdk::ActorContext = parse_json(actor)?;
-        let binding = binding
-            .map(parse_json::<did_sdk::host::PrincipalHostBinding>)
-            .transpose()?;
-        let host = self.inner.context().clone();
-        let verifier = ExpectedHostBindingAuthority {
-            issuer_did: authority_did,
-        };
-        let authorizer = JsActorRoleAuthorizer {
-            callback: role_authorizer,
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or_default();
-        let verified = actor
-            .verify(&host, binding.as_ref(), &verifier, &authorizer, now)
-            .await
-            .map_err(invalid_argument)?;
-        to_json(&serde_json::json!({
-            "actor": verified.actor,
-            "principal_host_binding": verified.principal_host_binding,
-        }))
     }
 
     /// Issue a ServiceIdentityBinding v1 as the authority Host.
