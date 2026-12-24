@@ -4,8 +4,12 @@
 
 面向 SDK / client 的 DID 基础 SDK：**DID methods + VC wallet + selective disclosure + anchor 证据验证**。
 
-> 当前版本：**`0.6.0`**。`did-sdk` 是 client 侧库；宿主 profile 的 VC 签发会
+> 当前版本：**`0.7.0`**。`did-sdk` 是 client 侧库；宿主 profile 的 VC 签发会
 > 在写入 anchor 前确认 anchor intent，基础库也提供共享的 anchor 证据验证层。
+>
+> **0.7.0 主要变化：** HostLicense v1 平台 grant、AuthorityDelegation v2、host-grounded
+> ServiceIdentityBinding/EmailBindingVC 签发与验证、Node/Python 的 HostRuntime bindings、
+> ActorContext 验证入口。
 >
 > **0.6.0 破坏性变更：** `SelfIdentity.self_id` 改为调用方提供的稳定标识（如 HostID、ServiceID），
 > 不再等于 active DID；要求 state schema v2，旧 ID=DID 状态直接拒绝。新增 HostID helper

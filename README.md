@@ -5,9 +5,13 @@
 `did-sdk` is the base DID, VC-wallet and selective-disclosure SDK for user-facing SDKs and
 clients: **DID methods + VC wallet + selective disclosure + anchor evidence verification**.
 
-> Current release: **`0.6.0`**. `did-sdk` is a client-side library; host-profile
+> Current release: **`0.7.0`**. `did-sdk` is a client-side library; host-profile
 > credentials confirm the anchor intent before creating an anchor, and the base exposes the
 > shared anchor evidence verification layer.
+>
+> **0.7.0 highlights:** HostLicense v1 platform grants, AuthorityDelegation v2, host-grounded
+> ServiceIdentityBinding/EmailBindingVC issuance and verification, HostRuntime bindings for Node
+> and Python, and ActorContext verification entry points.
 >
 > **0.6.0 breaking changes:** `SelfIdentity.self_id` is now a caller-supplied stable identifier
 > (for example a HostID or ServiceID) instead of equalling the active DID; state schema v2 is

@@ -1,6 +1,6 @@
 {
   "name": "did-sdk",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "DID SDK native Node/TypeScript binding: DID, VC wallet and selective disclosure",
   "license": "Apache-2.0",
   "main": "wrapper.js",
