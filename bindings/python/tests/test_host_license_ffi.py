@@ -67,13 +67,19 @@ def license_claims(licensed: HostRuntime, sib: dict) -> dict:
 def test_platform_grant_is_completed_by_the_licensed_host():
     async def run():
         authority = await HostRuntime.initialize_main(
-            tempfile.mkdtemp(prefix="did-sdk-license-authority-")
+            tempfile.mkdtemp(prefix="did-sdk-license-authority-"),
+            store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
+            password="did-sdk-host-store-password",
         )
         licensed = await HostRuntime.initialize_main(
-            tempfile.mkdtemp(prefix="did-sdk-license-host-")
+            tempfile.mkdtemp(prefix="did-sdk-license-host-"),
+            store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
+            password="did-sdk-host-store-password",
         )
         other = await HostRuntime.initialize_main(
-            tempfile.mkdtemp(prefix="did-sdk-license-other-")
+            tempfile.mkdtemp(prefix="did-sdk-license-other-"),
+            store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
+            password="did-sdk-host-store-password",
         )
         sib = await authority.issue_service_identity_binding(
             AUTHORITY_SS58, sib_claims(authority), sr_signer

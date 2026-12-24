@@ -37,17 +37,18 @@ Implementation notes:
   when no valid DMI UUID exists. Root-filesystem UUID uses `findmnt -n -o UUID /`.
 - UUID values are normalized to lowercase 8-4-4-4-12 hyphenated form. All-zero and all-`ff` UUIDs
   and empty/placeholder device-tree serials are rejected.
-- Provider selection is first-valid at `initialize_main` time. `open_main` resolves only the
-  recorded provider; an unavailable recorded provider fails closed and never falls back.
+- Provider selection is first-valid at `initialize_main_with_store` time.
+  `open_main_with_store` resolves only the recorded provider; an unavailable recorded provider
+  fails closed and never falls back.
 - Container detection uses `/.dockerenv`, `/run/.containerenv`, `/run/systemd/container`,
   `KUBERNETES_SERVICE_HOST`, and `/proc/1/cgroup` markers. When a container is detected the
   default chain is exactly the composite provider; it never falls back to a hardware-only
   provider that every container on the same host could share.
 - The composite provider requires both factors:
-  - At explicit `initialize_main`, it reads `H/.aimail-host/host-instance-id` or generates 32
-    CSPRNG bytes as 64 lowercase hex characters using a private atomic write. `open_main`
-    requires the file and never generates or overwrites it. Pre-provisioning or restoring that
-    file preserves the identity.
+  - At explicit initialization, HostState contains a generated `host_instance_id`: 32 CSPRNG
+    bytes encoded as 64 lowercase hex characters. Reopening and rotation reuse the value from the
+    `host-state/current` document and never generate a new one. Missing or invalid
+    `host_instance_id` for the container provider fails closed. There is no instance-id file.
   - The host-hardware factor uses primary hardware providers (Linux DMI/device-tree, Windows
     SMBIOS, or macOS IOPlatformUUID) or the explicit injection file below. A container root
     filesystem or shared host volume is not a host-hardware fallback; if neither source is
@@ -67,18 +68,18 @@ Implementation notes:
     `sha256:` + lowercase hex of
     `SHA256("AimailContainerHostHardware-v1" || 0x00 || instance_id || 0x00 || hardware_provider_id || 0x00 || normalized_hardware_value)`.
     The recorded HostKeyBinding provider ID remains `container.instance-id-host-hardware`.
-  - The whole host home, including `host-instance-id`, must be backed up and restored together.
-    Moving the same host home to different host hardware changes the HostID; multiple containers
-    sharing one hardware host remain distinct through their per-instance IDs.
+  - The Host scope store (HostState document including `host_instance_id`, plus HostSeed) and
+    the host home must be backed up and restored together. Moving the same host home to
+    different host hardware changes the HostID; multiple containers sharing one hardware host
+    remain distinct through their per-instance IDs.
 - Host state created by an older build with a hardware-only provider inside a container fails on
   `open_main` once that build runs in container mode; development/test Host homes must be
   reinitialized. No production container Host migration is provided in this baseline.
 - Production paths never read `AIMAIL_HARDWARE_FINGERPRINT` or any other ambient override. Test and
   development adapters may compile the optional `test-host-provider` Cargo feature and use
   `initialize_main_with_providers` / `open_main_with_providers`.
-- The Host runtime stores the provider ID but no raw hardware, volume or instance identifier in
-  HostState. The composite instance ID is separate per-host-home state at
-  `H/.aimail-host/host-instance-id`.
+- HostState stores the provider ID and, only for the container provider, the composite
+  `host_instance_id`; it stores no raw hardware or volume identifier.
 
 ## 2. HostRootHash and HostID
 
@@ -106,8 +107,9 @@ HostID = "host_" || lowercase_hex(
 
 ## 3. HostSeed and HostDID derivation
 
-HostSeed is 32 CSPRNG bytes generated only by `initialize_main`. The HostSeed is held in the main
-runtime's protected HostSeedStore and is never sent to a child process.
+HostSeed is 32 CSPRNG bytes generated only by explicit Host initialization. It is stored as the
+KeyVault `HostRoot` secret item `host-root/seed` in the Host scope store, is held only by the
+Host main runtime, and is never sent to a child process.
 
 ```text
 HostDID_seed(generation) = HKDF-SHA256(
@@ -239,42 +241,55 @@ HostExecutionProof-v1
 Default storage below a canonical host home `H`:
 
 ```text
-H/.aimail-host/
+H/.did_host/
   home.lock            # exclusive main-process lock (OS file lock)
-  host.seed            # HostSeed, private file, 0600 on Unix
-  host-state.json      # HostState version 1, provider, HostID, HostKeyBinding chain
-  host-instance-id     # persisted container per-instance ID, private file, 0600 on Unix
   sessions/            # child-session lease files
+
+<store_root>/scopes/<host_scope>/
+  keys/                # KeyVault, including the HostRoot secret item host-root/seed
+  credentials/
+  documents/           # encrypted DocumentStore, including host-state/current
 ```
 
-- `initialize_main(H)` requires no existing Host state or HostSeed and fails otherwise.
-  `open_main(H)` never creates a Host; missing state/seed fails closed.
-- `host-instance-id` is required only when the recorded/default chain is the container composite
-  provider. It is generated at explicit initialization; opening a container Host with the file
-  missing or corrupt fails closed.
-- Host home lock is acquired before session/state checks. State and HostSeed use private atomic
-  writes. The default file HostSeedStore interface can be replaced by another protected
-  `HostSeedStore` implementation.
-- On open, state version/scheme, HostID, provider resolution, current Host fingerprint,
+`<host_scope>` is `StoreScope::for_host_home(canonical_host_home)`. HostRuntime initialization
+and open take a `DidStore` opened for that scope and verify the scope again; a store opened for
+another scope is rejected. HostState is read/written only through `DocumentStore` and HostSeed
+only through the store's KeyVault secret API. There are no host state, seed or instance-id files
+below `H/.did_host/`.
+
+- `initialize_main_with_store(H, store)` requires no existing HostState document or HostSeed and
+  fails otherwise. `open_main_with_store(H, store)` never creates a Host; missing state/seed
+  fails closed. `host_initialized(H, store)` reports HostState document existence without
+  creating anything.
+- `host_instance_id` is required only when the recorded/default chain is the container composite
+  provider. It is generated at explicit initialization, stored in HostState, and never written
+  as a file. Opening a container Host with the value missing or malformed fails closed.
+- Host home lock is acquired before session/state checks. HostState and HostSeed use the unified
+  store's atomic write/encryption; the HostSeed is never plaintext in a file.
+- On open, state schema/scheme, HostID, provider resolution, current Host fingerprint,
   HostKeyBinding chain, per-generation HostDID derivation, and current key for these HostSeed
   values are revalidated.
-- State contains only public Host identity/key-binding state; the HostSeed is separate.
+- HostState contains only Host identity/key-binding state plus the container instance id; the
+  HostSeed is separate in KeyVault. Store AEAD encryption makes the document tamper-evident.
 - A Host main lock is not a child-session lease. New main opens check active child leases and fail
   with `HostHomeInUse` while any child is active.
 
-### HostState v1
+### HostState document (`host-state/current`)
 
 ```json
 {
-  "version": 1,
+  "schema": "did-ddk/host-state/v1",
   "host_id": "host_...",
   "host_root_scheme": 1,
-  "host_key_bindings": ["...serialized HostKeyBinding chain..."]
+  "host_key_bindings": ["...serialized HostKeyBinding chain..."],
+  "host_instance_id": null
 }
 ```
 
-Additional fields may be added only with a new state version or explicit compatibility review;
-unknown fields are not silently ignored by this implementation.
+`host_instance_id` is `null` for non-container providers and 64 lowercase hex characters for the
+container provider. Unknown fields are rejected by the HostState codec; document storage itself
+does not interpret the payload. Rotation persists the next HostState document before switching
+the in-memory current HostDID key.
 
 ### Child session
 
@@ -322,7 +337,10 @@ migration must not merge their semantics.
 
 Implemented in `did_sdk::host`:
 
-- `HostRuntime::initialize_main(host_home)` / `HostRuntime::open_main(host_home)`
+- `HostRuntime::initialize_main_with_store(host_home, store)` /
+  `HostRuntime::open_main_with_store(host_home, store)` /
+  `host_initialized(host_home, store)` (also re-exported at the crate root)
+- `HOST_STATE_DOCUMENT_KIND` (`host-state`) and `HOST_STATE_DOCUMENT_ID` (`current`)
 - `HostRuntime::host_id`, `host_home`, `is_main`, `current_host_key_binding`,
   `current_generation`, `host_did`, `host_key_binding_chain`, `current_binding_hash`
 - `HostRuntime::context()` returning `HostContext`; `HostContext::host_id`, `host_home`, `is_main`,
@@ -330,11 +348,12 @@ Implemented in `did_sdk::host`:
   `sign_execution`
 - `HostExecutionProof::host_ref()` / `HostRef::from_binding`, `from_proof`, `matches_binding`,
   `matches_proof`
-- `HostRuntime::rotate()`
+- `HostRuntime::rotate().await` (async because HostState persistence is async)
 - `HostRuntime::issue_child_session()` and `HostRuntime::from_child_session(session)`
-- Node/Python bindings expose the explicit `HostRuntime.initialize_main` / `open_main` lifecycle,
-  identity getters, `host_ref`, `info`, `sign_current` and `sign_execution` for Host main
-  processes, plus Host main `rotate()` and sensitive child-session
+- Node/Python bindings expose the explicit `HostRuntime.initialize_main` / `open_main` lifecycle
+  (opening the Host scope store from optional store config overrides), identity getters,
+  `host_ref`, `info`, `sign_current` and `sign_execution` for Host main processes, plus Host main
+  `rotate()` (awaitable) and sensitive child-session
   (`issue_child_session` / `from_child_session`) inheritance. The bindings expose Host-side
   PrincipalHostBinding acceptance, authority-side PrincipalHostBinding issuance
   (`issue_principal_host_binding` / `issuePrincipalHostBinding`), and initial/update
@@ -347,8 +366,9 @@ Implemented in `did_sdk::host`:
   issuance remains Rust-only.
 - `HostChildSession::to_bytes()` / `from_bytes()` (explicit, sensitive payload)
 - with Cargo feature `test-host-provider`: `initialize_main_with_providers` and
-  `open_main_with_providers`.
-- `HostFingerprintProvider` with `read`, plus host-home-aware `read_for_host` and
+  `open_main_with_providers` (both also take the Host scope store).
+- `HostFingerprintProvider` with `read`, plus host-home-aware `read_for_host`,
+  `read_for_host_with_instance_id`/`requires_host_instance_id` for the HostState instance id, and
   `prepare_for_initialize` hooks (stateless providers inherit the defaults).
 - `CONTAINER_INSTANCE_HARDWARE_PROVIDER` and `CONTAINER_HOST_HARDWARE_FILE` exported from
   `did_sdk::host`.

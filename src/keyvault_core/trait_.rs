@@ -21,6 +21,9 @@ pub enum KeyNamespace {
     IssuerDid,
     /// G8 attestation signer 密钥（ed25519）。
     Attestation,
+    /// Host 根秘密（HostSeed）的 namespace。该 namespace 只能通过 secret API 存取，
+    /// 不是签名 key namespace。
+    HostRoot,
 }
 
 impl KeyNamespace {
@@ -34,6 +37,7 @@ impl KeyNamespace {
             Self::ServiceDid => "service-did/",
             Self::IssuerDid => "issuer-did/",
             Self::Attestation => "attestation/",
+            Self::HostRoot => "host-root/",
         }
     }
 
@@ -47,6 +51,7 @@ impl KeyNamespace {
             Self::ServiceDid => "service-did",
             Self::IssuerDid => "issuer-did",
             Self::Attestation => "attestation",
+            Self::HostRoot => "host-root",
         }
     }
 
@@ -66,6 +71,8 @@ impl KeyNamespace {
             Some(Self::IssuerDid)
         } else if key_id.starts_with(Self::Attestation.prefix()) {
             Some(Self::Attestation)
+        } else if key_id.starts_with(Self::HostRoot.prefix()) {
+            Some(Self::HostRoot)
         } else {
             None
         }
@@ -81,6 +88,7 @@ impl KeyNamespace {
             Self::ServiceDid => 0x04,
             Self::IssuerDid => 0x05,
             Self::Attestation => 0x06,
+            Self::HostRoot => 0x08,
         }
     }
 
@@ -94,6 +102,7 @@ impl KeyNamespace {
             0x04 => Some(Self::ServiceDid),
             0x05 => Some(Self::IssuerDid),
             0x06 => Some(Self::Attestation),
+            0x08 => Some(Self::HostRoot),
             _ => None,
         }
     }
@@ -108,7 +117,16 @@ impl KeyNamespace {
             | Self::ServiceDid
             | Self::IssuerDid
             | Self::Attestation => KeyAlgorithm::Ed25519,
+            // HostRoot is a secret namespace, not a signing namespace. The placeholder keeps
+            // the infallible mapping; secret entry validation never calls this method.
+            Self::HostRoot => KeyAlgorithm::Ed25519,
         }
+    }
+
+    /// Whether this namespace stores opaque secrets instead of signing keys.
+    #[must_use]
+    pub fn is_secret(self) -> bool {
+        matches!(self, Self::HostRoot)
     }
 }
 
@@ -337,6 +355,30 @@ pub trait KeyVault: Send + Sync {
         length: usize,
     ) -> Result<DerivedSecret, KeyVaultError> {
         let _ = (key_id, expected_namespace, context, length);
+        Err(KeyVaultError::Unsupported)
+    }
+
+    /// Store an opaque secret item in a secret namespace (currently [`KeyNamespace::HostRoot`]).
+    ///
+    /// Implementations must persist only ciphertext, must reject a non-secret namespace and must
+    /// not overwrite an existing item. The default implementation returns `Unsupported` so
+    /// embedded KeyVault implementations opt in explicitly.
+    async fn store_secret(&self, key_id: &KeyId, secret: &[u8]) -> Result<(), KeyVaultError> {
+        let _ = (key_id, secret);
+        Err(KeyVaultError::Unsupported)
+    }
+
+    /// Load an opaque secret item. Missing items return [`KeyVaultError::KeyNotFound`].
+    ///
+    /// The returned bytes are zeroized on drop.
+    async fn load_secret(&self, key_id: &KeyId) -> Result<Zeroizing<Vec<u8>>, KeyVaultError> {
+        let _ = key_id;
+        Err(KeyVaultError::Unsupported)
+    }
+
+    /// Delete an opaque secret item if it exists.
+    async fn delete_secret(&self, key_id: &KeyId) -> Result<(), KeyVaultError> {
+        let _ = key_id;
         Err(KeyVaultError::Unsupported)
     }
 }

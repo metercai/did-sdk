@@ -1080,3 +1080,115 @@ fn ss58_rejects_reserved_prefix_byte() {
 fn ss58_encode_rejects_out_of_range_prefix() {
     let _ = account_id_to_ss58(&[9u8; 32], 0x4000);
 }
+
+#[tokio::test]
+async fn memory_keystore_host_root_secret_roundtrip() {
+    let vault = MemoryKeystore::new();
+    let key = KeyId::new(KeyNamespace::HostRoot, "seed");
+    assert!(matches!(
+        vault.load_secret(&key).await,
+        Err(KeyVaultError::KeyNotFound(_))
+    ));
+    let secret = b"host-seed-secret-bytes";
+    vault.store_secret(&key, secret).await.unwrap();
+    assert_eq!(vault.load_secret(&key).await.unwrap().as_slice(), secret);
+    assert!(matches!(
+        vault.store_secret(&key, b"overwrite").await,
+        Err(KeyVaultError::KeyAlreadyExists(_))
+    ));
+    assert!(vault.list_keys(None).await.unwrap().is_empty());
+    let wrong_namespace = KeyId::new(KeyNamespace::ClientDid, "seed");
+    assert!(vault.store_secret(&wrong_namespace, b"x").await.is_err());
+    assert!(vault.load_secret(&wrong_namespace).await.is_err());
+    vault.delete_secret(&key).await.unwrap();
+    assert!(matches!(
+        vault.load_secret(&key).await,
+        Err(KeyVaultError::KeyNotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn file_keystore_host_root_secret_persists_encrypted() {
+    fn collect_plaintext_hits(root: &std::path::Path, needle: &[u8]) -> Vec<std::path::PathBuf> {
+        let mut hits = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if std::fs::read(&path)
+                    .unwrap()
+                    .windows(needle.len())
+                    .any(|w| w == needle)
+                {
+                    hits.push(path);
+                }
+            }
+        }
+        hits
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys");
+    let password = SecretString::from("host-root-secret-password".to_string());
+    let secret = b"this-host-seed-must-not-appear-in-plaintext";
+    let key = KeyId::new(KeyNamespace::HostRoot, "seed");
+
+    let vault = FileKeystore::new(path.clone(), password.clone()).unwrap();
+    vault.store_secret(&key, secret).await.unwrap();
+    assert!(collect_plaintext_hits(&path, secret).is_empty());
+    assert_eq!(vault.load_secret(&key).await.unwrap().as_slice(), secret);
+    assert!(matches!(
+        vault.store_secret(&key, b"overwrite").await,
+        Err(KeyVaultError::KeyAlreadyExists(_))
+    ));
+
+    let wrong = FileKeystore::new(
+        path.clone(),
+        SecretString::from("wrong-password".to_string()),
+    )
+    .unwrap();
+    assert!(matches!(
+        wrong.load_secret(&key).await,
+        Err(KeyVaultError::InvalidPassword)
+    ));
+
+    let reopened = FileKeystore::new(path.clone(), password.clone()).unwrap();
+    assert_eq!(reopened.load_secret(&key).await.unwrap().as_slice(), secret);
+    reopened.delete_secret(&key).await.unwrap();
+    assert!(matches!(
+        reopened.load_secret(&key).await,
+        Err(KeyVaultError::KeyNotFound(_))
+    ));
+
+    let after_delete = FileKeystore::new(path, password).unwrap();
+    assert!(matches!(
+        after_delete.load_secret(&key).await,
+        Err(KeyVaultError::KeyNotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn host_root_namespace_is_not_a_signing_namespace() {
+    let vault = MemoryKeystore::new();
+    assert!(matches!(
+        vault
+            .generate(KeyNamespace::HostRoot, KeyAlgorithm::Ed25519)
+            .await,
+        Err(KeyVaultError::Unsupported)
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let file_vault = FileKeystore::new(
+        dir.path().join("keys"),
+        SecretString::from("password".to_string()),
+    )
+    .unwrap();
+    assert!(matches!(
+        file_vault
+            .generate(KeyNamespace::HostRoot, KeyAlgorithm::Ed25519)
+            .await,
+        Err(KeyVaultError::Unsupported)
+    ));
+    assert!(KeyId::new(KeyNamespace::HostRoot, "seed").namespace() == Some(KeyNamespace::HostRoot));
+}

@@ -12,12 +12,22 @@
 #![allow(clippy::expect_used)]
 
 use did_sdk::host::HostRuntime;
+use did_sdk::{DidStore, StoreConfig, StoreScope};
+use secrecy::SecretString;
 
 #[tokio::test]
 #[ignore = "requires a real platform hardware/system-volume provider"]
 async fn initialize_and_reopen_with_system_provider() {
-    let home = tempfile::tempdir().expect("temp home");
-    let runtime = HostRuntime::initialize_main(home.path())
+    let root = tempfile::tempdir().expect("temp root");
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).expect("create Host home");
+    let password = SecretString::from("host-system-provider-test".to_string());
+    let config = StoreConfig {
+        root: root.path().join("store"),
+        scope: StoreScope::for_host_home(&home).expect("Host scope"),
+    };
+    let store = DidStore::open_file(&config, &password).expect("open Host store");
+    let runtime = HostRuntime::initialize_main_with_store(&home, &store)
         .await
         .expect("Host initialization with system provider");
     let provider = runtime.current_host_key_binding().host_fingerprint_provider;
@@ -48,8 +58,10 @@ async fn initialize_and_reopen_with_system_provider() {
     println!("host provider_id={provider}");
     let host_id = runtime.host_id().to_string();
     drop(runtime);
+    drop(store);
 
-    let reopened = HostRuntime::open_main(home.path())
+    let store = DidStore::open_file(&config, &password).expect("reopen Host store");
+    let reopened = HostRuntime::open_main_with_store(&home, &store)
         .await
         .expect("Host reopen with recorded provider");
     assert_eq!(reopened.host_id(), host_id);

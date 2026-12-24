@@ -14,6 +14,13 @@ pub const HOST_ROOT_SCHEME: u32 = 1;
 /// Length of a HostSeed in bytes.
 pub const HOST_SEED_LEN: usize = 32;
 
+/// Local root secret for deriving HostDID generations.
+///
+/// This type is a storage/format alias. It is intentionally not `Debug`, `Serialize`,
+/// `Display` or convertible to a public string. It is stored as the KeyVault `HostRoot`
+/// secret item and is never sent to a child process.
+pub type HostSeed = Zeroizing<[u8; HOST_SEED_LEN]>;
+
 /// A HostSeed-derived Ed25519 seed for one HostDID generation.
 ///
 /// This is the capability a Host child process receives; it is not the HostSeed.

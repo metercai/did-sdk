@@ -12,7 +12,7 @@ function hostHome(): string {
 
 describe("HostRuntime", () => {
   test("initializes an explicit Host and exposes signing helpers", async () => {
-    const runtime = await HostRuntime.initializeMain(hostHome());
+    const runtime = await HostRuntime.initializeMain(hostHome(), { storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-host-store-")), password: "did-sdk-host-store-password" });
 
     expect(runtime.hostId).toMatch(/^host_[0-9a-f]{64}$/);
     expect(runtime.hostDid).toMatch(/^did:key:/);
@@ -47,10 +47,10 @@ describe("HostRuntime", () => {
   });
 
   test("rotates to the next HostKeyBinding generation", async () => {
-    const runtime = await HostRuntime.initializeMain(hostHome());
+    const runtime = await HostRuntime.initializeMain(hostHome(), { storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-host-store-")), password: "did-sdk-host-store-password" });
     const previousDid = runtime.hostDid;
 
-    const binding = runtime.rotate();
+    const binding = await runtime.rotate();
     expect(binding.generation).toBe(2);
     expect(runtime.hostDid).not.toBe(previousDid);
     expect(runtime.hostRef().generation).toBe(2);
@@ -67,7 +67,7 @@ describe("HostRuntime", () => {
   });
 
   test("child sessions inherit identity without main rotation rights", async () => {
-    const parent = await HostRuntime.initializeMain(hostHome());
+    const parent = await HostRuntime.initializeMain(hostHome(), { storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-host-store-")), password: "did-sdk-host-store-password" });
     const session = parent.issueChildSession();
     expect(Buffer.isBuffer(session)).toBe(true);
 
@@ -82,11 +82,11 @@ describe("HostRuntime", () => {
     );
     expect(proof.host_id).toBe(parent.hostId);
     expect(proof.host_did).toBe(parent.hostDid);
-    expect(() => child.rotate()).toThrow();
+    await expect(child.rotate()).rejects.toMatchObject({ code: "DidSdkError" });
   });
 
   test("accepts HostBinding claims and signs HostIdentityAnchor claims", async () => {
-    const host = await HostRuntime.initializeMain(hostHome());
+    const host = await HostRuntime.initializeMain(hostHome(), { storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-host-store-")), password: "did-sdk-host-store-password" });
     const hostRef = host.hostRef();
     const claims = {
       issuer: "did:key:z6MkTestAuthority",

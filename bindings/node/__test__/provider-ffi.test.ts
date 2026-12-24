@@ -13,7 +13,7 @@ const DELEGATE_SS58 = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY";
 const OTHER_SS58 = "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty";
 
 function newHost(prefix: string): Promise<HostRuntime> {
-  return HostRuntime.initializeMain(mkdtempSync(join(tmpdir(), prefix)));
+  return HostRuntime.initializeMain(mkdtempSync(join(tmpdir(), prefix)), { storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-host-store-")), password: "did-sdk-host-store-password" });
 }
 
 function seedSigner(inputHex: string): string {

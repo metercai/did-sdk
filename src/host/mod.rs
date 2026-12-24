@@ -10,7 +10,6 @@ pub mod principal_binding;
 pub mod proof;
 pub mod reference;
 pub mod runtime;
-pub mod seed;
 
 pub use context::HostContext;
 pub use currentness::{
@@ -27,7 +26,7 @@ pub use fingerprint::{
     WINDOWS_SYSTEM_VOLUME_PROVIDER,
 };
 pub use identity::{
-    HOST_ROOT_SCHEME, HOST_SEED_LEN, HostDidSeed, derive_host_did_seed, derive_host_id,
+    HOST_ROOT_SCHEME, HOST_SEED_LEN, HostDidSeed, HostSeed, derive_host_did_seed, derive_host_id,
     derive_host_root_hash, generate_host_seed, generate_key_nonce, host_did_from_seed,
     host_fingerprint_hash, validate_host_id_shape,
 };
@@ -44,5 +43,7 @@ pub use principal_binding::{
 };
 pub use proof::{HOST_EXECUTION_PROOF_PROFILE, HostExecutionProof};
 pub use reference::HostRef;
-pub use runtime::{HostChildSession, HostRuntime};
-pub use seed::{FileHostSeedStore, HostSeed, HostSeedStore, MemoryHostSeedStore};
+pub use runtime::{
+    HOST_STATE_DOCUMENT_ID, HOST_STATE_DOCUMENT_KIND, HostChildSession, HostRuntime,
+    host_initialized,
+};

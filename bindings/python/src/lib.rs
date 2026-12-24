@@ -1428,6 +1428,16 @@ impl did_sdk::host::HostBindingAuthorityVerifier for ExpectedHostBindingAuthorit
     }
 }
 
+fn open_host_store(
+    host_home: &str,
+    overrides: Option<&Bound<'_, PyDict>>,
+) -> PyResult<did_sdk::DidStore> {
+    let mut config = parse_overrides(overrides)?;
+    config.store_scope =
+        StoreScope::for_host_home(std::path::Path::new(host_home)).map_err(to_pyerr)?;
+    config.open_store().map_err(to_pyerr)
+}
+
 /// Process-level Host runtime handle. State is never created implicitly: callers must
 /// explicitly initialize a new Host home or open an existing one.
 #[pyclass]
@@ -1438,10 +1448,19 @@ pub struct HostRuntime {
 #[pymethods]
 impl HostRuntime {
     /// Initialize a new Host in an explicit Host home.
+    ///
+    /// The Host scope DidStore is opened from this configuration (store_root/password); the
+    /// host scope itself is always `StoreScope::for_host_home(host_home)`.
     #[staticmethod]
-    fn initialize_main<'py>(py: Python<'py>, host_home: String) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (host_home, **overrides))]
+    fn initialize_main<'py>(
+        py: Python<'py>,
+        host_home: String,
+        overrides: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let store = open_host_store(&host_home, overrides)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let inner = did_sdk::host::HostRuntime::initialize_main(host_home)
+            let inner = did_sdk::host::HostRuntime::initialize_main_with_store(host_home, &store)
                 .await
                 .map_err(to_pyerr)?;
             Python::with_gil(|py| {
@@ -1454,9 +1473,15 @@ impl HostRuntime {
     /// Open an existing Host in an explicit Host home. Missing/corrupt state never
     /// triggers implicit Host creation.
     #[staticmethod]
-    fn open_main<'py>(py: Python<'py>, host_home: String) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (host_home, **overrides))]
+    fn open_main<'py>(
+        py: Python<'py>,
+        host_home: String,
+        overrides: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let store = open_host_store(&host_home, overrides)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let inner = did_sdk::host::HostRuntime::open_main(host_home)
+            let inner = did_sdk::host::HostRuntime::open_main_with_store(host_home, &store)
                 .await
                 .map_err(to_pyerr)?;
             Python::with_gil(|py| {
@@ -1532,9 +1557,12 @@ impl HostRuntime {
     }
 
     /// Rotate the Host main process to a new HostKeyBinding generation.
-    fn rotate(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let binding = self.inner.rotate().map_err(to_pyerr)?;
-        to_py_object(py, &binding)
+    fn rotate<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let binding = inner.rotate().await.map_err(to_pyerr)?;
+            Python::with_gil(|py| to_py_object(py, &binding))
+        })
     }
 
     /// Issue a sensitive child-session payload that inherits this Host's current identity.

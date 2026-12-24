@@ -140,12 +140,12 @@ export declare class DidSdk {
  */
 export declare class HostRuntime {
   /** Initialize a new Host in an explicit Host home. */
-  static initializeMain(hostHome: string): Promise<HostRuntime>
+  static initializeMain(hostHome: string, config?: JsConfigOverrides): Promise<HostRuntime>
   /**
    * Open an existing Host in an explicit Host home. Missing/corrupt state never
    * triggers implicit Host creation.
    */
-  static openMain(hostHome: string): Promise<HostRuntime>
+  static openMain(hostHome: string, config?: JsConfigOverrides): Promise<HostRuntime>
   /** Stable Host identifier. */
   get hostId(): string
   /** Current HostDID. */
@@ -163,7 +163,7 @@ export declare class HostRuntime {
   /** Sign a Host execution proof for a purpose and exact payload. */
   signExecution(purpose: string, payload: Buffer): any
   /** Rotate the Host main process to a new HostKeyBinding generation. */
-  rotate(): any
+  rotate(): Promise<any>
   /**
    * Issue a sensitive child-session payload that inherits this Host's current identity.
    * The payload contains a HostDID signing seed; transport it only over a protected

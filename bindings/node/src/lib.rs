@@ -1343,6 +1343,16 @@ impl did_sdk::host::HostBindingAuthorityVerifier for ExpectedHostBindingAuthorit
     }
 }
 
+fn open_host_store(
+    host_home: &str,
+    overrides: Option<JsConfigOverrides>,
+) -> napi::Result<did_sdk::DidStore> {
+    let mut config = to_config(overrides)?;
+    config.store_scope =
+        StoreScope::for_host_home(std::path::Path::new(host_home)).map_err(to_napi_err)?;
+    config.open_store().map_err(to_napi_err)
+}
+
 /// Process-level Host runtime handle. State is never created implicitly: callers must
 /// explicitly initialize a new Host home or open an existing one.
 #[napi]
@@ -1353,9 +1363,16 @@ pub struct HostRuntime {
 #[napi]
 impl HostRuntime {
     /// Initialize a new Host in an explicit Host home.
+    ///
+    /// The Host scope DidStore is opened from this configuration (storeRoot/password); the
+    /// host scope itself is always `StoreScope::for_host_home(hostHome)`.
     #[napi(factory)]
-    pub async fn initialize_main(host_home: String) -> napi::Result<Self> {
-        let inner = did_sdk::host::HostRuntime::initialize_main(host_home)
+    pub async fn initialize_main(
+        host_home: String,
+        config: Option<JsConfigOverrides>,
+    ) -> napi::Result<Self> {
+        let store = open_host_store(&host_home, config)?;
+        let inner = did_sdk::host::HostRuntime::initialize_main_with_store(host_home, &store)
             .await
             .map_err(to_napi_err)?;
         Ok(Self { inner })
@@ -1364,8 +1381,12 @@ impl HostRuntime {
     /// Open an existing Host in an explicit Host home. Missing/corrupt state never
     /// triggers implicit Host creation.
     #[napi(factory)]
-    pub async fn open_main(host_home: String) -> napi::Result<Self> {
-        let inner = did_sdk::host::HostRuntime::open_main(host_home)
+    pub async fn open_main(
+        host_home: String,
+        config: Option<JsConfigOverrides>,
+    ) -> napi::Result<Self> {
+        let store = open_host_store(&host_home, config)?;
+        let inner = did_sdk::host::HostRuntime::open_main_with_store(host_home, &store)
             .await
             .map_err(to_napi_err)?;
         Ok(Self { inner })
@@ -1442,8 +1463,8 @@ impl HostRuntime {
 
     /// Rotate the Host main process to a new HostKeyBinding generation.
     #[napi]
-    pub fn rotate(&self) -> napi::Result<serde_json::Value> {
-        let binding = self.inner.rotate().map_err(to_napi_err)?;
+    pub async fn rotate(&self) -> napi::Result<serde_json::Value> {
+        let binding = self.inner.rotate().await.map_err(to_napi_err)?;
         to_json(&binding)
     }
 

@@ -215,6 +215,7 @@ pub struct DidStore {
     keys: Arc<dyn KeyVault>,
     credentials: Arc<dyn CredentialStore>,
     documents: Arc<dyn DocumentStore>,
+    scope: Option<StoreScope>,
 }
 
 impl DidStore {
@@ -228,7 +229,36 @@ impl DidStore {
             keys,
             credentials,
             documents,
+            scope: None,
         }
+    }
+
+    /// Build from three store ports and the scope they belong to.
+    pub fn from_parts_with_scope(
+        keys: Arc<dyn KeyVault>,
+        credentials: Arc<dyn CredentialStore>,
+        documents: Arc<dyn DocumentStore>,
+        scope: StoreScope,
+    ) -> Self {
+        Self {
+            keys,
+            credentials,
+            documents,
+            scope: Some(scope),
+        }
+    }
+
+    /// Attach the owner scope to a store built from parts.
+    #[must_use]
+    pub fn with_scope(mut self, scope: StoreScope) -> Self {
+        self.scope = Some(scope);
+        self
+    }
+
+    /// The owner scope this handle was opened for, when known.
+    #[must_use]
+    pub fn scope(&self) -> Option<&StoreScope> {
+        self.scope.as_ref()
     }
 
     /// KeyVault port.
@@ -317,7 +347,12 @@ impl DidStore {
         };
         let documents: Arc<dyn DocumentStore> =
             Arc::new(FileDocumentStore::new(documents_dir, password)?);
-        Ok(Self::from_parts(keys, credentials, documents))
+        Ok(Self::from_parts_with_scope(
+            keys,
+            credentials,
+            documents,
+            config.scope.clone(),
+        ))
     }
 }
 

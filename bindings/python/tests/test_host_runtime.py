@@ -11,7 +11,9 @@ from did_sdk import DidSdkError, HostRuntime, InvalidArgumentError
 def test_host_runtime_initializes_and_signs():
     async def run():
         host = await HostRuntime.initialize_main(
-            tempfile.mkdtemp(prefix="did-sdk-host-")
+            tempfile.mkdtemp(prefix="did-sdk-host-"),
+            store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
+            password="did-sdk-host-store-password",
         )
 
         assert host.host_id.startswith("host_")
@@ -52,11 +54,13 @@ def test_host_runtime_missing_home_fails():
 def test_host_runtime_rotates_generation():
     async def run():
         host = await HostRuntime.initialize_main(
-            tempfile.mkdtemp(prefix="did-sdk-host-")
+            tempfile.mkdtemp(prefix="did-sdk-host-"),
+            store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
+            password="did-sdk-host-store-password",
         )
         previous_did = host.host_did
 
-        binding = host.rotate()
+        binding = await host.rotate()
         assert binding["generation"] == 2
         assert host.host_did != previous_did
         assert host.host_ref()["generation"] == 2
@@ -75,7 +79,9 @@ def test_host_runtime_rotates_generation():
 def test_host_runtime_child_session_inherits_identity():
     async def run():
         parent = await HostRuntime.initialize_main(
-            tempfile.mkdtemp(prefix="did-sdk-host-")
+            tempfile.mkdtemp(prefix="did-sdk-host-"),
+            store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
+            password="did-sdk-host-store-password",
         )
         session = parent.issue_child_session()
         assert isinstance(session, bytes)
@@ -89,7 +95,7 @@ def test_host_runtime_child_session_inherits_identity():
         assert proof["host_id"] == parent.host_id
         assert proof["host_did"] == parent.host_did
         with pytest.raises(DidSdkError):
-            child.rotate()
+            await child.rotate()
 
     asyncio.run(run())
 
@@ -97,7 +103,9 @@ def test_host_runtime_child_session_inherits_identity():
 def test_host_runtime_accepts_binding_and_signs_host_identity_anchor():
     async def run():
         host = await HostRuntime.initialize_main(
-            tempfile.mkdtemp(prefix="did-sdk-host-")
+            tempfile.mkdtemp(prefix="did-sdk-host-"),
+            store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
+            password="did-sdk-host-store-password",
         )
         host_ref = host.host_ref()
         claims = {

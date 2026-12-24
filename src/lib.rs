@@ -70,6 +70,7 @@ pub use email_binding_vc::{
     verify_email_binding_vc_host_evidence,
 };
 pub use error::DidSdkError;
+pub use host::{HOST_STATE_DOCUMENT_ID, HOST_STATE_DOCUMENT_KIND, host_initialized};
 pub use host_id::{canonical_host_home, derive_host_self_id, machine_fingerprint};
 pub use profile::{
     AUTHORITY_DELEGATION_PROFILE, CredentialFormat, CredentialIssuerAuthority, CredentialKind,

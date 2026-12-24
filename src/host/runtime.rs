@@ -1,53 +1,57 @@
 //! Host runtime: host-home ownership, HostSeed/HostID state, and HostDID lifecycle.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use async_lock::Mutex as AsyncMutex;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::DidSdkError;
 use crate::keyvault_core::fsutil::{self, FileLock, LockMode};
+use crate::keyvault_core::{KeyId, KeyNamespace, KeyVault, KeyVaultError};
+use crate::store::{DidStore, DocumentKey, DocumentStore, StoreScope};
 
 use super::context::HostContext;
 use super::fingerprint::{
-    HostFingerprintProvider, default_provider_chain, resolve_selected_fingerprint,
-    select_initial_fingerprint,
+    HostFingerprintProvider, default_provider_chain, is_valid_host_instance_id,
+    resolve_selected_fingerprint, select_initial_fingerprint,
 };
 use super::identity::{
-    HOST_ROOT_SCHEME, HostDidSeed, derive_host_did_seed, derive_host_id, derive_host_root_hash,
-    generate_host_seed, generate_key_nonce, host_did_from_seed,
+    HOST_ROOT_SCHEME, HOST_SEED_LEN, HostDidSeed, HostSeed, derive_host_did_seed, derive_host_id,
+    derive_host_root_hash, generate_host_seed, generate_key_nonce, host_did_from_seed,
 };
 use super::key_binding::{
     HOST_KEY_BINDING_PROFILE, HostKeyBinding, sign_current_generation, sign_rotation, verify_chain,
 };
 use super::proof::{HostExecutionProof, sign_host_execution_proof};
-use super::seed::{FileHostSeedStore, HostSeed, HostSeedStore};
 
-pub(crate) const HOST_STATE_DIR: &str = ".aimail-host";
-const HOST_STATE_FILE: &str = "host-state.json";
-const HOST_SEED_FILE: &str = "host.seed";
+pub(crate) const HOST_STATE_DIR: &str = ".did_host";
+/// Document kind of the persisted HostState.
+pub const HOST_STATE_DOCUMENT_KIND: &str = "host-state";
+/// Fixed document id of the current HostState.
+pub const HOST_STATE_DOCUMENT_ID: &str = "current";
+const HOST_STATE_SCHEMA: &str = "did-ddk/host-state/v1";
+const HOST_SEED_KEY_ID: &str = "seed";
 const HOST_HOME_LOCK_FILE: &str = "home.lock";
 const HOST_SESSIONS_DIR: &str = "sessions";
-const HOST_STATE_VERSION: u8 = 1;
 const HOST_CHILD_SESSION_VERSION: u8 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HostState {
-    version: u8,
+    schema: String,
     host_id: String,
     host_root_scheme: u32,
     host_key_bindings: Vec<HostKeyBinding>,
+    host_instance_id: Option<String>,
 }
 
 #[derive(Clone)]
 pub(crate) struct HostPaths {
     home: PathBuf,
     runtime_dir: PathBuf,
-    state_file: PathBuf,
-    seed_file: PathBuf,
     home_lock: PathBuf,
     sessions_dir: PathBuf,
 }
@@ -56,8 +60,6 @@ impl HostPaths {
     pub(crate) fn new(home: PathBuf) -> Self {
         let runtime_dir = home.join(HOST_STATE_DIR);
         Self {
-            state_file: runtime_dir.join(HOST_STATE_FILE),
-            seed_file: runtime_dir.join(HOST_SEED_FILE),
             home_lock: runtime_dir.join(HOST_HOME_LOCK_FILE),
             sessions_dir: runtime_dir.join(HOST_SESSIONS_DIR),
             runtime_dir,
@@ -89,9 +91,11 @@ struct HostRuntimeInner {
     host_id: String,
     host_home: PathBuf,
     host_root_hash: [u8; 32],
+    host_instance_id: Option<String>,
+    documents: Option<Arc<dyn DocumentStore>>,
     mode: HostRuntimeMode,
     identity: StdRwLock<RuntimeIdentity>,
-    mutations: StdMutex<()>,
+    rotations: AsyncMutex<()>,
 }
 
 /// A running Host execution identity.
@@ -117,55 +121,74 @@ impl std::fmt::Debug for HostRuntime {
 }
 
 impl HostRuntime {
-    /// Create a new Host in an explicit host home.
+    /// Create a new Host in an explicit host home using the Host scope store.
     ///
-    /// This is the only operation that generates a HostSeed. It fails if Host state or a HostSeed
-    /// already exists; opening an existing Host must use [`HostRuntime::open_main`].
-    pub async fn initialize_main(host_home: impl AsRef<Path>) -> Result<Self, DidSdkError> {
+    /// `store` must be opened with `StoreScope::for_host_home(canonical_host_home)`; HostState is
+    /// persisted as the `host-state/current` document through that store's DocumentStore and the
+    /// HostSeed is stored as the `HostRoot` secret in that store's KeyVault. This is the only
+    /// operation that generates a HostSeed. It fails if Host state or a HostSeed already exists;
+    /// opening an existing Host must use [`HostRuntime::open_main_with_store`].
+    pub async fn initialize_main_with_store(
+        host_home: impl AsRef<Path>,
+        store: &DidStore,
+    ) -> Result<Self, DidSdkError> {
         let canonical_home = canonicalize_host_home(host_home.as_ref())?;
-        let paths = HostPaths::new(canonical_home);
-        let seed_store: Arc<dyn HostSeedStore> =
-            Arc::new(FileHostSeedStore::new(paths.seed_file.clone()));
-        initialize_main_with_components(paths, default_provider_chain(), seed_store).await
+        validate_host_store_scope(&canonical_home, store)?;
+        initialize_main_with_components(
+            HostPaths::new(canonical_home),
+            default_provider_chain(),
+            store,
+        )
+        .await
     }
 
-    /// Open an existing Host in a host home.
+    /// Open an existing Host in a host home using the Host scope store.
     ///
-    /// Missing or corrupt state never triggers automatic Host creation or a new HostSeed.
-    pub async fn open_main(host_home: impl AsRef<Path>) -> Result<Self, DidSdkError> {
+    /// Missing or corrupt HostState and a missing HostSeed never trigger automatic Host creation
+    /// or a new HostSeed.
+    pub async fn open_main_with_store(
+        host_home: impl AsRef<Path>,
+        store: &DidStore,
+    ) -> Result<Self, DidSdkError> {
         let canonical_home = canonicalize_host_home(host_home.as_ref())?;
-        let paths = HostPaths::new(canonical_home);
-        let seed_store: Arc<dyn HostSeedStore> =
-            Arc::new(FileHostSeedStore::new(paths.seed_file.clone()));
-        open_main_with_components(paths, default_provider_chain(), seed_store).await
+        validate_host_store_scope(&canonical_home, store)?;
+        open_main_with_components(
+            HostPaths::new(canonical_home),
+            default_provider_chain(),
+            store,
+        )
+        .await
     }
 
-    /// Initialize a Host with explicitly injected providers and seed storage.
+    /// Initialize a Host with explicitly injected providers and the Host scope store.
     ///
     /// This entry point is compiled only with the `test-host-provider` feature for test and
-    /// development adapters. Production Hosts must use [`HostRuntime::initialize_main`].
+    /// development adapters. Production Hosts must use
+    /// [`HostRuntime::initialize_main_with_store`].
     #[cfg(feature = "test-host-provider")]
     pub async fn initialize_main_with_providers(
         host_home: impl AsRef<Path>,
         providers: Vec<Arc<dyn HostFingerprintProvider>>,
-        seed_store: Arc<dyn HostSeedStore>,
+        store: &DidStore,
     ) -> Result<Self, DidSdkError> {
         let canonical_home = canonicalize_host_home(host_home.as_ref())?;
-        initialize_main_with_components(HostPaths::new(canonical_home), providers, seed_store).await
+        validate_host_store_scope(&canonical_home, store)?;
+        initialize_main_with_components(HostPaths::new(canonical_home), providers, store).await
     }
 
-    /// Open a Host with explicitly injected providers and seed storage.
+    /// Open a Host with explicitly injected providers and the Host scope store.
     ///
     /// This entry point is compiled only with the `test-host-provider` feature for test and
-    /// development adapters. Production Hosts must use [`HostRuntime::open_main`].
+    /// development adapters. Production Hosts must use [`HostRuntime::open_main_with_store`].
     #[cfg(feature = "test-host-provider")]
     pub async fn open_main_with_providers(
         host_home: impl AsRef<Path>,
         providers: Vec<Arc<dyn HostFingerprintProvider>>,
-        seed_store: Arc<dyn HostSeedStore>,
+        store: &DidStore,
     ) -> Result<Self, DidSdkError> {
         let canonical_home = canonicalize_host_home(host_home.as_ref())?;
-        open_main_with_components(HostPaths::new(canonical_home), providers, seed_store).await
+        validate_host_store_scope(&canonical_home, store)?;
+        open_main_with_components(HostPaths::new(canonical_home), providers, store).await
     }
 
     /// Stable Host identifier.
@@ -283,12 +306,8 @@ impl HostRuntime {
     ///
     /// Only a main Host runtime may rotate. The new HostKeyBinding is persisted atomically
     /// before the in-memory current key changes.
-    pub fn rotate(&self) -> Result<HostKeyBinding, DidSdkError> {
-        let _guard = self
-            .inner
-            .mutations
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    pub async fn rotate(&self) -> Result<HostKeyBinding, DidSdkError> {
+        let _guard = self.inner.rotations.lock().await;
         let HostRuntimeMode::Main { host_seed, .. } = &self.inner.mode else {
             return Err(DidSdkError::HostRotationNotAllowed);
         };
@@ -346,14 +365,18 @@ impl HostRuntime {
         next_chain.push(next.clone());
         verify_chain(&next_chain)?;
 
-        let paths = HostPaths::new(self.inner.host_home.clone());
+        let documents = self.inner.documents.as_ref().ok_or_else(|| {
+            DidSdkError::HostStateInvalid("Host runtime has no HostState document store".into())
+        })?;
         let state = HostState {
-            version: HOST_STATE_VERSION,
+            schema: HOST_STATE_SCHEMA.into(),
             host_id: self.inner.host_id.clone(),
             host_root_scheme: HOST_ROOT_SCHEME,
             host_key_bindings: next_chain.clone(),
+            host_instance_id: self.inner.host_instance_id.clone(),
         };
-        persist_state(&paths, &state)?;
+        // Persist the new HostState document before switching the in-memory current HostDID.
+        persist_state(documents, &state).await?;
 
         let mut identity = self
             .inner
@@ -372,11 +395,6 @@ impl HostRuntime {
     /// exits. Session transport is part of the host process boundary and must be protected by the
     /// host supervisor; the session payload contains a HostDID private seed, never HostSeed.
     pub fn issue_child_session(&self) -> Result<HostChildSession, DidSdkError> {
-        let _guard = self
-            .inner
-            .mutations
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (binding, seed) = {
             let identity = self
                 .inner
@@ -445,6 +463,8 @@ impl HostRuntime {
             host_id,
             host_home: canonical_home,
             host_root_hash: session.host_root_hash,
+            host_instance_id: None,
+            documents: None,
             mode: HostRuntimeMode::Child {
                 _session_lease: session_lease,
             },
@@ -452,7 +472,7 @@ impl HostRuntime {
                 host_key_bindings: vec![binding],
                 current_key_seed: session.host_did_seed,
             }),
-            mutations: StdMutex::new(()),
+            rotations: AsyncMutex::new(()),
         };
         Ok(Self {
             inner: Arc::new(inner),
@@ -586,24 +606,26 @@ impl HostChildSession {
 pub(crate) async fn initialize_main_with_components(
     paths: HostPaths,
     providers: Vec<Arc<dyn HostFingerprintProvider>>,
-    seed_store: Arc<dyn HostSeedStore>,
+    store: &DidStore,
 ) -> Result<HostRuntime, DidSdkError> {
     ensure_runtime_dir(&paths)?;
     let home_lock = acquire_home_lock(&paths)?;
     ensure_no_active_child_sessions(&paths)?;
 
-    if paths.state_file.exists() {
+    if load_host_state(store.documents()).await?.is_some() {
         return Err(DidSdkError::HostStateInvalid(
             "Host state already exists; use open, not initialize".into(),
         ));
     }
-    if seed_store.load().await?.is_some() {
+    if load_host_seed(store.keys()).await?.is_some() {
         return Err(DidSdkError::HostStateInvalid(
             "HostSeed exists without Host state; explicit rebuild is required".into(),
         ));
     }
 
-    let fingerprint = select_initial_fingerprint(&providers, &paths.home)?;
+    let selected = select_initial_fingerprint(&providers, &paths.home)?;
+    let fingerprint = selected.fingerprint;
+    let host_instance_id = selected.host_instance_id;
     let host_seed = generate_host_seed()?;
     let host_home = path_to_utf8(&paths.home, "host home")?;
     let host_root_hash = derive_host_root_hash(&host_home, &fingerprint)?;
@@ -633,14 +655,16 @@ pub(crate) async fn initialize_main_with_components(
     let chain = vec![binding];
     verify_chain(&chain)?;
     let state = HostState {
-        version: HOST_STATE_VERSION,
+        schema: HOST_STATE_SCHEMA.into(),
         host_id: host_id.clone(),
         host_root_scheme: HOST_ROOT_SCHEME,
         host_key_bindings: chain.clone(),
+        host_instance_id: host_instance_id.clone(),
     };
-    persist_state(&paths, &state)?;
-    if let Err(error) = seed_store.store(&host_seed).await {
-        let _ = std::fs::remove_file(&paths.state_file);
+    // Store the HostSeed first and persist HostState last as the initialization commit marker.
+    store_host_seed(store.keys(), &host_seed).await?;
+    if let Err(error) = persist_state(store.documents(), &state).await {
+        let _ = store.keys().delete_secret(&host_seed_key_id()).await;
         return Err(error);
     }
 
@@ -648,6 +672,8 @@ pub(crate) async fn initialize_main_with_components(
         host_id,
         host_home: paths.home,
         host_root_hash,
+        host_instance_id,
+        documents: Some(store.documents().clone()),
         mode: HostRuntimeMode::Main {
             host_seed,
             _home_lock: home_lock,
@@ -656,7 +682,7 @@ pub(crate) async fn initialize_main_with_components(
             host_key_bindings: chain,
             current_key_seed: did_seed,
         }),
-        mutations: StdMutex::new(()),
+        rotations: AsyncMutex::new(()),
     };
     Ok(HostRuntime {
         inner: Arc::new(inner),
@@ -667,26 +693,17 @@ pub(crate) async fn initialize_main_with_components(
 pub(crate) async fn open_main_with_components(
     paths: HostPaths,
     providers: Vec<Arc<dyn HostFingerprintProvider>>,
-    seed_store: Arc<dyn HostSeedStore>,
+    store: &DidStore,
 ) -> Result<HostRuntime, DidSdkError> {
     ensure_runtime_dir(&paths)?;
     let home_lock = acquire_home_lock(&paths)?;
     ensure_no_active_child_sessions(&paths)?;
 
-    let state_bytes = std::fs::read(&paths.state_file).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            DidSdkError::HostStateInvalid(
-                "Host state is missing; Host initialization requires explicit bootstrap".into(),
-            )
-        } else {
-            DidSdkError::HostStateInvalid(format!(
-                "read Host state {}: {error}",
-                paths.state_file.display()
-            ))
-        }
+    let state = load_host_state(store.documents()).await?.ok_or_else(|| {
+        DidSdkError::HostStateInvalid(
+            "Host state is missing; Host initialization requires explicit bootstrap".into(),
+        )
     })?;
-    let state: HostState = serde_json::from_slice(&state_bytes)
-        .map_err(|error| DidSdkError::HostStateInvalid(format!("parse Host state: {error}")))?;
     validate_host_state_shape(&state)?;
     verify_chain(&state.host_key_bindings)?;
     let current =
@@ -699,13 +716,38 @@ pub(crate) async fn open_main_with_components(
         ));
     }
 
-    let host_seed = seed_store.load().await?.ok_or_else(|| {
+    let provider = providers
+        .iter()
+        .find(|provider| provider.provider_id() == current.host_fingerprint_provider)
+        .ok_or_else(|| {
+            DidSdkError::HostFingerprintUnavailable(format!(
+                "recorded provider {} is not available",
+                current.host_fingerprint_provider
+            ))
+        })?;
+    if provider.requires_host_instance_id() {
+        if state.host_instance_id.is_none() {
+            return Err(DidSdkError::HostStateInvalid(
+                "container Host state is missing host_instance_id".into(),
+            ));
+        }
+    } else if state.host_instance_id.is_some() {
+        return Err(DidSdkError::HostStateInvalid(
+            "Host state has host_instance_id but the recorded provider does not use one".into(),
+        ));
+    }
+
+    let host_seed = load_host_seed(store.keys()).await?.ok_or_else(|| {
         DidSdkError::HostSeedUnavailable(
             "HostSeed is missing; Host identity cannot be reopened".into(),
         )
     })?;
-    let fingerprint =
-        resolve_selected_fingerprint(&current.host_fingerprint_provider, &providers, &paths.home)?;
+    let fingerprint = resolve_selected_fingerprint(
+        &current.host_fingerprint_provider,
+        &providers,
+        &paths.home,
+        state.host_instance_id.as_deref(),
+    )?;
     let host_home = path_to_utf8(&paths.home, "host home")?;
     let host_root_hash = derive_host_root_hash(&host_home, &fingerprint)?;
     let derived_host_id = derive_host_id(&host_root_hash);
@@ -743,6 +785,8 @@ pub(crate) async fn open_main_with_components(
         host_id: state.host_id,
         host_home: paths.home,
         host_root_hash,
+        host_instance_id: state.host_instance_id,
+        documents: Some(store.documents().clone()),
         mode: HostRuntimeMode::Main {
             host_seed,
             _home_lock: home_lock,
@@ -751,7 +795,7 @@ pub(crate) async fn open_main_with_components(
             host_key_bindings: state.host_key_bindings,
             current_key_seed,
         }),
-        mutations: StdMutex::new(()),
+        rotations: AsyncMutex::new(()),
     };
     Ok(HostRuntime {
         inner: Arc::new(inner),
@@ -759,10 +803,10 @@ pub(crate) async fn open_main_with_components(
 }
 
 fn validate_host_state_shape(state: &HostState) -> Result<(), DidSdkError> {
-    if state.version != HOST_STATE_VERSION {
+    if state.schema != HOST_STATE_SCHEMA {
         return Err(DidSdkError::HostStateInvalid(format!(
-            "unsupported Host state version: {}",
-            state.version
+            "unsupported Host state schema: {}",
+            state.schema
         )));
     }
     if state.host_root_scheme != HOST_ROOT_SCHEME {
@@ -778,7 +822,123 @@ fn validate_host_state_shape(state: &HostState) -> Result<(), DidSdkError> {
             "Host state has no HostKeyBinding chain".into(),
         ));
     }
+    if let Some(host_instance_id) = &state.host_instance_id {
+        if !is_valid_host_instance_id(host_instance_id) {
+            return Err(DidSdkError::HostStateInvalid(
+                "Host state host_instance_id must be 64 lowercase hex characters".into(),
+            ));
+        }
+    }
     Ok(())
+}
+
+/// Whether a Host is initialized for this host home and Host scope store.
+///
+/// This checks for the HostState document only and never creates a Host. Missing HostState is
+/// `false`; store/scope failures are errors.
+pub async fn host_initialized(
+    host_home: impl AsRef<Path>,
+    store: &DidStore,
+) -> Result<bool, DidSdkError> {
+    let canonical_home = canonicalize_host_home(host_home.as_ref())?;
+    validate_host_store_scope(&canonical_home, store)?;
+    store
+        .documents()
+        .read(&host_state_key())
+        .await
+        .map(|document| document.is_some())
+        .map_err(|error| {
+            DidSdkError::HostStateInvalid(format!("read Host state document: {error}"))
+        })
+}
+
+fn validate_host_store_scope(host_home: &Path, store: &DidStore) -> Result<(), DidSdkError> {
+    let expected = StoreScope::for_host_home(host_home)?;
+    match store.scope() {
+        Some(scope) if scope == &expected => Ok(()),
+        Some(scope) => Err(DidSdkError::HostStateInvalid(format!(
+            "DidStore scope {} is not the Host scope {} recomputed from {}",
+            scope.as_str(),
+            expected.as_str(),
+            host_home.display()
+        ))),
+        None => Err(DidSdkError::HostStateInvalid(
+            "Host DidStore has no owner scope; open it with StoreScope::for_host_home".into(),
+        )),
+    }
+}
+
+fn host_state_key() -> DocumentKey {
+    DocumentKey::new(HOST_STATE_DOCUMENT_KIND, HOST_STATE_DOCUMENT_ID)
+}
+
+async fn load_host_state(
+    documents: &Arc<dyn DocumentStore>,
+) -> Result<Option<HostState>, DidSdkError> {
+    let key = host_state_key();
+    let stored = documents.read(&key).await.map_err(|error| {
+        DidSdkError::HostStateInvalid(format!("read Host state document: {error}"))
+    })?;
+    let Some(stored) = stored else {
+        return Ok(None);
+    };
+    if stored.key != key {
+        return Err(DidSdkError::HostStateInvalid(
+            "Host state document key does not match its address".into(),
+        ));
+    }
+    let state: HostState = serde_json::from_slice(&stored.payload)
+        .map_err(|error| DidSdkError::HostStateInvalid(format!("parse Host state: {error}")))?;
+    Ok(Some(state))
+}
+
+async fn persist_state(
+    documents: &Arc<dyn DocumentStore>,
+    state: &HostState,
+) -> Result<(), DidSdkError> {
+    let bytes = serde_json::to_vec(state)
+        .map_err(|error| DidSdkError::HostStateInvalid(format!("serialize Host state: {error}")))?;
+    documents
+        .put(&host_state_key(), &bytes)
+        .await
+        .map_err(|error| {
+            DidSdkError::BackendUnavailable(format!("write Host state document: {error}"))
+        })
+}
+
+fn host_seed_key_id() -> KeyId {
+    KeyId::new(KeyNamespace::HostRoot, HOST_SEED_KEY_ID)
+}
+
+async fn load_host_seed(keys: &Arc<dyn KeyVault>) -> Result<Option<HostSeed>, DidSdkError> {
+    match keys.load_secret(&host_seed_key_id()).await {
+        Ok(bytes) => {
+            if bytes.len() != HOST_SEED_LEN {
+                return Err(DidSdkError::HostSeedUnavailable(format!(
+                    "HostSeed secret must be {HOST_SEED_LEN} bytes, got {}",
+                    bytes.len()
+                )));
+            }
+            let mut seed = Zeroizing::new([0u8; HOST_SEED_LEN]);
+            seed.copy_from_slice(&bytes[..]);
+            Ok(Some(seed))
+        }
+        Err(KeyVaultError::KeyNotFound(_)) => Ok(None),
+        Err(error) => Err(DidSdkError::HostSeedUnavailable(format!(
+            "load HostSeed from KeyVault: {error}"
+        ))),
+    }
+}
+
+async fn store_host_seed(
+    keys: &Arc<dyn KeyVault>,
+    host_seed: &HostSeed,
+) -> Result<(), DidSdkError> {
+    keys.store_secret(&host_seed_key_id(), &host_seed[..])
+        .await
+        .map_err(|error| {
+            DidSdkError::HostSeedUnavailable(format!("store HostSeed in KeyVault: {error}"))
+        })
 }
 
 fn acquire_home_lock(paths: &HostPaths) -> Result<FileLock, DidSdkError> {
@@ -843,17 +1003,6 @@ fn ensure_no_active_child_sessions(paths: &HostPaths) -> Result<(), DidSdkError>
         }
     }
     Ok(())
-}
-
-fn persist_state(paths: &HostPaths, state: &HostState) -> Result<(), DidSdkError> {
-    let bytes = serde_json::to_vec(state)
-        .map_err(|error| DidSdkError::HostStateInvalid(format!("serialize Host state: {error}")))?;
-    fsutil::atomic_write(&paths.state_file, &bytes).map_err(|error| {
-        DidSdkError::BackendUnavailable(format!(
-            "write Host state {}: {error}",
-            paths.state_file.display()
-        ))
-    })
 }
 
 fn ensure_runtime_dir(paths: &HostPaths) -> Result<(), DidSdkError> {
@@ -976,7 +1125,8 @@ pub(crate) mod test_support {
 
     use super::*;
     use crate::host::fingerprint::HostFingerprintProvider;
-    use crate::host::seed::MemoryHostSeedStore;
+    use crate::store::StoreConfig;
+    use secrecy::SecretString;
 
     struct FixedProvider;
 
@@ -992,11 +1142,24 @@ pub(crate) mod test_support {
 
     pub(crate) async fn initialize_test_main() -> (HostRuntime, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        let paths = HostPaths::new(std::fs::canonicalize(dir.path()).unwrap());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let password = SecretString::from("test-host-password".to_string());
+        let config = StoreConfig {
+            root: dir.path().join("store"),
+            scope: StoreScope::for_host_home(&home).unwrap(),
+        };
+        let store = DidStore::open_file_with_ports(
+            &config,
+            &password,
+            Some(Arc::new(crate::keyvault_core::MemoryKeystore::new())),
+            None,
+        )
+        .unwrap();
         let runtime = initialize_main_with_components(
-            paths,
+            HostPaths::new(std::fs::canonicalize(&home).unwrap()),
             vec![Arc::new(FixedProvider)],
-            Arc::new(MemoryHostSeedStore::new()),
+            &store,
         )
         .await
         .unwrap();
@@ -1008,8 +1171,16 @@ pub(crate) mod test_support {
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use secrecy::SecretString;
+
     use super::*;
-    use crate::host::fingerprint::HostFingerprintProvider;
+    use crate::host::fingerprint::{CONTAINER_INSTANCE_HARDWARE_PROVIDER, HostFingerprintProvider};
+    use crate::keyvault_core::MemoryKeystore;
+    use crate::store::{
+        DocumentKind, DocumentMeta, FileDocumentStore, StoreConfig, StoredDocument,
+    };
 
     struct StaticProvider {
         id: &'static str,
@@ -1036,34 +1207,80 @@ mod tests {
         HostPaths::new(std::fs::canonicalize(home).unwrap())
     }
 
-    fn seed_path(home: &Path) -> PathBuf {
-        home.join(HOST_STATE_DIR).join("test-host.seed")
+    struct StoreEnv {
+        home: PathBuf,
+        config: StoreConfig,
+        password: SecretString,
     }
 
-    fn file_seed_store(home: &Path) -> Arc<dyn HostSeedStore> {
-        Arc::new(FileHostSeedStore::new(seed_path(home)))
+    impl StoreEnv {
+        fn new(root: &Path) -> Self {
+            let home = root.join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let password = SecretString::from("host-test-password".to_string());
+            let config = StoreConfig {
+                root: root.join("store"),
+                scope: StoreScope::for_host_home(&home).unwrap(),
+            };
+            Self {
+                home,
+                config,
+                password,
+            }
+        }
+
+        fn open(&self) -> DidStore {
+            DidStore::open_file(&self.config, &self.password).unwrap()
+        }
+    }
+
+    fn state_key() -> DocumentKey {
+        DocumentKey::new(HOST_STATE_DOCUMENT_KIND, HOST_STATE_DOCUMENT_ID)
+    }
+
+    async fn read_state_json(store: &DidStore) -> serde_json::Value {
+        let stored = store.documents().read(&state_key()).await.unwrap().unwrap();
+        serde_json::from_slice(&stored.payload).unwrap()
+    }
+
+    async fn put_state_json(store: &DidStore, state: &serde_json::Value) {
+        store
+            .documents()
+            .put(&state_key(), &serde_json::to_vec(state).unwrap())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
     async fn open_requires_explicit_initialization() {
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
         let providers = vec![provider("test.first", Some("first"))];
-        let error = open_main_with_components(paths(home), providers, file_seed_store(home))
+        let error = open_main_with_components(paths(&env.home), providers, &store)
             .await
             .expect_err("open must not create a Host");
         assert!(matches!(error, DidSdkError::HostStateInvalid(_)));
+        assert!(!host_initialized(&env.home, &store).await.unwrap());
+        assert!(
+            store
+                .documents()
+                .read(&state_key())
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
     async fn initialize_open_and_sign_round_trip() {
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
         let providers = vec![provider("test.first", Some("first"))];
-        let runtime =
-            initialize_main_with_components(paths(home), providers.clone(), file_seed_store(home))
-                .await
-                .unwrap();
+        let runtime = initialize_main_with_components(paths(&env.home), providers.clone(), &store)
+            .await
+            .unwrap();
         let host_id = runtime.host_id().to_string();
         let host_did = runtime.host_did();
         assert_eq!(runtime.current_generation(), 1);
@@ -1073,9 +1290,19 @@ mod tests {
         assert!(crate::crypto::ed25519::verify(
             &public, b"hello", &signature
         ));
-        drop(runtime);
 
-        let reopened = open_main_with_components(paths(home), providers, file_seed_store(home))
+        let state = read_state_json(&store).await;
+        assert_eq!(state["schema"], HOST_STATE_SCHEMA);
+        assert_eq!(state["host_id"], host_id.as_str());
+        assert!(state["host_instance_id"].is_null());
+        assert_eq!(state["host_key_bindings"].as_array().unwrap().len(), 1);
+        assert!(host_initialized(&env.home, &store).await.unwrap());
+        drop(runtime);
+        drop(store);
+
+        let reopened_store = env.open();
+        assert!(host_initialized(&env.home, &reopened_store).await.unwrap());
+        let reopened = open_main_with_components(paths(&env.home), providers, &reopened_store)
             .await
             .unwrap();
         assert_eq!(reopened.host_id(), host_id);
@@ -1086,44 +1313,49 @@ mod tests {
     #[tokio::test]
     async fn initialize_refuses_existing_state_or_seed() {
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
         let providers = vec![provider("test.first", Some("first"))];
-        let runtime =
-            initialize_main_with_components(paths(home), providers.clone(), file_seed_store(home))
-                .await
-                .unwrap();
+        let runtime = initialize_main_with_components(paths(&env.home), providers.clone(), &store)
+            .await
+            .unwrap();
         drop(runtime);
-        let error = initialize_main_with_components(paths(home), providers, file_seed_store(home))
+        let error = initialize_main_with_components(paths(&env.home), providers, &env.open())
             .await
             .expect_err("second initialization must fail");
         assert!(matches!(error, DidSdkError::HostStateInvalid(_)));
 
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
-        let store = file_seed_store(home);
-        store.store(&Zeroizing::new([3u8; 32])).await.unwrap();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
+        store
+            .keys()
+            .store_secret(&host_seed_key_id(), &[3u8; 32])
+            .await
+            .unwrap();
         let error = initialize_main_with_components(
-            paths(home),
+            paths(&env.home),
             vec![provider("test.first", Some("first"))],
-            store,
+            &store,
         )
         .await
         .expect_err("seed without state must fail");
         assert!(matches!(error, DidSdkError::HostStateInvalid(_)));
+        assert!(!host_initialized(&env.home, &store).await.unwrap());
     }
 
     #[tokio::test]
     async fn open_uses_selected_provider_and_does_not_fall_back() {
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
         let first_selection = vec![
             provider("test.first", None),
             provider("test.second", Some("second")),
         ];
-        let runtime =
-            initialize_main_with_components(paths(home), first_selection, file_seed_store(home))
-                .await
-                .unwrap();
+        let runtime = initialize_main_with_components(paths(&env.home), first_selection, &store)
+            .await
+            .unwrap();
         assert_eq!(
             runtime.current_host_key_binding().host_fingerprint_provider,
             "test.second"
@@ -1135,7 +1367,7 @@ mod tests {
             provider("test.second", None),
             provider("test.third", Some("third")),
         ];
-        let error = open_main_with_components(paths(home), providers, file_seed_store(home))
+        let error = open_main_with_components(paths(&env.home), providers, &env.open())
             .await
             .expect_err("selected provider must not fall back");
         assert!(matches!(error, DidSdkError::HostFingerprintUnavailable(_)));
@@ -1144,14 +1376,14 @@ mod tests {
     #[tokio::test]
     async fn rotation_persists_chain_and_new_key() {
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
         let providers = vec![provider("test.first", Some("first"))];
-        let runtime =
-            initialize_main_with_components(paths(home), providers.clone(), file_seed_store(home))
-                .await
-                .unwrap();
+        let runtime = initialize_main_with_components(paths(&env.home), providers.clone(), &store)
+            .await
+            .unwrap();
         let old_did = runtime.host_did();
-        let next = runtime.rotate().unwrap();
+        let next = runtime.rotate().await.unwrap();
         assert_eq!(next.generation, 2);
         assert_ne!(next.host_did, old_did);
         assert_eq!(runtime.current_generation(), 2);
@@ -1167,9 +1399,13 @@ mod tests {
                 })
                 .unwrap()
         );
+        let state = read_state_json(&store).await;
+        assert_eq!(state["host_key_bindings"].as_array().unwrap().len(), 2);
+        assert!(state["host_instance_id"].is_null());
         drop(runtime);
+        drop(store);
 
-        let reopened = open_main_with_components(paths(home), providers, file_seed_store(home))
+        let reopened = open_main_with_components(paths(&env.home), providers, &env.open())
             .await
             .unwrap();
         assert_eq!(reopened.current_generation(), 2);
@@ -1178,14 +1414,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_rotation_does_not_switch_the_in_memory_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = StoreEnv::new(dir.path());
+        let inner_documents =
+            Arc::new(FileDocumentStore::new(dir.path().join("documents"), &env.password).unwrap());
+        let failing = Arc::new(FailingDocumentStore {
+            inner: inner_documents,
+            fail_puts: AtomicBool::new(false),
+        });
+        let credentials = Arc::new(crate::vc::FileCredentialStore::new(
+            dir.path().join("credentials"),
+            Some(env.password.clone()),
+        ));
+        let store = DidStore::from_parts_with_scope(
+            Arc::new(MemoryKeystore::new()),
+            credentials,
+            failing.clone(),
+            env.config.scope.clone(),
+        );
+        let providers = vec![provider("test.first", Some("first"))];
+        let runtime = initialize_main_with_components(paths(&env.home), providers, &store)
+            .await
+            .unwrap();
+        let before_did = runtime.host_did();
+        let before_generation = runtime.current_generation();
+        failing.fail_puts.store(true, Ordering::SeqCst);
+        let error = runtime
+            .rotate()
+            .await
+            .expect_err("document write failure must abort rotation");
+        assert!(matches!(error, DidSdkError::BackendUnavailable(_)));
+        assert_eq!(runtime.host_did(), before_did);
+        assert_eq!(runtime.current_generation(), before_generation);
+        assert_eq!(runtime.host_key_binding_chain().len(), 1);
+        assert_eq!(
+            read_state_json(&store).await["host_key_bindings"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        failing.fail_puts.store(false, Ordering::SeqCst);
+        assert_eq!(runtime.rotate().await.unwrap().generation, 2);
+    }
+
+    #[tokio::test]
     async fn sign_execution_binds_current_host_key() {
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
         let providers = vec![provider("test.first", Some("first"))];
-        let runtime =
-            initialize_main_with_components(paths(home), providers, file_seed_store(home))
-                .await
-                .unwrap();
+        let runtime = initialize_main_with_components(paths(&env.home), providers, &store)
+            .await
+            .unwrap();
         let binding = runtime.current_host_key_binding();
         let proof = runtime
             .sign_execution("credential.issue", b"payload")
@@ -1194,7 +1476,7 @@ mod tests {
         assert_eq!(proof.host_id, runtime.host_id());
         assert_eq!(proof.host_did, binding.host_did);
         assert_eq!(proof.host_key_binding_hash, binding.binding_hash());
-        let rotated = runtime.rotate().unwrap();
+        let rotated = runtime.rotate().await.unwrap();
         assert!(proof.verify(b"payload", &rotated).is_err());
         assert!(proof.verify(b"payload", &binding).is_ok());
     }
@@ -1202,19 +1484,19 @@ mod tests {
     #[tokio::test]
     async fn child_session_inherits_host_identity_and_cannot_rotate() {
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
         let providers = vec![provider("test.first", Some("first"))];
-        let main =
-            initialize_main_with_components(paths(home), providers.clone(), file_seed_store(home))
-                .await
-                .unwrap();
+        let main = initialize_main_with_components(paths(&env.home), providers, &store)
+            .await
+            .unwrap();
         let session = main.issue_child_session().unwrap();
         let child = HostRuntime::from_child_session(session).unwrap();
         assert_eq!(child.host_id(), main.host_id());
         assert_eq!(child.host_did(), main.host_did());
         assert!(!child.is_main());
         assert!(matches!(
-            child.rotate(),
+            child.rotate().await,
             Err(DidSdkError::HostRotationNotAllowed)
         ));
         let signature = child.sign_current(b"child").unwrap();
@@ -1234,12 +1516,12 @@ mod tests {
     #[tokio::test]
     async fn main_exit_waits_for_child_session_leases() {
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
         let providers = vec![provider("test.first", Some("first"))];
-        let main =
-            initialize_main_with_components(paths(home), providers.clone(), file_seed_store(home))
-                .await
-                .unwrap();
+        let main = initialize_main_with_components(paths(&env.home), providers.clone(), &store)
+            .await
+            .unwrap();
         let session = main.issue_child_session().unwrap();
         let child = HostRuntime::from_child_session(session).unwrap();
         let expected_host_id = child.host_id().to_string();
@@ -1249,13 +1531,12 @@ mod tests {
             .join(HOST_SESSIONS_DIR);
         assert!(std::fs::read_dir(&session_lease).unwrap().next().is_some());
         drop(main);
-        let error =
-            open_main_with_components(paths(home), providers.clone(), file_seed_store(home))
-                .await
-                .expect_err("a child session must block a new main");
+        let error = open_main_with_components(paths(&env.home), providers.clone(), &env.open())
+            .await
+            .expect_err("a child session must block a new main");
         assert!(matches!(error, DidSdkError::HostHomeInUse(_)));
         drop(child);
-        let reopened = open_main_with_components(paths(home), providers, file_seed_store(home))
+        let reopened = open_main_with_components(paths(&env.home), providers, &env.open())
             .await
             .unwrap();
         assert_eq!(reopened.host_id(), expected_host_id);
@@ -1264,26 +1545,248 @@ mod tests {
     #[tokio::test]
     async fn missing_seed_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
         let providers = vec![provider("test.first", Some("first"))];
-        let runtime =
-            initialize_main_with_components(paths(home), providers.clone(), file_seed_store(home))
-                .await
-                .unwrap();
+        let runtime = initialize_main_with_components(paths(&env.home), providers.clone(), &store)
+            .await
+            .unwrap();
         drop(runtime);
-        std::fs::remove_file(seed_path(home)).unwrap();
-        let error = open_main_with_components(paths(home), providers, file_seed_store(home))
+        store
+            .keys()
+            .delete_secret(&host_seed_key_id())
+            .await
+            .unwrap();
+        assert!(host_initialized(&env.home, &store).await.unwrap());
+        let error = open_main_with_components(paths(&env.home), providers, &store)
             .await
             .expect_err("missing seed must fail");
         assert!(matches!(error, DidSdkError::HostSeedUnavailable(_)));
     }
 
     #[tokio::test]
+    async fn missing_state_fails_closed_without_auto_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
+        let providers = vec![provider("test.first", Some("first"))];
+        let runtime = initialize_main_with_components(paths(&env.home), providers.clone(), &store)
+            .await
+            .unwrap();
+        drop(runtime);
+        store.documents().delete(&state_key()).await.unwrap();
+        assert!(!host_initialized(&env.home, &store).await.unwrap());
+        let error = open_main_with_components(paths(&env.home), providers, &store)
+            .await
+            .expect_err("missing Host state must fail closed");
+        assert!(matches!(error, DidSdkError::HostStateInvalid(_)));
+        assert!(
+            store
+                .documents()
+                .read(&state_key())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn tampered_state_payload_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
+        let providers = vec![provider("test.first", Some("first"))];
+        let runtime = initialize_main_with_components(paths(&env.home), providers.clone(), &store)
+            .await
+            .unwrap();
+        drop(runtime);
+        let mut state = read_state_json(&store).await;
+        state["host_root_scheme"] = serde_json::json!(2);
+        put_state_json(&store, &state).await;
+        let error = open_main_with_components(paths(&env.home), providers, &store)
+            .await
+            .expect_err("tampered state must fail closed");
+        assert!(matches!(error, DidSdkError::HostStateInvalid(_)));
+    }
+
+    #[tokio::test]
+    async fn tampered_state_ciphertext_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
+        let providers = vec![provider("test.first", Some("first"))];
+        let runtime = initialize_main_with_components(paths(&env.home), providers.clone(), &store)
+            .await
+            .unwrap();
+        drop(runtime);
+        let documents_dir = env.config.scope_dir().join("documents");
+        let document_file = std::fs::read_dir(&documents_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().and_then(|extension| extension.to_str()) == Some("doc"))
+            .expect("encrypted Host state document file");
+        let mut bytes = std::fs::read(&document_file).unwrap();
+        let last = bytes.last_mut().unwrap();
+        *last ^= 0x01;
+        std::fs::write(&document_file, &bytes).unwrap();
+        let error = open_main_with_components(paths(&env.home), providers, &env.open())
+            .await
+            .expect_err("tampered ciphertext must fail closed");
+        assert!(matches!(error, DidSdkError::HostStateInvalid(_)));
+    }
+
+    #[tokio::test]
+    async fn host_home_runtime_directory_contains_only_lock_and_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
+        let providers = vec![provider("test.first", Some("first"))];
+        let runtime = initialize_main_with_components(paths(&env.home), providers, &store)
+            .await
+            .unwrap();
+        let session = runtime.issue_child_session().unwrap();
+        let child = HostRuntime::from_child_session(session).unwrap();
+        let mut runtime_entries: Vec<String> = std::fs::read_dir(env.home.join(HOST_STATE_DIR))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        runtime_entries.sort();
+        assert_eq!(runtime_entries, vec!["home.lock", "sessions"]);
+        assert!(
+            std::fs::read_dir(env.home.join(HOST_STATE_DIR).join(HOST_SESSIONS_DIR))
+                .unwrap()
+                .next()
+                .is_some()
+        );
+        assert!(
+            !env.home
+                .join(HOST_STATE_DIR)
+                .join("host-state.json")
+                .exists()
+        );
+        assert!(!env.home.join(HOST_STATE_DIR).join("host.seed").exists());
+        assert!(
+            !env.home
+                .join(HOST_STATE_DIR)
+                .join("host-instance-id")
+                .exists()
+        );
+        let mut home_entries: Vec<String> = std::fs::read_dir(&env.home)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        home_entries.sort();
+        assert_eq!(home_entries, vec![HOST_STATE_DIR]);
+        drop(child);
+
+        let listed = store
+            .documents()
+            .list(&DocumentKind::new(HOST_STATE_DOCUMENT_KIND).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].key, state_key());
+    }
+
+    #[tokio::test]
+    async fn host_scope_is_recomputed_and_enforced() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
+        assert_eq!(store.scope(), Some(&env.config.scope));
+        let providers = vec![provider("test.first", Some("first"))];
+        let runtime = initialize_main_with_components(paths(&env.home), providers.clone(), &store)
+            .await
+            .unwrap();
+        drop(runtime);
+
+        let wrong_config = StoreConfig {
+            root: env.config.root.clone(),
+            scope: StoreScope::default_client(),
+        };
+        let wrong_store = DidStore::open_file(&wrong_config, &env.password).unwrap();
+        let error = open_main_with_components(paths(&env.home), providers, &wrong_store)
+            .await
+            .expect_err("a non-Host store scope must be rejected");
+        assert!(matches!(error, DidSdkError::HostStateInvalid(_)));
+        assert!(host_initialized(&env.home, &wrong_store).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn container_instance_id_is_generated_in_host_state_and_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
+        let providers = vec![crate::host::fingerprint::test_container_provider(vec![
+            provider("test.hardware", Some("hardware-a")),
+        ])];
+        let runtime = initialize_main_with_components(paths(&env.home), providers.clone(), &store)
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime.current_host_key_binding().host_fingerprint_provider,
+            CONTAINER_INSTANCE_HARDWARE_PROVIDER
+        );
+        let state = read_state_json(&store).await;
+        let instance_id = state["host_instance_id"].as_str().unwrap().to_string();
+        assert!(is_valid_host_instance_id(&instance_id));
+        assert_eq!(instance_id.len(), 64);
+        assert!(
+            !env.home
+                .join(HOST_STATE_DIR)
+                .join("host-instance-id")
+                .exists()
+        );
+        let host_id = runtime.host_id().to_string();
+        let host_did = runtime.host_did();
+        drop(runtime);
+        drop(store);
+
+        let reopened_store = env.open();
+        let reopened =
+            open_main_with_components(paths(&env.home), providers.clone(), &reopened_store)
+                .await
+                .unwrap();
+        assert_eq!(reopened.host_id(), host_id);
+        assert_eq!(reopened.host_did(), host_did);
+        assert_eq!(
+            read_state_json(&reopened_store).await["host_instance_id"],
+            instance_id.as_str()
+        );
+        let rotated = reopened.rotate().await.unwrap();
+        assert_eq!(rotated.generation, 2);
+        assert_eq!(
+            read_state_json(&reopened_store).await["host_instance_id"],
+            instance_id.as_str()
+        );
+        drop(reopened);
+        drop(reopened_store);
+
+        let store = env.open();
+        let mut missing = read_state_json(&store).await;
+        missing["host_instance_id"] = serde_json::Value::Null;
+        put_state_json(&store, &missing).await;
+        let error = open_main_with_components(paths(&env.home), providers.clone(), &store)
+            .await
+            .expect_err("missing container instance id must fail closed");
+        assert!(matches!(error, DidSdkError::HostStateInvalid(_)));
+
+        let mut invalid = missing.clone();
+        invalid["host_instance_id"] = serde_json::json!("not-64-hex");
+        put_state_json(&store, &invalid).await;
+        let error = open_main_with_components(paths(&env.home), providers, &store)
+            .await
+            .expect_err("invalid container instance id must fail closed");
+        assert!(matches!(error, DidSdkError::HostStateInvalid(_)));
+    }
+
+    #[tokio::test]
     async fn child_session_round_trips_and_rejects_tampering() {
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
+        let env = StoreEnv::new(dir.path());
+        let store = env.open();
         let providers = vec![provider("test.first", Some("first"))];
-        let main = initialize_main_with_components(paths(home), providers, file_seed_store(home))
+        let main = initialize_main_with_components(paths(&env.home), providers, &store)
             .await
             .unwrap();
         let session = main.issue_child_session().unwrap();
@@ -1299,5 +1802,65 @@ mod tests {
         let tampered_bytes = serde_json::to_vec(&tampered).unwrap();
         let tampered = HostChildSession::from_bytes(&tampered_bytes).unwrap();
         assert!(HostRuntime::from_child_session(tampered).is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_aimail_host_files_are_not_read_or_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = StoreEnv::new(dir.path());
+        let legacy = env.home.join(".aimail-host");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("host-state.json"), b"{}").unwrap();
+        std::fs::write(legacy.join("host.seed"), [7u8; 32]).unwrap();
+        std::fs::write(legacy.join("host-instance-id"), "not-used").unwrap();
+
+        let store = env.open();
+        let providers = vec![provider("test.first", Some("first"))];
+        assert!(!host_initialized(&env.home, &store).await.unwrap());
+        let runtime = initialize_main_with_components(paths(&env.home), providers.clone(), &store)
+            .await
+            .unwrap();
+        assert!(host_initialized(&env.home, &store).await.unwrap());
+        assert_eq!(
+            std::fs::read(legacy.join("host-state.json")).unwrap(),
+            b"{}"
+        );
+        assert_eq!(std::fs::read(legacy.join("host.seed")).unwrap(), [7u8; 32]);
+        drop(runtime);
+
+        store.documents().delete(&state_key()).await.unwrap();
+        let error = open_main_with_components(paths(&env.home), providers, &store)
+            .await
+            .expect_err("legacy Host files must not satisfy store-backed open");
+        assert!(matches!(error, DidSdkError::HostStateInvalid(_)));
+    }
+
+    struct FailingDocumentStore {
+        inner: Arc<dyn DocumentStore>,
+        fail_puts: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl DocumentStore for FailingDocumentStore {
+        async fn read(&self, key: &DocumentKey) -> Result<Option<StoredDocument>, DidSdkError> {
+            self.inner.read(key).await
+        }
+
+        async fn put(&self, key: &DocumentKey, bytes: &[u8]) -> Result<(), DidSdkError> {
+            if self.fail_puts.load(Ordering::SeqCst) {
+                return Err(DidSdkError::BackendUnavailable(
+                    "injected document write failure".into(),
+                ));
+            }
+            self.inner.put(key, bytes).await
+        }
+
+        async fn delete(&self, key: &DocumentKey) -> Result<(), DidSdkError> {
+            self.inner.delete(key).await
+        }
+
+        async fn list(&self, kind: &DocumentKind) -> Result<Vec<DocumentMeta>, DidSdkError> {
+            self.inner.list(kind).await
+        }
     }
 }

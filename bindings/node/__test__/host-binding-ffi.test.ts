@@ -11,7 +11,7 @@ const AUTHORITY_DID = "did:key:z6MkehRgf7yJbgaGfYsdoAsKdBPE3dj2CYhowQdcjqSJgvVd"
 const OTHER_DID = "did:key:z6MkTestOtherAuthority";
 
 function newHost(prefix: string): Promise<HostRuntime> {
-  return HostRuntime.initializeMain(mkdtempSync(join(tmpdir(), prefix)));
+  return HostRuntime.initializeMain(mkdtempSync(join(tmpdir(), prefix)), { storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-host-store-")), password: "did-sdk-host-store-password" });
 }
 
 function bindingClaims(authority: HostRuntime, bound: HostRuntime) {

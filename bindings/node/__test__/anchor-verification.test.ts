@@ -103,7 +103,8 @@ describe("anchor verification helpers", () => {
 
   test("verifies an EmailBinding hosted-anchor claim", async () => {
     const host = await HostRuntime.initializeMain(
-      mkdtempSync(join(tmpdir(), "did-sdk-anchor-"))
+      mkdtempSync(join(tmpdir(), "did-sdk-anchor-")),
+      { storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-host-store-")), password: "did-sdk-host-store-password" }
     );
     const issuerHost = host.hostRef();
     const claims = {

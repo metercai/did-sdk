@@ -14,7 +14,7 @@ function seedSigner(inputHex: string): string {
 }
 
 async function newHost(prefix: string): Promise<HostRuntime> {
-  return HostRuntime.initializeMain(mkdtempSync(join(tmpdir(), prefix)));
+  return HostRuntime.initializeMain(mkdtempSync(join(tmpdir(), prefix)), { storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-host-store-")), password: "did-sdk-host-store-password" });
 }
 
 async function bindingFixture() {

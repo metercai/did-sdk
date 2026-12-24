@@ -17,10 +17,14 @@ def signer(signing_input: bytes) -> bytes:
 
 async def binding_fixture():
     authority = await HostRuntime.initialize_main(
-        tempfile.mkdtemp(prefix="did-sdk-actor-authority-")
+        tempfile.mkdtemp(prefix="did-sdk-actor-authority-"),
+        store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
+        password="did-sdk-host-store-password",
     )
     bound = await HostRuntime.initialize_main(
-        tempfile.mkdtemp(prefix="did-sdk-actor-bound-")
+        tempfile.mkdtemp(prefix="did-sdk-actor-bound-"),
+        store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
+        password="did-sdk-host-store-password",
     )
     bound_ref = bound.host_ref()
     claims = {

@@ -21,6 +21,7 @@ type Entry = (KeyNamespace, KeyAlgorithm, Keypair);
 #[derive(Default)]
 pub struct MemoryKeystore {
     keys: RwLock<HashMap<KeyId, Entry>>,
+    secrets: RwLock<HashMap<KeyId, Zeroizing<Vec<u8>>>>,
 }
 
 impl MemoryKeystore {
@@ -62,6 +63,9 @@ impl KeyVault for MemoryKeystore {
         namespace: KeyNamespace,
         algorithm: KeyAlgorithm,
     ) -> Result<KeyId, KeyVaultError> {
+        if namespace.is_secret() {
+            return Err(KeyVaultError::Unsupported);
+        }
         if namespace.allowed_algorithm() != algorithm {
             return Err(KeyVaultError::AlgorithmMismatch {
                 key: namespace.prefix().to_string(),
@@ -254,6 +258,57 @@ impl KeyVault for MemoryKeystore {
         };
         let seed = signing_key.to_bytes();
         derive_ed25519_secret(seed, context, length)
+    }
+
+    async fn store_secret(&self, key_id: &KeyId, secret: &[u8]) -> Result<(), KeyVaultError> {
+        let namespace = key_id.namespace().ok_or_else(|| {
+            KeyVaultError::InvalidKeyFormat(format!("missing namespace prefix: {}", key_id.0))
+        })?;
+        if !namespace.is_secret() {
+            return Err(KeyVaultError::InvalidKeyFormat(format!(
+                "namespace {namespace:?} does not store secrets"
+            )));
+        }
+        if self.keys.read().await.contains_key(key_id)
+            || self.secrets.read().await.contains_key(key_id)
+        {
+            return Err(KeyVaultError::KeyAlreadyExists(key_id.0.clone()));
+        }
+        self.secrets
+            .write()
+            .await
+            .insert(key_id.clone(), Zeroizing::new(secret.to_vec()));
+        Ok(())
+    }
+
+    async fn load_secret(&self, key_id: &KeyId) -> Result<Zeroizing<Vec<u8>>, KeyVaultError> {
+        let namespace = key_id.namespace().ok_or_else(|| {
+            KeyVaultError::InvalidKeyFormat(format!("missing namespace prefix: {}", key_id.0))
+        })?;
+        if !namespace.is_secret() {
+            return Err(KeyVaultError::InvalidKeyFormat(format!(
+                "namespace {namespace:?} does not store secrets"
+            )));
+        }
+        self.secrets
+            .read()
+            .await
+            .get(key_id)
+            .cloned()
+            .ok_or_else(|| KeyVaultError::KeyNotFound(key_id.0.clone()))
+    }
+
+    async fn delete_secret(&self, key_id: &KeyId) -> Result<(), KeyVaultError> {
+        let namespace = key_id.namespace().ok_or_else(|| {
+            KeyVaultError::InvalidKeyFormat(format!("missing namespace prefix: {}", key_id.0))
+        })?;
+        if !namespace.is_secret() {
+            return Err(KeyVaultError::InvalidKeyFormat(format!(
+                "namespace {namespace:?} does not store secrets"
+            )));
+        }
+        self.secrets.write().await.remove(key_id);
+        Ok(())
     }
 }
 

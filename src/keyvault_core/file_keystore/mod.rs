@@ -34,7 +34,7 @@ pub mod index;
 pub mod password;
 
 use format::SALT_LEN;
-use index::{KeyEntry, KeyIndex};
+use index::{KeyEntry, KeyIndex, SecretEntry};
 
 const ARGON2_M_COST: u32 = 65536;
 const ARGON2_T_COST: u32 = 3;
@@ -193,6 +193,7 @@ impl FileKeystore {
             KeyNamespace::ServiceDid,
             KeyNamespace::IssuerDid,
             KeyNamespace::Attestation,
+            KeyNamespace::HostRoot,
         ] {
             std::fs::create_dir_all(path.join(namespace.dir_name()))?;
         }
@@ -597,6 +598,9 @@ impl KeyVault for FileKeystore {
         namespace: KeyNamespace,
         algorithm: KeyAlgorithm,
     ) -> Result<KeyId, KeyVaultError> {
+        if namespace.is_secret() {
+            return Err(KeyVaultError::Unsupported);
+        }
         if namespace.allowed_algorithm() != algorithm {
             return Err(KeyVaultError::AlgorithmMismatch {
                 key: namespace.prefix().to_string(),
@@ -899,6 +903,151 @@ impl KeyVault for FileKeystore {
         hkdf.expand(context, &mut out)
             .map_err(|error| KeyVaultError::DerivationFailed(error.to_string()))?;
         Ok(DerivedSecret::new(out))
+    }
+
+    async fn store_secret(&self, key_id: &KeyId, secret: &[u8]) -> Result<(), KeyVaultError> {
+        let namespace = key_id.namespace().ok_or_else(|| {
+            KeyVaultError::InvalidKeyFormat(format!("missing namespace prefix: {}", key_id.0))
+        })?;
+        if !namespace.is_secret() {
+            return Err(KeyVaultError::InvalidKeyFormat(format!(
+                "namespace {namespace:?} does not store secrets"
+            )));
+        }
+        let local_id = key_id.local_id().ok_or_else(|| {
+            KeyVaultError::InvalidKeyFormat(format!("missing namespace prefix: {}", key_id.0))
+        })?;
+        index::validate_local_id(namespace, local_id)?;
+        let file_name = Self::file_name(key_id);
+        let base = self.path.clone();
+        let password = self.password.clone();
+        let cache = Arc::clone(&self.index_cache);
+        let save_key_id = key_id.0.clone();
+        let secret = Zeroizing::new(secret.to_vec());
+        Self::run_blocking(move || -> Result<(), KeyVaultError> {
+            let file_bytes = Self::encrypt_plaintext_with_password(
+                &password,
+                namespace,
+                KeyAlgorithm::Ed25519,
+                &secret[..],
+            )?;
+            let key_file = base.join(namespace.dir_name()).join(&file_name);
+            let index_path = base.join("index.json");
+            let _lock = acquire_lock(&base.join(".index.lock"), LockMode::Exclusive)?;
+            let mut disk_index = index::load(&index_path)?;
+            if disk_index.find(&save_key_id).is_some()
+                || disk_index.find_secret(&save_key_id).is_some()
+            {
+                return Err(KeyVaultError::KeyAlreadyExists(save_key_id));
+            }
+            atomic_write(&key_file, &file_bytes)?;
+            disk_index.upsert_secret(SecretEntry {
+                key_id: save_key_id,
+                namespace,
+                file: file_name,
+                created_at: now_unix(),
+            });
+            if let Err(error) = index::save(&index_path, &disk_index) {
+                let _ = std::fs::remove_file(&key_file);
+                return Err(error);
+            }
+            match index_stamp(&index_path) {
+                Ok(stamp) => {
+                    cache.store(stamp, disk_index);
+                }
+                Err(_) => cache.clear(),
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn load_secret(&self, key_id: &KeyId) -> Result<Zeroizing<Vec<u8>>, KeyVaultError> {
+        let namespace = key_id.namespace().ok_or_else(|| {
+            KeyVaultError::InvalidKeyFormat(format!("missing namespace prefix: {}", key_id.0))
+        })?;
+        if !namespace.is_secret() {
+            return Err(KeyVaultError::InvalidKeyFormat(format!(
+                "namespace {namespace:?} does not store secrets"
+            )));
+        }
+        let base = self.path.clone();
+        let password = self.password.clone();
+        let load_key_id = key_id.0.clone();
+        Self::run_blocking(move || -> Result<Zeroizing<Vec<u8>>, KeyVaultError> {
+            let index_path = base.join("index.json");
+            let entry = {
+                let _lock = acquire_lock(&base.join(".index.lock"), LockMode::Shared)?;
+                let index = index::load(&index_path)?;
+                index
+                    .find_secret(&load_key_id)
+                    .cloned()
+                    .ok_or_else(|| KeyVaultError::KeyNotFound(load_key_id.clone()))?
+            };
+            if entry.namespace != namespace {
+                return Err(KeyVaultError::NamespaceViolation {
+                    key: load_key_id.clone(),
+                    actual: entry.namespace,
+                    expected: namespace,
+                });
+            }
+            let raw = std::fs::read(base.join(entry.namespace.dir_name()).join(&entry.file))?;
+            let decoded = format::decode(&raw)?;
+            if decoded.namespace != entry.namespace {
+                return Err(KeyVaultError::InvalidKeyFormat(
+                    "secret file namespace does not match index".into(),
+                ));
+            }
+            let plaintext = Self::decrypt_plaintext_with_password(&password, &decoded)?;
+            Ok(Zeroizing::new(plaintext))
+        })
+        .await
+    }
+
+    async fn delete_secret(&self, key_id: &KeyId) -> Result<(), KeyVaultError> {
+        let namespace = key_id.namespace().ok_or_else(|| {
+            KeyVaultError::InvalidKeyFormat(format!("missing namespace prefix: {}", key_id.0))
+        })?;
+        if !namespace.is_secret() {
+            return Err(KeyVaultError::InvalidKeyFormat(format!(
+                "namespace {namespace:?} does not store secrets"
+            )));
+        }
+        let base = self.path.clone();
+        let cache = Arc::clone(&self.index_cache);
+        let delete_key_id = key_id.0.clone();
+        Self::run_blocking(move || -> Result<(), KeyVaultError> {
+            let index_path = base.join("index.json");
+            let _lock = acquire_lock(&base.join(".index.lock"), LockMode::Exclusive)?;
+            let mut disk_index = index::load(&index_path)?;
+            if let Some(entry) = disk_index.find_secret(&delete_key_id).cloned() {
+                let key_file = base.join(entry.namespace.dir_name()).join(&entry.file);
+                disk_index.remove_secret(&delete_key_id);
+                index::save(&index_path, &disk_index)?;
+                match std::fs::remove_file(&key_file) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        let mut rollback = disk_index;
+                        rollback.upsert_secret(entry);
+                        if let Err(rollback_error) = index::save(&index_path, &rollback) {
+                            return Err(KeyVaultError::IoError(format!(
+                                "failed to remove secret file: {error}; failed to restore index: {rollback_error}"
+                            )));
+                        }
+                        return Err(KeyVaultError::IoError(error.to_string()));
+                    }
+                }
+            }
+            match index_stamp(&index_path) {
+                Ok(stamp) => {
+                    cache.store(stamp, disk_index);
+                }
+                Err(_) => cache.clear(),
+            }
+            Ok(())
+        })
+        .await
     }
 }
 

@@ -24,7 +24,8 @@ function newSdk(): DidSdk {
 
 function newIssuer(): Promise<HostRuntime> {
   return HostRuntime.initializeMain(
-    mkdtempSync(join(tmpdir(), "did-sdk-email-issuer-host-"))
+    mkdtempSync(join(tmpdir(), "did-sdk-email-issuer-host-")),
+    { storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-host-store-")), password: "did-sdk-host-store-password" }
   );
 }
 

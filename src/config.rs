@@ -65,6 +65,25 @@ impl DidSdkConfig {
             scope: self.store_scope.clone(),
         }
     }
+
+    /// Open the unified store described by this configuration.
+    ///
+    /// This uses the configured password source and KeyVault scheme. The caller may override
+    /// `store_scope` first (for example with `StoreScope::for_host_home`) to open a Host store.
+    pub fn open_store(&self) -> Result<crate::DidStore, DidSdkError> {
+        let password = target_password(self)?;
+        let keys: Option<Arc<dyn crate::keyvault_core::KeyVault>> =
+            match self.key_vault_scheme.as_str() {
+                "file-keystore" => None,
+                "memory-keystore" => Some(Arc::new(crate::keyvault_core::MemoryKeystore::new())),
+                other => {
+                    return Err(DidSdkError::Unsupported(format!(
+                        "key_vault_scheme = {other}"
+                    )));
+                }
+            };
+        crate::DidStore::open_file_with_ports(&self.store_config(), &password, keys, None)
+    }
 }
 
 impl Default for DidSdkConfig {

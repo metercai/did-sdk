@@ -50,7 +50,9 @@ def signer(signing_input: bytes) -> bytes:
 def test_authority_host_issues_and_verifies_service_identity_binding():
     async def run():
         authority = await HostRuntime.initialize_main(
-            tempfile.mkdtemp(prefix="did-sdk-authority-host-")
+            tempfile.mkdtemp(prefix="did-sdk-authority-host-"),
+            store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
+            password="did-sdk-host-store-password",
         )
         claims = sib_claims(authority)
         binding = await authority.issue_service_identity_binding(
@@ -81,7 +83,9 @@ def test_authority_host_issues_and_verifies_service_identity_binding():
 def test_authority_host_issues_and_verifies_authority_delegation():
     async def run():
         authority = await HostRuntime.initialize_main(
-            tempfile.mkdtemp(prefix="did-sdk-authority-host-")
+            tempfile.mkdtemp(prefix="did-sdk-authority-host-"),
+            store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
+            password="did-sdk-host-store-password",
         )
         claims = ad_claims(authority)
         binding = await authority.issue_authority_delegation(

@@ -34,10 +34,14 @@ def binding_claims(authority: HostRuntime, bound: HostRuntime) -> dict:
 def test_authority_host_issues_and_verifies_principal_host_binding():
     async def run():
         authority = await HostRuntime.initialize_main(
-            tempfile.mkdtemp(prefix="did-sdk-authority-host-")
+            tempfile.mkdtemp(prefix="did-sdk-authority-host-"),
+            store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
+            password="did-sdk-host-store-password",
         )
         bound = await HostRuntime.initialize_main(
-            tempfile.mkdtemp(prefix="did-sdk-bound-host-")
+            tempfile.mkdtemp(prefix="did-sdk-bound-host-"),
+            store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
+            password="did-sdk-host-store-password",
         )
         claims = binding_claims(authority, bound)
         acceptance = bound.accept_principal_host_binding(claims)
@@ -70,10 +74,14 @@ def test_authority_host_issues_and_verifies_principal_host_binding():
 def test_authority_signer_accepts_hex_and_rejects_wrong_length():
     async def run():
         authority = await HostRuntime.initialize_main(
-            tempfile.mkdtemp(prefix="did-sdk-authority-host-")
+            tempfile.mkdtemp(prefix="did-sdk-authority-host-"),
+            store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
+            password="did-sdk-host-store-password",
         )
         bound = await HostRuntime.initialize_main(
-            tempfile.mkdtemp(prefix="did-sdk-bound-host-")
+            tempfile.mkdtemp(prefix="did-sdk-bound-host-"),
+            store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
+            password="did-sdk-host-store-password",
         )
         claims = binding_claims(authority, bound)
         acceptance = bound.accept_principal_host_binding(claims)

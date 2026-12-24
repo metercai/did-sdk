@@ -97,7 +97,9 @@ def test_trust_anchor_store_verifies_by_source_and_supports_removals():
 def test_verify_hosted_anchor_claim_checks_profile_host_evidence():
     async def run():
         host = await HostRuntime.initialize_main(
-            tempfile.mkdtemp(prefix="did-sdk-anchor-")
+            tempfile.mkdtemp(prefix="did-sdk-anchor-"),
+            store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
+            password="did-sdk-host-store-password",
         )
         issuer_host = host.host_ref()
         claims = {

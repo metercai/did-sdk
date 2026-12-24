@@ -25,7 +25,9 @@ def test_issuer_host_issues_and_verifies_email_binding_vc():
         )
         sdk.set_request_handler(lambda event: True)
         issuer = await HostRuntime.initialize_main(
-            tempfile.mkdtemp(prefix="did-sdk-email-issuer-host-")
+            tempfile.mkdtemp(prefix="did-sdk-email-issuer-host-"),
+            store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
+            password="did-sdk-host-store-password",
         )
         request = {
             "holder_did": HOLDER_DID,
@@ -60,7 +62,9 @@ def test_email_binding_vc_requires_confirmation_and_valid_signature():
             store_root=tempfile.mkdtemp(prefix="did-sdk-email-vc-"),
         )
         issuer = await HostRuntime.initialize_main(
-            tempfile.mkdtemp(prefix="did-sdk-email-issuer-host-")
+            tempfile.mkdtemp(prefix="did-sdk-email-issuer-host-"),
+            store_root=tempfile.mkdtemp(prefix="did-sdk-host-store-"),
+            password="did-sdk-host-store-password",
         )
         request = {
             "holder_did": HOLDER_DID,

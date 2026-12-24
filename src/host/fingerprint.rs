@@ -5,9 +5,7 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use super::runtime::HOST_STATE_DIR;
 use crate::DidSdkError;
-use crate::keyvault_core::fsutil;
 
 /// macOS IOPlatformUUID provider.
 pub const DARWIN_IOKIT_PROVIDER: &str = "darwin.iokit.io-platform-uuid";
@@ -30,7 +28,6 @@ pub const CONTAINER_INSTANCE_HARDWARE_PROVIDER: &str = "container.instance-id-ho
 /// host DMI/device-tree directly. It must be mounted read-only by the host/container runtime.
 pub const CONTAINER_HOST_HARDWARE_FILE: &str = "/run/aimail-host/hardware-fingerprint";
 
-const CONTAINER_INSTANCE_ID_FILE: &str = "host-instance-id";
 const CONTAINER_HOST_HARDWARE_FILE_PROVIDER: &str = "container.host-hardware-fingerprint";
 
 /// A selected Host fingerprint and the provider that produced it.
@@ -59,6 +56,23 @@ pub trait HostFingerprintProvider: Send + Sync {
     /// Providers that do not need host-home state use their normal `read` implementation.
     fn read_for_host(&self, _host_home: &Path) -> Result<String, DidSdkError> {
         self.read()
+    }
+
+    /// Whether this provider requires the `host_instance_id` stored in HostState.
+    fn requires_host_instance_id(&self) -> bool {
+        false
+    }
+
+    /// Read the provider value using the HostState `host_instance_id`, when present.
+    ///
+    /// Providers that don't require an instance id ignore it and use `read_for_host`.
+    fn read_for_host_with_instance_id(
+        &self,
+        host_home: &Path,
+        host_instance_id: Option<&str>,
+    ) -> Result<String, DidSdkError> {
+        let _ = host_instance_id;
+        self.read_for_host(host_home)
     }
 
     /// Prepare provider state for an explicit first Host initialization.
@@ -177,11 +191,39 @@ fn is_containerized() -> bool {
     false
 }
 
+/// The initial fingerprint and any HostState instance id it requires.
+pub(crate) struct SelectedHostFingerprint {
+    pub(crate) fingerprint: HostFingerprint,
+    pub(crate) host_instance_id: Option<String>,
+}
+
+/// Whether a HostState `host_instance_id` has the canonical 64 lowercase hex shape.
+pub(crate) fn is_valid_host_instance_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn generate_host_instance_id() -> Result<String, DidSdkError> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|error| {
+        DidSdkError::HostFingerprintUnavailable(format!(
+            "generate container Host instance ID: {error}"
+        ))
+    })?;
+    Ok(hex::encode(bytes))
+}
+
 /// Select the first valid provider for a new Host.
+///
+/// A provider that requires a HostState instance id gets a fresh 64 lowercase hex id, which the
+/// caller stores in the HostState document. The id is not persisted here; failed candidates are
+/// discarded.
 pub(crate) fn select_initial_fingerprint(
     providers: &[Arc<dyn HostFingerprintProvider>],
     host_home: &Path,
-) -> Result<HostFingerprint, DidSdkError> {
+) -> Result<SelectedHostFingerprint, DidSdkError> {
     if providers.is_empty() {
         return Err(DidSdkError::HostFingerprintUnavailable(
             "no Host fingerprint providers are configured for this platform".into(),
@@ -192,9 +234,19 @@ pub(crate) fn select_initial_fingerprint(
         if provider.prepare_for_initialize(host_home).is_err() {
             continue;
         }
-        if let Ok(raw) = provider.read_for_host(host_home) {
+        let host_instance_id = if provider.requires_host_instance_id() {
+            Some(generate_host_instance_id()?)
+        } else {
+            None
+        };
+        if let Ok(raw) =
+            provider.read_for_host_with_instance_id(host_home, host_instance_id.as_deref())
+        {
             if let Ok(fingerprint) = HostFingerprint::from_provider_value(provider_id, &raw) {
-                return Ok(fingerprint);
+                return Ok(SelectedHostFingerprint {
+                    fingerprint,
+                    host_instance_id,
+                });
             }
         }
     }
@@ -211,6 +263,7 @@ pub(crate) fn resolve_selected_fingerprint(
     provider_id: &str,
     providers: &[Arc<dyn HostFingerprintProvider>],
     host_home: &Path,
+    host_instance_id: Option<&str>,
 ) -> Result<HostFingerprint, DidSdkError> {
     let provider = providers
         .iter()
@@ -220,11 +273,13 @@ pub(crate) fn resolve_selected_fingerprint(
                 "recorded provider {provider_id} is not available"
             ))
         })?;
-    let raw = provider.read_for_host(host_home).map_err(|error| {
-        DidSdkError::HostFingerprintUnavailable(format!(
-            "recorded provider {provider_id} failed: {error}"
-        ))
-    })?;
+    let raw = provider
+        .read_for_host_with_instance_id(host_home, host_instance_id)
+        .map_err(|error| {
+            DidSdkError::HostFingerprintUnavailable(format!(
+                "recorded provider {provider_id} failed: {error}"
+            ))
+        })?;
     HostFingerprint::from_provider_value(provider_id, &raw).map_err(|error| {
         DidSdkError::HostFingerprintUnavailable(format!(
             "recorded provider {provider_id} returned an invalid value: {error}"
@@ -276,29 +331,31 @@ impl HostFingerprintProvider for ContainerInstanceHardwareProvider {
         ))
     }
 
-    fn prepare_for_initialize(&self, host_home: &Path) -> Result<(), DidSdkError> {
-        let path = container_instance_id_path(host_home);
-        if path.exists() {
-            read_container_instance_id(host_home)?;
-            return Ok(());
-        }
-        let mut bytes = [0u8; 32];
-        getrandom::fill(&mut bytes).map_err(|error| {
-            DidSdkError::HostFingerprintUnavailable(format!(
-                "generate container Host instance ID: {error}"
-            ))
-        })?;
-        fsutil::atomic_write(&path, hex::encode(bytes).as_bytes()).map_err(|error| {
-            DidSdkError::HostFingerprintUnavailable(format!(
-                "write container Host instance ID {}: {error}",
-                path.display()
-            ))
-        })?;
-        Ok(())
+    fn requires_host_instance_id(&self) -> bool {
+        true
     }
 
-    fn read_for_host(&self, host_home: &Path) -> Result<String, DidSdkError> {
-        let instance_id = read_container_instance_id(host_home)?;
+    fn read_for_host(&self, _host_home: &Path) -> Result<String, DidSdkError> {
+        Err(DidSdkError::HostFingerprintUnavailable(
+            "container Host fingerprint requires the host_instance_id from HostState".into(),
+        ))
+    }
+
+    fn read_for_host_with_instance_id(
+        &self,
+        host_home: &Path,
+        host_instance_id: Option<&str>,
+    ) -> Result<String, DidSdkError> {
+        let instance_id = host_instance_id.ok_or_else(|| {
+            DidSdkError::HostFingerprintUnavailable(
+                "container Host state is missing host_instance_id".into(),
+            )
+        })?;
+        if !is_valid_host_instance_id(instance_id) {
+            return Err(DidSdkError::HostFingerprintUnavailable(
+                "container Host host_instance_id must be 64 lowercase hex characters".into(),
+            ));
+        }
         let hardware = match &self.host_hardware_file {
             Some(path) => match read_optional_host_hardware_file(path)? {
                 Some(fingerprint) => fingerprint,
@@ -306,32 +363,8 @@ impl HostFingerprintProvider for ContainerInstanceHardwareProvider {
             },
             None => select_hardware_fingerprint(&self.hardware_providers, host_home)?,
         };
-        Ok(combine_container_fingerprint(&instance_id, &hardware))
+        Ok(combine_container_fingerprint(instance_id, &hardware))
     }
-}
-
-fn container_instance_id_path(host_home: &Path) -> PathBuf {
-    host_home
-        .join(HOST_STATE_DIR)
-        .join(CONTAINER_INSTANCE_ID_FILE)
-}
-
-fn read_container_instance_id(host_home: &Path) -> Result<String, DidSdkError> {
-    let path = container_instance_id_path(host_home);
-    let raw = std::fs::read_to_string(&path).map_err(|error| {
-        DidSdkError::HostFingerprintUnavailable(format!(
-            "read container Host instance ID {}: {error}",
-            path.display()
-        ))
-    })?;
-    let normalized = raw.trim().to_ascii_lowercase();
-    if normalized.len() != 64 || !normalized.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(DidSdkError::HostFingerprintUnavailable(format!(
-            "container Host instance ID {} must be 64 hex characters",
-            path.display()
-        )));
-    }
-    Ok(normalized)
 }
 
 fn read_host_hardware_file(path: &Path) -> Result<HostFingerprint, DidSdkError> {
@@ -819,6 +852,16 @@ fn format_uuid_from_bytes(bytes: &[u8]) -> Result<String, DidSdkError> {
     normalize_uuid(&hex)
 }
 
+/// Test-only constructor for a container provider with injected host-hardware providers.
+#[cfg(test)]
+pub(crate) fn test_container_provider(
+    hardware_providers: Vec<Arc<dyn HostFingerprintProvider>>,
+) -> Arc<dyn HostFingerprintProvider> {
+    Arc::new(ContainerInstanceHardwareProvider::with_hardware_providers(
+        hardware_providers,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -859,8 +902,9 @@ mod tests {
             fake("test.third", Ok("third")),
         ];
         let selected = select_initial_fingerprint(&providers, Path::new(".")).expect("selected");
-        assert_eq!(selected.provider_id, "test.second");
-        assert_eq!(selected.value, "second");
+        assert_eq!(selected.fingerprint.provider_id, "test.second");
+        assert_eq!(selected.fingerprint.value, "second");
+        assert!(selected.host_instance_id.is_none());
     }
 
     #[test]
@@ -870,7 +914,7 @@ mod tests {
             fake("test.second", Ok("second")),
         ];
         let selected = select_initial_fingerprint(&providers, Path::new(".")).expect("selected");
-        assert_eq!(selected.provider_id, "test.first");
+        assert_eq!(selected.fingerprint.provider_id, "test.first");
     }
 
     #[test]
@@ -879,7 +923,7 @@ mod tests {
             fake("test.first", Err(())),
             fake("test.second", Ok("second")),
         ];
-        let error = resolve_selected_fingerprint("test.first", &providers, Path::new("."))
+        let error = resolve_selected_fingerprint("test.first", &providers, Path::new("."), None)
             .expect_err("must fail");
         assert!(matches!(error, DidSdkError::HostFingerprintUnavailable(_)));
     }
@@ -911,9 +955,13 @@ mod tests {
         let providers: Vec<Arc<dyn HostFingerprintProvider>> = vec![provider.clone()];
         select_initial_fingerprint(&providers, Path::new(".")).expect("initial select");
         assert_eq!(provider.prepared.load(Ordering::SeqCst), 1);
-        resolve_selected_fingerprint("test.counting", &providers, Path::new("."))
+        resolve_selected_fingerprint("test.counting", &providers, Path::new("."), None)
             .expect("recorded resolve");
         assert_eq!(provider.prepared.load(Ordering::SeqCst), 1);
+    }
+
+    fn instance_id(byte: u8) -> String {
+        format!("{byte:02x}").repeat(32)
     }
 
     #[test]
@@ -924,13 +972,17 @@ mod tests {
             ContainerInstanceHardwareProvider::with_hardware_providers(vec![Arc::clone(
                 &hardware_a,
             )]);
-        provider
-            .prepare_for_initialize(home.path())
-            .expect("prepare container instance ID");
-        let instance_id = read_container_instance_id(home.path()).unwrap();
-        assert_eq!(instance_id.len(), 64);
+        let id = instance_id(0xab);
+        assert!(provider.read_for_host(home.path()).is_err());
+        assert!(
+            provider
+                .read_for_host_with_instance_id(home.path(), None)
+                .is_err()
+        );
 
-        let value = provider.read_for_host(home.path()).unwrap();
+        let value = provider
+            .read_for_host_with_instance_id(home.path(), Some(&id))
+            .unwrap();
         let fingerprint =
             HostFingerprint::from_provider_value(provider.provider_id(), &value).unwrap();
         assert_eq!(
@@ -938,69 +990,109 @@ mod tests {
             CONTAINER_INSTANCE_HARDWARE_PROVIDER
         );
         assert!(fingerprint.value.starts_with("sha256:"));
-        assert_eq!(provider.read_for_host(home.path()).unwrap(), value);
+        assert_eq!(
+            provider
+                .read_for_host_with_instance_id(home.path(), Some(&id))
+                .unwrap(),
+            value
+        );
 
         let other_hardware =
             ContainerInstanceHardwareProvider::with_hardware_providers(vec![fake(
                 "test.hardware",
                 Ok("hardware-b"),
             )]);
-        assert_ne!(other_hardware.read_for_host(home.path()).unwrap(), value);
+        assert_ne!(
+            other_hardware
+                .read_for_host_with_instance_id(home.path(), Some(&id))
+                .unwrap(),
+            value
+        );
 
-        let other_home = tempfile::tempdir().unwrap();
-        provider
-            .prepare_for_initialize(other_home.path())
-            .expect("prepare second instance ID");
-        assert_ne!(provider.read_for_host(other_home.path()).unwrap(), value);
+        let other_id = instance_id(0xcd);
+        assert_ne!(
+            provider
+                .read_for_host_with_instance_id(home.path(), Some(&other_id))
+                .unwrap(),
+            value
+        );
+        assert!(
+            !home
+                .path()
+                .join(".did_host")
+                .join("host-instance-id")
+                .exists()
+        );
     }
 
     #[test]
     fn container_provider_requires_instance_id_and_host_hardware() {
         let home = tempfile::tempdir().unwrap();
+        let id = instance_id(0x11);
         let hardware = ContainerInstanceHardwareProvider::with_hardware_providers(vec![fake(
             "test.hardware",
             Ok("hardware-a"),
         )]);
         assert!(hardware.read_for_host(home.path()).is_err());
-
-        hardware
-            .prepare_for_initialize(home.path())
-            .expect("prepare instance ID");
+        assert!(
+            hardware
+                .read_for_host_with_instance_id(home.path(), None)
+                .is_err()
+        );
         let no_hardware = ContainerInstanceHardwareProvider::with_hardware_providers(vec![fake(
             "test.hardware",
             Err(()),
         )]);
-        assert!(no_hardware.read_for_host(home.path()).is_err());
+        assert!(
+            no_hardware
+                .read_for_host_with_instance_id(home.path(), Some(&id))
+                .is_err()
+        );
+        assert!(
+            hardware
+                .read_for_host_with_instance_id(home.path(), Some(&id))
+                .is_ok()
+        );
     }
 
     #[test]
-    fn container_provider_does_not_overwrite_an_existing_instance_id() {
+    fn container_provider_rejects_a_bad_instance_id() {
         let home = tempfile::tempdir().unwrap();
-        let path = container_instance_id_path(home.path());
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let existing = "a".repeat(64);
-        std::fs::write(&path, &existing).unwrap();
         let provider = ContainerInstanceHardwareProvider::with_hardware_providers(vec![fake(
             "test.hardware",
             Ok("hardware-a"),
         )]);
-        provider
-            .prepare_for_initialize(home.path())
-            .expect("existing instance ID accepted");
-        assert_eq!(std::fs::read_to_string(path).unwrap(), existing);
+        for bad in ["", "abc", &"a".repeat(63), &"a".repeat(65)] {
+            assert!(
+                provider
+                    .read_for_host_with_instance_id(home.path(), Some(bad))
+                    .is_err()
+            );
+        }
+        assert!(
+            provider
+                .read_for_host_with_instance_id(home.path(), Some(&"A".repeat(64)))
+                .is_err()
+        );
+        assert!(
+            provider
+                .read_for_host_with_instance_id(home.path(), Some(&"g".repeat(64)))
+                .is_err()
+        );
+        assert!(is_valid_host_instance_id(&instance_id(0x42)));
     }
 
     #[test]
     fn container_provider_uses_host_hardware_file_over_direct_discovery() {
         let home = tempfile::tempdir().unwrap();
+        let id = instance_id(0x22);
         let direct = ContainerInstanceHardwareProvider::with_hardware_providers(vec![fake(
             "test.hardware",
             Ok("direct-hardware"),
         )]);
-        direct
-            .prepare_for_initialize(home.path())
-            .expect("prepare instance ID");
-        let direct_value = direct.read_for_host(home.path()).unwrap();
+        let direct_value = direct
+            .read_for_host_with_instance_id(home.path(), Some(&id))
+            .unwrap();
 
         let hardware_file = home.path().join("host-hardware");
         std::fs::write(&hardware_file, "injected-host-hardware\n").unwrap();
@@ -1012,26 +1104,29 @@ mod tests {
             vec![fake("test.hardware", Ok("direct-hardware"))],
             &hardware_file,
         );
-        assert_ne!(injected.read_for_host(home.path()).unwrap(), direct_value);
+        assert_ne!(
+            injected
+                .read_for_host_with_instance_id(home.path(), Some(&id))
+                .unwrap(),
+            direct_value
+        );
     }
 
     #[test]
     fn container_provider_fails_closed_on_an_invalid_host_hardware_file() {
         let home = tempfile::tempdir().unwrap();
-        let provider = ContainerInstanceHardwareProvider::with_hardware_providers(vec![fake(
-            "test.hardware",
-            Ok("direct-hardware"),
-        )]);
-        provider
-            .prepare_for_initialize(home.path())
-            .expect("prepare instance ID");
+        let id = instance_id(0x33);
         let hardware_file = home.path().join("host-hardware");
         std::fs::write(&hardware_file, "\n").unwrap();
         let injected = ContainerInstanceHardwareProvider::with_host_hardware_file(
             vec![fake("test.hardware", Ok("direct-hardware"))],
             &hardware_file,
         );
-        assert!(injected.read_for_host(home.path()).is_err());
+        assert!(
+            injected
+                .read_for_host_with_instance_id(home.path(), Some(&id))
+                .is_err()
+        );
     }
 
     #[test]

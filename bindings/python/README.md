@@ -44,7 +44,7 @@ async def main():
     print(host_ref, proof)
 
     # Host main 进程可显式轮换 HostKeyBinding generation。
-    binding = host.rotate()
+    binding = await host.rotate()
     print(binding["generation"], host.host_ref()["generation"])
 
     # 子进程通过受保护的父子通道继承当前 Host 身份，不能轮换。

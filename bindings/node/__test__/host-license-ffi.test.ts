@@ -15,7 +15,7 @@ const OTHER_DID = "did:key:z6MkiDEo4PaWoNPpymWpDMhwcjdovzcAMfn4QhefoSyxxhLc";
 const AUTHORITY_SS58 = "5HB7kpn92RS7uF9uWn8bXSvPVKFPg8kPUFDd5sbveGjX6Dbi";
 
 function newHost(prefix: string): Promise<HostRuntime> {
-  return HostRuntime.initializeMain(mkdtempSync(join(tmpdir(), prefix)));
+  return HostRuntime.initializeMain(mkdtempSync(join(tmpdir(), prefix)), { storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-host-store-")), password: "did-sdk-host-store-password" });
 }
 
 function srSigner(inputHex: string): string {
