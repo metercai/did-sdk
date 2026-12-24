@@ -15,10 +15,8 @@ use crate::host::{
     HOST_IDENTITY_ANCHOR_PROFILE, HOST_KEY_BINDING_PROFILE, HOST_PRINCIPAL_BINDING_PROFILE,
 };
 
-/// Frozen wire profile for EmailBinding Anchor claims.
-pub const EMAIL_BINDING_PROFILE: &str = "anchor.email-binding/v1";
-/// Frozen wire profile for KeyEncryption Anchor claims.
-pub const KEY_ENCRYPTION_PROFILE: &str = "anchor.key-encryption/v1";
+/// Frozen wire profile for EmailBinding anchor v2 claims.
+pub const EMAIL_BINDING_PROFILE: &str = "anchor.email-binding/v2";
 /// Frozen wire profile for DomainControl Anchor claims.
 pub const DOMAIN_CONTROL_PROFILE: &str = "anchor.domain-control/v1";
 /// Frozen wire profile for EmailBindingVC.
@@ -111,8 +109,6 @@ pub enum CredentialProfileKind {
     PrincipalHostBinding,
     /// EmailBinding Anchor claim.
     EmailBinding,
-    /// KeyEncryption Anchor claim.
-    KeyEncryption,
     /// DomainControl Anchor claim.
     DomainControl,
     /// HostIdentityAnchor Anchor claim.
@@ -148,7 +144,7 @@ pub struct CredentialProfile {
     pub subject_host: SubjectHostPolicy,
 }
 
-static CORE_PROFILES: [CredentialProfile; 11] = [
+static CORE_PROFILES: [CredentialProfile; 10] = [
     CredentialProfile {
         profile: HOST_KEY_BINDING_PROFILE,
         kind: CredentialProfileKind::HostKeyBinding,
@@ -197,15 +193,6 @@ static CORE_PROFILES: [CredentialProfile; 11] = [
     CredentialProfile {
         profile: EMAIL_BINDING_PROFILE,
         kind: CredentialProfileKind::EmailBinding,
-        credential_kind: CredentialKind::Anchor,
-        format: CredentialFormat::AnchorClaim,
-        subject: CredentialSubjectKind::Address,
-        issuer_authority: CredentialIssuerAuthority::GatewayService,
-        subject_host: SubjectHostPolicy::BoundByHostBinding,
-    },
-    CredentialProfile {
-        profile: KEY_ENCRYPTION_PROFILE,
-        kind: CredentialProfileKind::KeyEncryption,
         credential_kind: CredentialKind::Anchor,
         format: CredentialFormat::AnchorClaim,
         subject: CredentialSubjectKind::Address,
@@ -301,7 +288,7 @@ mod tests {
     #[test]
     fn core_registry_contains_only_implemented_profiles() {
         let profiles = ProfileRegistry::CORE.profiles();
-        assert_eq!(profiles.len(), 11);
+        assert_eq!(profiles.len(), 10);
 
         let host_key = ProfileRegistry::CORE
             .lookup(HOST_KEY_BINDING_PROFILE)
@@ -375,16 +362,6 @@ mod tests {
         );
         assert_eq!(
             email_anchor.subject_host,
-            SubjectHostPolicy::BoundByHostBinding
-        );
-
-        let key_anchor = ProfileRegistry::CORE
-            .for_kind(CredentialProfileKind::KeyEncryption)
-            .expect("KeyEncryption profile");
-        assert_eq!(key_anchor.profile, KEY_ENCRYPTION_PROFILE);
-        assert_eq!(key_anchor.subject, CredentialSubjectKind::Address);
-        assert_eq!(
-            key_anchor.subject_host,
             SubjectHostPolicy::BoundByHostBinding
         );
 
@@ -467,15 +444,14 @@ mod tests {
             profiles.push(entry);
         }
 
-        assert_eq!(profiles.len(), 11);
-        assert_eq!(ProfileRegistry::CORE.profiles().len(), 11);
+        assert_eq!(profiles.len(), 10);
+        assert_eq!(ProfileRegistry::CORE.profiles().len(), 10);
         assert_eq!(PLANNED_CORE_PROFILES.len(), 0);
 
         let expected_kinds = [
             CredentialProfileKind::HostKeyBinding,
             CredentialProfileKind::PrincipalHostBinding,
             CredentialProfileKind::EmailBinding,
-            CredentialProfileKind::KeyEncryption,
             CredentialProfileKind::DomainControl,
             CredentialProfileKind::HostIdentityAnchor,
             CredentialProfileKind::EmailBindingVc,

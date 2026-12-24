@@ -110,7 +110,7 @@ pub struct AnchorIntent {
     pub valid_until: u64,
     /// Host-defined anchor subject (for example Email or Domain).
     pub subject: Option<serde_json::Value>,
-    /// Public anchor payload, if any (for example a KeyEncryption public key).
+    /// Public anchor payload, if any (for example an EmailBinding v2 keyAgreementPublicKey).
     pub public_payload: Option<serde_json::Value>,
     /// Optional service identifier.
     pub service_id: Option<String>,

@@ -1192,3 +1192,148 @@ async fn host_root_namespace_is_not_a_signing_namespace() {
     ));
     assert!(KeyId::new(KeyNamespace::HostRoot, "seed").namespace() == Some(KeyNamespace::HostRoot));
 }
+
+#[tokio::test]
+async fn address_x25519_child_is_stable_and_seed_stays_inside_the_vault() {
+    use did_sdk::keyvault_core::PublicKey;
+
+    let vault = MemoryKeystore::new();
+    let address = vault
+        .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    let PublicKey::Ed25519(ed_public) = vault.public_key(&address).await.unwrap() else {
+        panic!("expected an Ed25519 address key");
+    };
+    let first = vault.derive_x25519(&address).await.unwrap();
+    let second = vault.derive_x25519(&address).await.unwrap();
+    assert_eq!(first, second, "same seed must derive the same child key");
+    assert_ne!(first, address, "the X25519 child is not the signing key");
+    assert_eq!(
+        first.namespace(),
+        Some(KeyNamespace::AddressKeyAgreement),
+        "the X25519 child lives in its own namespace"
+    );
+    assert!(first.0.starts_with("address-key-agreement/x25519_"));
+    let PublicKey::X25519(agreement_public) = vault.public_key(&first).await.unwrap() else {
+        panic!("expected an X25519 child key");
+    };
+    assert_ne!(
+        agreement_public, ed_public,
+        "the X25519 child is domain-separated from the Ed25519 signing key"
+    );
+    assert!(
+        vault.sign(&first, b"x").await.is_err(),
+        "X25519 keys cannot sign"
+    );
+
+    let peer_address = vault
+        .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    let peer = vault.derive_x25519(&peer_address).await.unwrap();
+    let PublicKey::X25519(peer_public) = vault.public_key(&peer).await.unwrap() else {
+        panic!("expected an X25519 peer key");
+    };
+    let shared_a = vault.x25519_agree(&first, &peer_public).await.unwrap();
+    let shared_b = vault.x25519_agree(&peer, &agreement_public).await.unwrap();
+    assert_eq!(shared_a.as_bytes(), shared_b.as_bytes());
+    assert_eq!(shared_a.len(), 32);
+    assert_eq!(
+        shared_a.as_bytes(),
+        vault
+            .x25519_agree(&first, &peer_public)
+            .await
+            .unwrap()
+            .as_bytes(),
+        "agreement must be deterministic"
+    );
+
+    assert!(matches!(
+        vault.derive_x25519(&first).await,
+        Err(KeyVaultError::NamespaceViolation { .. })
+    ));
+    assert!(matches!(
+        vault
+            .derive_x25519(&KeyId::new(KeyNamespace::ClientDid, "did_key_missing"))
+            .await,
+        Err(KeyVaultError::KeyNotFound(_))
+    ));
+    assert!(matches!(
+        vault.x25519_agree(&address, &peer_public).await,
+        Err(KeyVaultError::NamespaceViolation { .. })
+    ));
+    assert!(matches!(
+        vault.x25519_agree(&first, &[0u8; 32]).await,
+        Err(KeyVaultError::AgreementFailed(_))
+    ));
+    assert_eq!(
+        vault
+            .list_keys(Some(KeyNamespace::AddressKeyAgreement))
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn file_keystore_x25519_child_survives_reopen() {
+    use did_sdk::keyvault_core::PublicKey;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys");
+    let password = SecretString::from("password".to_string());
+    let vault = FileKeystore::new(path.clone(), password.clone()).unwrap();
+    let address = vault
+        .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    let derived = vault.derive_x25519(&address).await.unwrap();
+    let PublicKey::X25519(agreement_public) = vault.public_key(&derived).await.unwrap() else {
+        panic!("expected an X25519 child key");
+    };
+    let peer_address = vault
+        .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    let peer = vault.derive_x25519(&peer_address).await.unwrap();
+    let PublicKey::X25519(peer_public) = vault.public_key(&peer).await.unwrap() else {
+        panic!("expected an X25519 peer key");
+    };
+    let shared = vault
+        .x25519_agree(&derived, &peer_public)
+        .await
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    assert!(path.join("address-key-agreement").is_dir());
+    drop(vault);
+
+    let reopened = FileKeystore::new(path, password).unwrap();
+    assert_eq!(
+        reopened.derive_x25519(&address).await.unwrap(),
+        derived,
+        "deriving after reopen must be idempotent"
+    );
+    assert_eq!(
+        reopened.public_key(&derived).await.unwrap(),
+        PublicKey::X25519(agreement_public)
+    );
+    assert_eq!(
+        reopened
+            .x25519_agree(&derived, &peer_public)
+            .await
+            .unwrap()
+            .as_bytes(),
+        shared.as_slice()
+    );
+    assert_eq!(
+        reopened
+            .list_keys(Some(KeyNamespace::AddressKeyAgreement))
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}

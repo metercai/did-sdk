@@ -262,7 +262,7 @@
     "anchor_host_evidence_v1": [
         {
             "input": {
-                "profile": "anchor.email-binding/v1",
+                "profile": "anchor.email-binding/v2",
                 "claims": {
                     "anchor_type": {
                         "kind": "EmailBinding"
@@ -276,7 +276,10 @@
                     "subject_host": "host_4444444444444444444444444444444444444444444444444444444444444444",
                     "service_id": "service:test",
                     "delegated_by_did": null,
-                    "public_payload": null,
+                    "public_payload": {
+                        "did": "did:key:z6MkEmail",
+                        "keyAgreementPublicKey": "foWHoS3zKhJZPeXs5xtCqo157CAUMFqFKcMatb_uuhg"
+                    },
                     "issuer_host": {
                         "host_id": "host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8",
                         "host_did": "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP",
@@ -285,7 +288,7 @@
                     }
                 }
             },
-            "expected_bytes_utf8": "AnchorHostEvidence-v1\nanchor.email-binding/v1\n{\"anchor_type\":{\"kind\":\"EmailBinding\"},\"delegated_by_did\":null,\"issuer_did\":\"did:key:z6MkIssuer\",\"issuer_host\":{\"generation\":1,\"host_did\":\"did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP\",\"host_id\":\"host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8\",\"host_key_binding_hash\":\"blake2b:1111111111111111111111111111111111111111111111111111111111111111\"},\"payload_hash\":\"blake2b:2222222222222222222222222222222222222222222222222222222222222222\",\"public_payload\":null,\"service_id\":\"service:test\",\"subject\":{\"kind\":\"Email\",\"value\":\"alice@example.com\"},\"subject_host\":\"host_4444444444444444444444444444444444444444444444444444444444444444\"}\n"
+            "expected_bytes_utf8": "AnchorHostEvidence-v1\nanchor.email-binding/v2\n{\"anchor_type\":{\"kind\":\"EmailBinding\"},\"delegated_by_did\":null,\"issuer_did\":\"did:key:z6MkIssuer\",\"issuer_host\":{\"generation\":1,\"host_did\":\"did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP\",\"host_id\":\"host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8\",\"host_key_binding_hash\":\"blake2b:1111111111111111111111111111111111111111111111111111111111111111\"},\"payload_hash\":\"blake2b:2222222222222222222222222222222222222222222222222222222222222222\",\"public_payload\":{\"did\":\"did:key:z6MkEmail\",\"keyAgreementPublicKey\":\"foWHoS3zKhJZPeXs5xtCqo157CAUMFqFKcMatb_uuhg\"},\"service_id\":\"service:test\",\"subject\":{\"kind\":\"Email\",\"value\":\"alice@example.com\"},\"subject_host\":\"host_4444444444444444444444444444444444444444444444444444444444444444\"}\n"
         }
     ]
 }

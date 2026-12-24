@@ -16,9 +16,8 @@ Anchor verification has two distinct layers:
 Both layers are required. The type-level function does not decide trust roots, retrieve DNS, or
 accept network replies.
 
-Host-grounded core Anchor profiles (`anchor.email-binding/v1`, `anchor.key-encryption/v1`,
-`anchor.domain-control/v1`) also require the issuer Host evidence described in
-`Credential-Profile-Wire-Contract.md` §4.2:
+Host-grounded core Anchor profiles (`anchor.email-binding/v2`, `anchor.domain-control/v1`) also
+require the issuer Host evidence described in `Credential-Profile-Wire-Contract.md` §4.2:
 
 - `AnchorRecord` carries optional `profile`, `issuer_host`, `issuer_host_proof` and `subject_host`
   fields;
@@ -41,8 +40,8 @@ profile-bearing record cannot bypass Host evidence through the legacy entry poin
 ```rust
 use did_sdk::anchor_claim::{
     AnchorClaimContext, AnchorClaimError, verify_anchor_type_claim,
-    email_binding_preimage, key_encryption_preimage, domain_control_preimage,
-    payload_hash, domain_control_txt_name, domain_control_txt_value,
+    email_binding_preimage, domain_control_preimage, payload_hash,
+    decode_key_agreement_public_key, domain_control_txt_name, domain_control_txt_value,
 };
 ```
 
@@ -50,8 +49,7 @@ use did_sdk::anchor_claim::{
 
 | Anchor type | Evidence | Verification |
 |---|---|---|
-| `EmailBinding` | `did`, normalized email | Rebuild `EmailBinding-v1\n{did}\n{email}\n{issuer_did}\n`, hash with BLAKE2b-256, compare `payload_hash` |
-| `KeyEncryption` | `did`, normalized email, base64 encryption public key | Rebuild `KeyEncryption-v1\n...` and compare `payload_hash` |
+| `EmailBinding` anchor v2 | `did`, normalized email, `keyAgreementPublicKey` | Rebuild `EmailBinding-v2\n{did}\n{email}\n{issuer_did}\n{keyAgreementPublicKey}\n`, hash with BLAKE2b-256, compare `payload_hash`, and require `record.public_payload` to be exactly `{"did","keyAgreementPublicKey"}` matching the context |
 | `DomainControl` | domain, resolved TXT records | Rebuild `DomainControl-v1\n...`, compare `payload_hash`, require `_email-verification.<domain>` = `ev-anchor=chain:<anchor_id>` |
 | `IssuedVc` (extension) | VC | Reuse the existing VC anchor binding check (`anchor_id`, type, issuer, payload hash) |
 | `HostIdentityAnchor` | full Host-signed anchor in `record.public_payload`; for updates also the previous anchor id and previous HostKeyBinding | Verify the Host proof, rebuild the claim hash, check the record issuer/subject, and for updates verify generation/previous-binding continuity |
@@ -59,10 +57,30 @@ use did_sdk::anchor_claim::{
 Preimage bytes end in a trailing newline. Email is trimmed/lowercased and must contain exactly one
 `@`; domain is trimmed/lowercased. Fields must not contain newlines.
 
+EmailBinding anchor v2 wire form (the only accepted EmailBinding claim):
+
+- profile `anchor.email-binding/v2`, anchor type `EmailBinding`, subject `Email(<email>)`;
+- `record.public_payload` is exactly
+  `{"did":"<did:key:...>","keyAgreementPublicKey":"<32-byte X25519 public key>"}`;
+- `keyAgreementPublicKey` is the canonical **unpadded base64url** encoding of the 32-byte X25519
+  public key (43 characters, no `=`); padded, standard-base64, wrong-length and all-zero values
+  fail closed;
+- `payload_hash` is `blake2b:` + lowercase hex BLAKE2b-256 of the five-line
+  `EmailBinding-v2` preimage above. The preimage covers `did`, canonical `email`, the record
+  issuer DID and `keyAgreementPublicKey`;
+- the Host evidence claims include `public_payload` and `payload_hash`, so the issuer Host proof
+  covers the key as well; the complete stored record is covered by the AnchorProof.
+
+EmailBinding v1 and the retired `KeyEncryption` claim/profile are not accepted. There is no
+separate address key-agreement proof type: the X25519 key belongs to the EmailBinding anchor v2
+claim.
+
 `verify_anchor_type_claim(record, context)`:
 
 - rejects an evidence variant whose type differs from `record.anchor_type`;
 - rejects a payload hash mismatch;
+- for EmailBinding, additionally requires the exact v2 `public_payload` (`did` and
+  `keyAgreementPublicKey`) to match the context;
 - for DomainControl, additionally requires the supplied TXT evidence to contain the expected value;
 - for IssuedVc, returns `InvalidIssuedVc` on binding failure;
 - for HostIdentityAnchor, requires `record.public_payload`, verifies the embedded host proof, checks

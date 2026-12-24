@@ -45,19 +45,18 @@ pub use anchor::{
     AnchorVerificationError, AttestedAnchor, TrustAnchorStore, verify_anchor_active,
     verify_attested_anchor, verify_attested_vc_anchor, verify_vc_anchor_binding,
 };
-pub use anchor_claim::{AnchorClaimContext, AnchorClaimError};
+pub use anchor_claim::{AnchorClaimContext, AnchorClaimError, decode_key_agreement_public_key};
 pub use anchor_host::{
     ANCHOR_DOMAIN_CONTROL_ISSUE_PURPOSE, ANCHOR_EMAIL_BINDING_ISSUE_PURPOSE,
-    ANCHOR_KEY_ENCRYPTION_ISSUE_PURPOSE, AnchorHostEvidenceClaims, HostedAnchorClaimError,
-    verify_hosted_anchor_claim,
+    AnchorHostEvidenceClaims, HostedAnchorClaimError, verify_hosted_anchor_claim,
 };
 pub use anchor_verifier::{
     ANCHOR_PROOF_V1_DOMAIN, ANCHOR_PROOF_V1_VERSION, AnchorClaim, AnchorClaimKey,
     AnchorClaimVerifier, AnchorError, AnchorEvidence, AnchorProofError, AnchorProofRoots,
     AnchorProofV1Verifier, AnchorProofVerifier, AnchorVerifier, DomainControlClaim,
-    DomainControlClaimVerifier, Expectation, HostIdentityAnchorClaimVerifier, IssuedVcClaim,
-    IssuedVcClaimVerifier, VerifiedAnchor, VerifiedHostIdentityAnchor,
-    anchor_proof_v1_signing_input,
+    DomainControlClaimVerifier, EmailBindingClaim, EmailBindingClaimVerifier, Expectation,
+    HostIdentityAnchorClaimVerifier, IssuedVcClaim, IssuedVcClaimVerifier, VerifiedAnchor,
+    VerifiedHostIdentityAnchor, anchor_proof_v1_signing_input,
 };
 pub use config::{
     DidSdkConfig, build_did_sdk, build_did_sdk_with_vault,
@@ -76,8 +75,8 @@ pub use profile::{
     AUTHORITY_DELEGATION_PROFILE, CredentialFormat, CredentialIssuerAuthority, CredentialKind,
     CredentialProfile, CredentialProfileKind, CredentialSubjectKind, DOMAIN_CONTROL_PROFILE,
     EMAIL_BINDING_PROFILE, EMAIL_BINDING_VC_PROFILE, HOST_LICENSE_ISSUER_BINDING_PROFILE,
-    HOST_LICENSE_PROFILE, KEY_ENCRYPTION_PROFILE, PLANNED_CORE_PROFILES, ProfileRegistry,
-    SERVICE_IDENTITY_BINDING_PROFILE, SubjectHostPolicy,
+    HOST_LICENSE_PROFILE, PLANNED_CORE_PROFILES, ProfileRegistry, SERVICE_IDENTITY_BINDING_PROFILE,
+    SubjectHostPolicy,
 };
 pub use provider::{
     AUTHORITY_DELEGATION_AUTHORITY_SCHEME, AUTHORITY_DELEGATION_ISSUE_PURPOSE, AuthorityDelegation,
@@ -1138,6 +1137,11 @@ impl DidSdk {
                     "sr25519 cannot back a local did:key".into(),
                 ));
             }
+            crate::keyvault_core::PublicKey::X25519(_) => {
+                return Err(DidSdkError::UnsupportedDidMethod(
+                    "X25519 cannot back a local did:key".into(),
+                ));
+            }
         };
         let docs = self
             .docs
@@ -1201,6 +1205,14 @@ impl DidSdk {
                     "sr25519 cannot be used for did:peer".into(),
                 ));
             }
+            crate::keyvault_core::PublicKey::X25519(_) => {
+                if let Some(vault) = &self.vault {
+                    let _ = vault.delete(&key_id).await;
+                }
+                return Err(DidSdkError::UnsupportedDidMethod(
+                    "X25519 cannot be used for did:peer".into(),
+                ));
+            }
         };
         let (did, document) = did::encode_peer_did(&public_key, numalgo);
         self.docs
@@ -1244,6 +1256,9 @@ impl DidSdk {
             }
             crate::keyvault_core::PublicKey::Sr25519(_) => Err(DidSdkError::UnsupportedDidMethod(
                 "sr25519 cannot back a local DID".into(),
+            )),
+            crate::keyvault_core::PublicKey::X25519(_) => Err(DidSdkError::UnsupportedDidMethod(
+                "X25519 cannot back a local DID".into(),
             )),
         }
     }

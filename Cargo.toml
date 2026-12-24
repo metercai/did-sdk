@@ -36,6 +36,7 @@ async-lock = "3"
 
 ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
 schnorrkel = "0.11"
+x25519-dalek = { version = "3.0", default-features = false, features = ["static_secrets", "zeroize"] }
 chacha20poly1305 = "0.10"
 argon2 = "0.5"
 blake2 = "0.10"
@@ -85,6 +86,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 ed25519-dalek = { workspace = true }
 schnorrkel = { workspace = true }
+x25519-dalek = { workspace = true }
 blake2 = { workspace = true }
 hkdf = { workspace = true }
 multibase = { workspace = true }

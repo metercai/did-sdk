@@ -4,15 +4,18 @@
 
 use std::collections::HashSet;
 
+use did_sdk::host::{HOST_EXECUTION_PROOF_PROFILE, HostExecutionProof, HostRef};
 use did_sdk::keyvault_core::crypto::{
     ed25519::sign_with_seed, ed25519_dalek::SigningKey, encode_did_key,
 };
 use did_sdk::{
-    ANCHOR_PROOF_V1_DOMAIN, AnchorClaim, AnchorClaimContext, AnchorClaimError, AnchorClaimKey,
-    AnchorClaimVerifier, AnchorError, AnchorEvidence, AnchorProof, AnchorProofError,
-    AnchorProofRoots, AnchorProofV1Verifier, AnchorRecord, AnchorSubject, AnchorType,
-    AnchorVerificationError, AnchorVerifier, Expectation, IssuedVcClaim, IssuedVcClaimVerifier,
-    VerifiableCredential, anchor_payload_hash, anchor_proof_v1_signing_input,
+    ANCHOR_EMAIL_BINDING_ISSUE_PURPOSE, ANCHOR_PROOF_V1_DOMAIN, AnchorClaimContext,
+    AnchorClaimError, AnchorClaimKey, AnchorClaimVerifier, AnchorError, AnchorEvidence,
+    AnchorHostEvidenceClaims, AnchorProof, AnchorProofError, AnchorProofRoots,
+    AnchorProofV1Verifier, AnchorRecord, AnchorSubject, AnchorType, AnchorVerificationError,
+    AnchorVerifier, EMAIL_BINDING_PROFILE, EmailBindingClaim, EmailBindingClaimVerifier,
+    Expectation, IssuedVcClaim, IssuedVcClaimVerifier, VerifiableCredential, anchor_payload_hash,
+    anchor_proof_v1_signing_input,
 };
 
 const SIGNER_SEED: [u8; 32] = [0x51; 32];
@@ -114,42 +117,83 @@ fn plain_record(anchor_type: AnchorType, profile: Option<&str>) -> AnchorRecord 
     }
 }
 
-const EMAIL_BINDING_V2_PROFILE: &str = "anchor.email-binding/v2";
+const EMAIL_BINDING_V2_PROFILE: &str = EMAIL_BINDING_PROFILE;
+const ADDRESS_DID: &str = "did:key:z6MkEmail";
+const EMAIL: &str = "alice@example.com";
+const KEY_AGREEMENT_PUBLIC_KEY: &str = "foWHoS3zKhJZPeXs5xtCqo157CAUMFqFKcMatb_uuhg";
+const OTHER_KEY_AGREEMENT_PUBLIC_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
+const SUBJECT_HOST: &str = "host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8";
+const HOST_SEED: [u8; 32] = [0x71; 32];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct StubEmailBindingV2Claim {
-    anchor_id: String,
-}
-
-impl AnchorClaim for StubEmailBindingV2Claim {
-    fn key(&self) -> AnchorClaimKey {
-        AnchorClaimKey::new(
-            AnchorType::EmailBinding,
-            Some(EMAIL_BINDING_V2_PROFILE.into()),
-        )
+fn email_binding_context<'a>(
+    did: &'a str,
+    email: &'a str,
+    key_agreement_public_key: &'a str,
+) -> AnchorClaimContext<'a> {
+    AnchorClaimContext::EmailBinding {
+        did,
+        email,
+        key_agreement_public_key,
     }
 }
 
-/// Test-only registry stub; the real EmailBinding v2 claim verifier belongs to WP6.
-struct StubEmailBindingV2Verifier;
+fn sign_email_binding_host_evidence(record: &mut AnchorRecord) {
+    let host_ref = HostRef {
+        host_id: format!("host_{}", "44".repeat(32)),
+        host_did: signer_did(&HOST_SEED),
+        host_key_binding_hash: format!("blake2b:{}", "55".repeat(32)),
+        generation: 1,
+    };
+    record.issuer_host = Some(host_ref.clone());
+    let claims = AnchorHostEvidenceClaims::from_record(record).unwrap();
+    let input = claims.signing_input(EMAIL_BINDING_PROFILE).unwrap();
+    let mut proof = HostExecutionProof {
+        profile: HOST_EXECUTION_PROOF_PROFILE.into(),
+        purpose: ANCHOR_EMAIL_BINDING_ISSUE_PURPOSE.into(),
+        payload_hash: did_sdk::host::proof::payload_hash(&input),
+        host_id: host_ref.host_id.clone(),
+        host_did: host_ref.host_did.clone(),
+        host_key_binding_hash: host_ref.host_key_binding_hash.clone(),
+        generation: 1,
+        issued_at: 1_700_000_000,
+        nonce: "ab".repeat(32),
+        signature: Vec::new(),
+    };
+    proof.signature = sign_with_seed(&HOST_SEED, &proof.signing_input());
+    record.issuer_host_proof = Some(proof);
+}
 
-impl AnchorClaimVerifier for StubEmailBindingV2Verifier {
-    fn key(&self) -> AnchorClaimKey {
-        AnchorClaimKey::new(
-            AnchorType::EmailBinding,
-            Some(EMAIL_BINDING_V2_PROFILE.into()),
-        )
-    }
-
-    fn verify(
-        &self,
-        record: &AnchorRecord,
-        _ctx: &AnchorClaimContext<'_>,
-    ) -> Result<Box<dyn AnchorClaim>, AnchorClaimError> {
-        Ok(Box::new(StubEmailBindingV2Claim {
-            anchor_id: record.anchor_id.clone(),
-        }))
-    }
+fn email_binding_record(anchor_id: &str) -> AnchorRecord {
+    let preimage = did_sdk::anchor_claim::email_binding_preimage(
+        ADDRESS_DID,
+        EMAIL,
+        ISSUER,
+        KEY_AGREEMENT_PUBLIC_KEY,
+    )
+    .unwrap();
+    let mut record = AnchorRecord {
+        anchor_id: anchor_id.into(),
+        anchor_type: AnchorType::EmailBinding,
+        submitter_id: 1,
+        issuer_did: ISSUER.into(),
+        delegated_by_did: None,
+        payload_hash: did_sdk::anchor_claim::payload_hash(&preimage),
+        revoked: false,
+        created_at: 1,
+        valid_until: 0,
+        subject: Some(AnchorSubject::Email(EMAIL.into())),
+        public_payload: Some(serde_json::json!({
+            "did": ADDRESS_DID,
+            "keyAgreementPublicKey": KEY_AGREEMENT_PUBLIC_KEY,
+        })),
+        service_id: Some("service:test".into()),
+        profile: Some(EMAIL_BINDING_PROFILE.into()),
+        issuer_host: None,
+        issuer_host_proof: None,
+        subject_host: Some(SUBJECT_HOST.into()),
+    };
+    sign_email_binding_host_evidence(&mut record);
+    record
 }
 
 fn verifier_with_issued_vc(seed: &[u8; 32]) -> AnchorVerifier {
@@ -198,6 +242,10 @@ fn default_registry_only_has_the_available_default_claims_and_proof_v1() {
         keys,
         HashSet::from([
             AnchorClaimKey::new(
+                AnchorType::EmailBinding,
+                Some(EMAIL_BINDING_V2_PROFILE.into())
+            ),
+            AnchorClaimKey::new(
                 AnchorType::DomainControl,
                 Some("anchor.domain-control/v1".into())
             ),
@@ -210,14 +258,6 @@ fn default_registry_only_has_the_available_default_claims_and_proof_v1() {
     assert!(!keys.contains(&AnchorClaimKey::new(
         AnchorType::EmailBinding,
         Some("anchor.email-binding/v1".into())
-    )));
-    assert!(!keys.contains(&AnchorClaimKey::new(
-        AnchorType::EmailBinding,
-        Some(EMAIL_BINDING_V2_PROFILE.into())
-    )));
-    assert!(!keys.contains(&AnchorClaimKey::new(
-        AnchorType::KeyEncryption,
-        Some("anchor.key-encryption/v1".into())
     )));
     assert!(!keys.contains(&AnchorClaimKey::new(AnchorType::IssuedVc, None)));
 }
@@ -399,37 +439,21 @@ fn revoked_and_expired_anchors_fail_after_the_proof_check() {
 }
 
 #[test]
-fn claim_registry_matches_profile_keys_exactly_and_email_binding_v2_is_pluggable() {
+fn email_binding_v2_key_matches_exactly_and_is_not_replaceable() {
     let mut verifier = AnchorVerifier::new(roots(&SIGNER_SEED));
-    let ctx = AnchorClaimContext::EmailBinding {
-        did: "did:key:z6MkEmail",
-        email: "alice@example.com",
-    };
-
-    let v2_record = plain_record(AnchorType::EmailBinding, Some(EMAIL_BINDING_V2_PROFILE));
-    let v2_evidence = evidence(&v2_record, &SIGNER_SEED);
-    assert_eq!(
-        verifier
-            .verify(&v2_evidence, &expectation(&v2_record.anchor_id), &ctx, NOW)
-            .unwrap_err(),
-        AnchorError::UnsupportedClaimKey(AnchorClaimKey::new(
-            AnchorType::EmailBinding,
-            Some(EMAIL_BINDING_V2_PROFILE.into())
-        ))
-    );
-
+    let ctx = email_binding_context(ADDRESS_DID, EMAIL, KEY_AGREEMENT_PUBLIC_KEY);
+    let record = email_binding_record("anchor:email-binding");
+    let valid = evidence(&record, &SIGNER_SEED);
     verifier
-        .register_claim_verifier(Box::new(StubEmailBindingV2Verifier))
+        .verify(&valid, &expectation(&record.anchor_id), &ctx, NOW)
         .unwrap();
-    let verified = verifier
-        .verify(&v2_evidence, &expectation(&v2_record.anchor_id), &ctx, NOW)
-        .unwrap();
-    assert_eq!(
-        verified
-            .claim_as::<StubEmailBindingV2Claim>()
-            .unwrap()
-            .anchor_id,
-        v2_record.anchor_id
+
+    assert!(
+        matches!(
+            verifier.register_claim_verifier(Box::new(EmailBindingClaimVerifier)),
+            Err(AnchorError::DuplicateClaimVerifier(_))
+        ),
+        "the EmailBinding v2 verifier is a default and cannot be replaced"
     );
 
     for profile in [
@@ -439,33 +463,182 @@ fn claim_registry_matches_profile_keys_exactly_and_email_binding_v2_is_pluggable
         Some(""),
         None,
     ] {
-        let record = plain_record(AnchorType::EmailBinding, profile);
-        let evidence = evidence(&record, &SIGNER_SEED);
+        let mut wrong_profile = record.clone();
+        wrong_profile.profile = profile.map(str::to_string);
+        let wrong_evidence = evidence(&wrong_profile, &SIGNER_SEED);
         assert!(
             matches!(
-                verifier.verify(&evidence, &expectation(&record.anchor_id), &ctx, NOW),
+                verifier.verify(
+                    &wrong_evidence,
+                    &expectation(&wrong_profile.anchor_id),
+                    &ctx,
+                    NOW
+                ),
                 Err(AnchorError::UnsupportedClaimKey(_))
             ),
             "profile {profile:?} must not match the v2 verifier"
         );
+        assert!(matches!(
+            EmailBindingClaimVerifier.verify(&wrong_profile, &ctx),
+            Err(AnchorClaimError::ProfileMismatch { .. })
+        ));
     }
+}
+
+#[test]
+fn email_binding_v2_default_claim_verifies_and_returns_did_email_key_agreement() {
+    let record = email_binding_record("anchor:email-binding");
+    let anchor_id = record.anchor_id.clone();
+    let anchor_evidence = evidence(&record, &SIGNER_SEED);
+    let ctx = email_binding_context(ADDRESS_DID, EMAIL, KEY_AGREEMENT_PUBLIC_KEY);
+    let verifier = AnchorVerifier::new(roots(&SIGNER_SEED));
+
+    let verified = verifier
+        .verify(&anchor_evidence, &expectation(&anchor_id), &ctx, NOW)
+        .unwrap();
+    assert_eq!(verified.record(), &record);
+    assert_eq!(
+        verified.claim_key(),
+        AnchorClaimKey::new(
+            AnchorType::EmailBinding,
+            Some(EMAIL_BINDING_V2_PROFILE.into())
+        )
+    );
+    let claim = verified.claim_as::<EmailBindingClaim>().unwrap();
+    assert_eq!(claim.did, ADDRESS_DID);
+    assert_eq!(claim.email, EMAIL);
+    assert_eq!(claim.key_agreement_public_key, KEY_AGREEMENT_PUBLIC_KEY);
+    assert_eq!(
+        claim.key_agreement_public_key_bytes().unwrap(),
+        did_sdk::decode_key_agreement_public_key(KEY_AGREEMENT_PUBLIC_KEY).unwrap()
+    );
+
+    // The key agreement public key is part of the type-level claim: different evidence mismatch.
+    let wrong_key_ctx = email_binding_context(ADDRESS_DID, EMAIL, OTHER_KEY_AGREEMENT_PUBLIC_KEY);
+    assert!(matches!(
+        verifier.verify(
+            &anchor_evidence,
+            &expectation(&anchor_id),
+            &wrong_key_ctx,
+            NOW
+        ),
+        Err(AnchorError::Claim(
+            AnchorClaimError::PayloadHashMismatch { .. }
+        ))
+    ));
+    // A malformed key fails closed before any hash comparison.
+    let malformed_ctx = email_binding_context(ADDRESS_DID, EMAIL, "not-a-public-key");
+    assert!(matches!(
+        verifier.verify(
+            &anchor_evidence,
+            &expectation(&anchor_id),
+            &malformed_ctx,
+            NOW
+        ),
+        Err(AnchorError::Claim(
+            AnchorClaimError::InvalidKeyAgreementPublicKey(_)
+        ))
+    ));
+    // EmailBinding v1 (same DID/email/issuer, no key agreement) is not accepted.
+    let mut v1 = record.clone();
+    v1.profile = Some("anchor.email-binding/v1".into());
+    let v1_evidence = evidence(&v1, &SIGNER_SEED);
+    assert!(matches!(
+        verifier.verify(&v1_evidence, &expectation(&anchor_id), &ctx, NOW),
+        Err(AnchorError::UnsupportedClaimKey(_))
+    ));
+
+    // A revoked EmailBinding v2 anchor fails closed at the lifecycle stage.
+    let mut revoked = record.clone();
+    revoked.revoked = true;
+    let revoked_evidence = evidence(&revoked, &SIGNER_SEED);
+    assert!(matches!(
+        verifier.verify(&revoked_evidence, &expectation(&anchor_id), &ctx, NOW),
+        Err(AnchorError::Lifecycle(
+            AnchorVerificationError::AnchorRevoked(_)
+        ))
+    ));
+}
+
+#[test]
+fn email_binding_v2_public_payload_must_match_the_claim_and_key_must_be_present() {
+    let verifier = AnchorVerifier::new(roots(&SIGNER_SEED));
+    let ctx = email_binding_context(ADDRESS_DID, EMAIL, KEY_AGREEMENT_PUBLIC_KEY);
+    let record = email_binding_record("anchor:email-binding");
+    let anchor_id = record.anchor_id.clone();
+
+    let mut missing_payload = record.clone();
+    missing_payload.public_payload = None;
+    sign_email_binding_host_evidence(&mut missing_payload);
+    let missing_evidence = evidence(&missing_payload, &SIGNER_SEED);
+    assert!(matches!(
+        verifier.verify(&missing_evidence, &expectation(&anchor_id), &ctx, NOW),
+        Err(AnchorError::Claim(
+            AnchorClaimError::InvalidEmailBindingPublicPayload(_)
+        ))
+    ));
+
+    let mut missing_key = record.clone();
+    missing_key.public_payload = Some(serde_json::json!({"did": ADDRESS_DID}));
+    sign_email_binding_host_evidence(&mut missing_key);
+    let missing_key_evidence = evidence(&missing_key, &SIGNER_SEED);
+    assert!(matches!(
+        verifier.verify(&missing_key_evidence, &expectation(&anchor_id), &ctx, NOW),
+        Err(AnchorError::Claim(
+            AnchorClaimError::InvalidEmailBindingPublicPayload(_)
+        ))
+    ));
+
+    let mut malformed_key = record.clone();
+    malformed_key.public_payload = Some(serde_json::json!({
+        "did": ADDRESS_DID,
+        "keyAgreementPublicKey": "not-base64-url",
+    }));
+    sign_email_binding_host_evidence(&mut malformed_key);
+    let malformed_evidence = evidence(&malformed_key, &SIGNER_SEED);
+    assert!(matches!(
+        verifier.verify(&malformed_evidence, &expectation(&anchor_id), &ctx, NOW),
+        Err(AnchorError::Claim(
+            AnchorClaimError::InvalidEmailBindingPublicPayload(_)
+        ))
+    ));
+
+    let mut wrong_key = record.clone();
+    wrong_key.public_payload = Some(serde_json::json!({
+        "did": ADDRESS_DID,
+        "keyAgreementPublicKey": OTHER_KEY_AGREEMENT_PUBLIC_KEY,
+    }));
+    sign_email_binding_host_evidence(&mut wrong_key);
+    let wrong_key_evidence = evidence(&wrong_key, &SIGNER_SEED);
+    assert!(matches!(
+        verifier.verify(&wrong_key_evidence, &expectation(&anchor_id), &ctx, NOW),
+        Err(AnchorError::Claim(
+            AnchorClaimError::InvalidEmailBindingPublicPayload(_)
+        ))
+    ));
+
+    let mut missing_host_proof = record.clone();
+    missing_host_proof.issuer_host_proof = None;
+    let missing_host_proof_evidence = evidence(&missing_host_proof, &SIGNER_SEED);
+    assert!(matches!(
+        verifier.verify(
+            &missing_host_proof_evidence,
+            &expectation(&anchor_id),
+            &ctx,
+            NOW
+        ),
+        Err(AnchorError::Claim(AnchorClaimError::HostEvidence(_)))
+    ));
 }
 
 #[test]
 fn default_registry_rejects_unknown_legacy_key_encryption_and_removed_claims() {
     let verifier = AnchorVerifier::new(roots(&SIGNER_SEED));
-    let ctx = AnchorClaimContext::EmailBinding {
-        did: "did:key:z6MkEmail",
-        email: "alice@example.com",
-    };
+    let ctx = email_binding_context(ADDRESS_DID, EMAIL, KEY_AGREEMENT_PUBLIC_KEY);
     let cases = [
         (
             AnchorType::EmailBinding,
             Some("anchor.email-binding/v1".to_string()),
-        ),
-        (
-            AnchorType::KeyEncryption,
-            Some("anchor.key-encryption/v1".to_string()),
         ),
         (AnchorType::IssuedVc, None),
         (AnchorType::DidDocument, None),
@@ -474,10 +647,6 @@ fn default_registry_rejects_unknown_legacy_key_encryption_and_removed_claims() {
         (AnchorType::OrgMembership, None),
         (AnchorType::GatewayAccess, None),
         (AnchorType::Custom("Any".into()), None),
-        (
-            AnchorType::EmailBinding,
-            Some(EMAIL_BINDING_V2_PROFILE.to_string()),
-        ),
     ];
 
     for (anchor_type, profile) in cases {

@@ -678,7 +678,7 @@ mod tests {
                 .unwrap();
             let public = match vault.public_key(&key).await.unwrap() {
                 PublicKey::Ed25519(bytes) => bytes,
-                PublicKey::Sr25519(_) => panic!("expected ed25519"),
+                PublicKey::Sr25519(_) | PublicKey::X25519(_) => panic!("expected ed25519"),
             };
             Self {
                 vault,

@@ -411,8 +411,8 @@ compatibility shims for the following surfaces:
 | `CredentialIssuer` | Host issuer for host-profile VCs: `issuer_did()`, `verification_method()` (default `<issuer>#key-1`), `sign_credential(signing_input)`. |
 | `CredentialAnchorProvider` | Host anchor policy for host-profile VCs: side-effect-free `anchor_intent()` returns `AnchorIntent`, and `create_anchor(intent, payload_hash)` returns the anchor id after confirmation. |
 | `AnchorIntent` | Host-defined anchor metadata: `anchor_type: Value`, `valid_until`, optional `subject`, `public_payload`, `service_id`, `idempotency_key`. Opaque to did-sdk. |
-| `AnchorType` | `EmailBinding`, `DomainControl`, `KeyEncryption`, `HostIdentityAnchor`, `DidDocument`, `Warrant`, `Delegation`, `OrgMembership`, `IssuedVc`, `GatewayAccess`, `Custom(String)`; JSON `{"kind":"..."}` or `{"kind":"Custom","name":"..."}`. |
-| `AnchorProfileClass` | `AnchorType::profile_class()` returns `Core` (`EmailBinding`, `KeyEncryption`, `DomainControl`, `HostIdentityAnchor`), `Extension` (`IssuedVc`), or `Removed` (`DidDocument`, `Warrant`, `Delegation`, `OrgMembership`, `GatewayAccess`, `Custom`). Removed types remain decodable for historical records but are not issuable or default-acceptable. |
+| `AnchorType` | `EmailBinding`, `DomainControl`, `HostIdentityAnchor`, `DidDocument`, `Warrant`, `Delegation`, `OrgMembership`, `IssuedVc`, `GatewayAccess`, `Custom(String)`; JSON `{"kind":"..."}` or `{"kind":"Custom","name":"..."}`. |
+| `AnchorProfileClass` | `AnchorType::profile_class()` returns `Core` (`EmailBinding`, `DomainControl`, `HostIdentityAnchor`), `Extension` (`IssuedVc`), or `Removed` (`DidDocument`, `Warrant`, `Delegation`, `OrgMembership`, `GatewayAccess`, `Custom`). Removed types remain decodable for historical records but are not issuable or default-acceptable. |
 | `AnchorSubject` | `Email(String)`, `Domain(String)` or `Host(String)`; JSON `{"kind":"Email|Domain|Host","value":"..."}`; Host value is a HostID. |
 | `AnchorProof` | `version`, `nonce`, `attested_at`, `signer`, `signature`. |
 | `AttestedAnchor` | `anchor_json` (exact signed UTF-8 anchor JSON) and `proof: AnchorProof`. |
@@ -424,7 +424,7 @@ compatibility shims for the following surfaces:
 | `ProfileRegistry` | Static owner-approved core profile catalog. `ProfileRegistry::CORE.profiles()`, `lookup(profile)`, `for_kind(kind)`, `matches(profile, kind)`. Only profiles with implemented host-aware wire forms are registered. |
 | `PLANNED_CORE_PROFILES` | Currently empty; future frozen metadata for a core profile not yet implemented would reserve the exact ID/version and policy without acceptance by `ProfileRegistry::CORE`. |
 | `CredentialProfile` | Registered profile descriptor: exact `profile` string, `kind`, `credential_kind`, `format`, `subject`, `issuer_authority`, `subject_host`. |
-| `CredentialProfileKind` | Core semantic profile identifiers: `HostKeyBinding`, `PrincipalHostBinding`, `EmailBinding`, `KeyEncryption`, `DomainControl`, `HostIdentityAnchor`, `EmailBindingVc`, `HostLicense`, `ServiceIdentityBinding`, `AuthorityDelegation`. A variant does not imply registration. |
+| `CredentialProfileKind` | Core semantic profile identifiers: `HostKeyBinding`, `PrincipalHostBinding`, `EmailBinding`, `DomainControl`, `HostIdentityAnchor`, `EmailBindingVc`, `HostLicense`, `ServiceIdentityBinding`, `AuthorityDelegation`. A variant does not imply registration. |
 | `CredentialKind` / `CredentialFormat` / `CredentialSubjectKind` / `CredentialIssuerAuthority` / `SubjectHostPolicy` | Profile metadata enums used by registered descriptors; see §6.6. |
 | `ProviderAuthorityProof` | Typed `{scheme, data}` authority proof used by new Provider-format VCs. The profile fixes the allowed scheme and signer rules. |
 | `ServiceIdentityBinding` | Host-grounded `credential.service-identity-binding/v1` Provider VC with typed claims, authority proof and issuer Host proof; `verify_proofs` checks the built-in proofs only. |
@@ -640,6 +640,7 @@ pub struct KeyId(pub String);
 // service-did/did_key_<multibase>
 // issuer-did/did_key_<multibase>
 // attestation/did_key_<multibase>
+// address-key-agreement/x25519_<lowercase hex public key>
 ```
 
 `KeyId::namespace()` and `KeyId::local_id()` parse the prefix. `FileKeystore` enforces the local-id
@@ -658,6 +659,10 @@ The namespace gate is enforced by `sign_checked`:
 | Service instance identity signing | `ServiceDid` | `Ed25519` |
 | Issuer / anchor assertion signing | `IssuerDid` | `Ed25519` |
 | Attestation signing | `Attestation` | `Ed25519` |
+| Address X25519 child (derived only) | `AddressKeyAgreement` | `X25519` |
+
+`AddressKeyAgreement` keys exist only as the HKDF-SHA-256 child of a `ClientDid` Ed25519 address
+key (`derive_x25519`); `KeyAlgorithm::X25519` cannot sign.
 
 ### 3.3 `KeyVault` trait
 
@@ -703,6 +708,16 @@ pub trait KeyVault: Send + Sync {
         context: &[u8],
         length: usize,
     ) -> Result<DerivedSecret, KeyVaultError>;
+
+    /// Derive (and persist) the X25519 child of a ClientDid Ed25519 address key.
+    async fn derive_x25519(&self, address_key_id: &KeyId) -> Result<KeyId, KeyVaultError>;
+
+    /// X25519 with a local AddressKeyAgreement key; returns the 32-byte shared secret.
+    async fn x25519_agree(
+        &self,
+        key_id: &KeyId,
+        peer_public_key: &[u8; 32],
+    ) -> Result<DerivedSecret, KeyVaultError>;
 }
 ```
 
@@ -717,7 +732,14 @@ Semantics:
   default trait implementation returns `Unsupported`; `FileKeystore` and `MemoryKeystore`
   implement it for `ServiceDid` / Ed25519. It never exports the seed, and `DerivedSecret` is
   opaque, non-serializable and zeroizes on drop.
-- `public_key` returns `Ed25519([u8; 32])` or `Sr25519([u8; 32])`.
+- `derive_x25519` accepts only a `client-did/` Ed25519 address key, derives
+  `HKDF-SHA-256(seed, info = "did-ddk/address-key-agreement/v1")` inside the vault and persists
+  the child under `address-key-agreement/` as an `X25519` key. It is idempotent for the same
+  address key (stable `KeyId` and public key); the Ed25519 seed never leaves the vault.
+- `x25519_agree` accepts only an `address-key-agreement/` X25519 key and returns the 32-byte
+  shared secret as `DerivedSecret`. A non-contributory (all-zero) shared secret fails closed with
+  `AgreementFailed`.
+- `public_key` returns `Ed25519([u8; 32])`, `Sr25519([u8; 32])` or `X25519([u8; 32])`.
 - `list_keys(None)` returns all keys; `Some(namespace)` filters by namespace. `delete` is
   supported by both bundled implementations.
 
@@ -725,11 +747,13 @@ Semantics:
 pub enum PublicKey {
     Ed25519([u8; 32]),
     Sr25519([u8; 32]),
+    X25519([u8; 32]),
 }
 
 pub enum Keypair {
     Ed25519(ed25519_dalek::SigningKey),
     Sr25519(schnorrkel::SecretKey),
+    X25519(x25519_dalek::StaticSecret),
 }
 ```
 
@@ -742,7 +766,7 @@ pub enum Keypair {
 | Lookup / lifecycle | `KeyNotFound`, `KeyAlreadyExists`, `Locked` |
 | Password / crypto | `InvalidPassword`, `DecryptionFailed`, `SigningFailed` |
 | Storage / format | `IoError`, `InvalidKeyFormat`, `SerializationError` |
-| Derivation | `DerivationFailed(String)` |
+| Derivation | `DerivationFailed(String)`, `AgreementFailed(String)` |
 | Isolation | `NamespaceViolation`, `AlgorithmMismatch` |
 | Other | `Unsupported`, `UserRejected` |
 
@@ -757,7 +781,7 @@ surface as follows; the dedicated password, format, decryption and lock errors r
 | `Locked` | `KeystoreLocked` |
 | `InvalidKeyFormat` | `InvalidKeyFormat` |
 | `DecryptionFailed` | `DecryptionFailed` |
-| `SigningFailed`, `DerivationFailed` | `SigningFailed` |
+| `SigningFailed`, `DerivationFailed`, `AgreementFailed` | `SigningFailed` |
 | `IoError` | `BackendUnavailable` |
 | `SerializationError`, `KeyAlreadyExists`, `NamespaceViolation`, `AlgorithmMismatch` | `InvalidArgument` |
 | `Unsupported` | `Unsupported` |
@@ -775,8 +799,10 @@ surface as follows; the dedicated password, format, decryption and lock errors r
 │   └── <SS58-local-id>-<16-hex-suffix>.enc
 ├── participant-did/
 │   └── did_key_<multibase>-<16-hex-suffix>.enc
-└── client-did/
-    └── did_key_<multibase>-<16-hex-suffix>.enc
+├── client-did/
+│   └── did_key_<multibase>-<16-hex-suffix>.enc
+└── address-key-agreement/
+    └── x25519_<hex public key>-<16-hex-suffix>.enc
 ```
 
 - one namespace subdirectory per class and one `.enc` file per key;
@@ -1495,18 +1521,22 @@ is at or before the supplied `now`; `valid_until == 0` is permanent.
 an `AttestedAnchor` and VC at a caller-supplied Unix time. It does not verify the VC proof,
 issuer-participant authorization, service authorization or `credentialStatus`.
 
-**Host-grounded core Anchor profiles.** The EmailBinding, KeyEncryption and DomainControl
-profiles (`anchor.email-binding/v1`, `anchor.key-encryption/v1`, `anchor.domain-control/v1`) carry
-`profile`, `issuer_host`, `issuer_host_proof` and (for the two Address profiles) `subject_host` in
-`AnchorRecord`. `AnchorHostEvidenceClaims::signing_input(profile)` defines the Host proof input
+**Host-grounded core Anchor profiles.** The EmailBinding anchor v2 and DomainControl profiles
+(`anchor.email-binding/v2`, `anchor.domain-control/v1`) carry `profile`, `issuer_host`,
+`issuer_host_proof` and (for the Address profile) `subject_host` in `AnchorRecord`.
+`AnchorHostEvidenceClaims::signing_input(profile)` defines the Host proof input
 (`AnchorHostEvidence-v1`) over the immutable claim evidence. `verify_hosted_anchor_claim`
 verifies the exact registered profile, subjectHost rule, record subject, Host proof and the
-type-level claim. The caller first verifies G8 with `verify_attested_anchor`, then verifies issuer
-authority, Host-key currentness and Address HostBinding currentness. Existing hostless legacy
-records are verified by `verify_anchor_type_claim`; current acceptance of the three new profiles
-must use `verify_hosted_anchor_claim` and must not downgrade to the legacy function. For
-profile-bearing records, `verify_anchor_type_claim` also automatically enforces the profile Host
-evidence and fails closed, so the legacy path cannot bypass it.
+type-level claim. EmailBinding v2 additionally requires
+`record.public_payload == {"did", "keyAgreementPublicKey"}` and includes the key in the
+`EmailBinding-v2` preimage/payload hash; EmailBinding v1 and `KeyEncryption` are not accepted.
+The default `AnchorVerifier` claim registry registers EmailBinding v2, DomainControl v1 and
+HostIdentityAnchor v1. The caller first verifies G8 with `verify_attested_anchor`, then verifies
+issuer authority, Host-key currentness and Address HostBinding currentness. Existing hostless
+legacy records are verified by `verify_anchor_type_claim`; current acceptance must use
+`verify_hosted_anchor_claim` and must not downgrade to the legacy function. For profile-bearing
+records, `verify_anchor_type_claim` also automatically enforces the profile Host evidence and
+fails closed, so the legacy path cannot bypass it.
 
 Callers must verify VC proof and any issuer/service policy separately. A successful anchor
 verification means only that the host-supplied anchor evidence is authentic and bound to the VC;
@@ -1578,10 +1608,9 @@ profiles. It currently registers all ten core profiles:
   issuer authority ChainOwner authority, subjectHost AnyActiveHostBinding.
 - `credential.email-binding-vc/v1` — EmailBindingVC, W3C VC, subject Address, issuer authority
   Gateway Service, subjectHost BoundByHostBinding.
-- `anchor.email-binding/v1` — EmailBinding, Anchor claim, subject Address, issuer authority Gateway
-  Service, subjectHost BoundByHostBinding.
-- `anchor.key-encryption/v1` — KeyEncryption, Anchor claim, subject Address, issuer authority
-  Gateway Service, subjectHost BoundByHostBinding.
+- `anchor.email-binding/v2` — EmailBinding anchor v2, Anchor claim, subject Address, issuer
+  authority Gateway Service, subjectHost BoundByHostBinding, `public_payload` carries
+  `did` + `keyAgreementPublicKey`.
 - `anchor.domain-control/v1` — DomainControl, Anchor claim, subject Resource, issuer authority
   Gateway Service, subjectHost Forbidden.
 - `credential.authority-delegation/v2` — AuthorityDelegation, Provider VC, subject HostedPrincipal,
@@ -1898,8 +1927,8 @@ Anchor verification is available as signer-pinned helpers:
   `verify_attested_vc_anchor`, `verify_hosted_anchor_claim`.
 
 They accept anchor/attestation/VC JSON and, for `verifyHostedAnchorClaim`, a context object:
-`{"kind":"EmailBinding","did":"...","email":"..."}`,
-`{"kind":"KeyEncryption","did":"...","email":"...","enc_pub_b64":"..."}` or
+`{"kind":"EmailBinding","did":"...","email":"...","key_agreement_public_key":"..."}`
+(`keyAgreementPublicKey` is also accepted as the key field name) or
 `{"kind":"DomainControl","domain":"...","txt_records":[...]}`. Verification failure throws
 `InvalidArgument` (Node error code `InvalidArgument`; Python `InvalidArgumentError`). These helpers
 do not manage trust roots, issuer authority/currentness or lifecycle receipts on behalf of the

@@ -469,7 +469,7 @@ async fn service_issued_sd_vc_uses_anchor_provider_and_sd_v2() {
         anchor_type: json!({"kind": "IssuedVc"}),
         valid_until: 1_900_000_000,
         subject: Some(json!({"kind": "Email", "value": "alice@example.com"})),
-        public_payload: Some(json!({"enc_pub_b64": "AAAA"})),
+        public_payload: Some(json!({"example": "opaque"})),
         service_id: Some("service:base".into()),
         idempotency_key: Some("idempotency-test-1".into()),
     };

@@ -15,14 +15,11 @@ use crate::anchor_claim::{
 use crate::host::HostRef;
 use crate::host::identity::validate_host_id_shape;
 use crate::profile::{
-    CredentialProfileKind, DOMAIN_CONTROL_PROFILE, EMAIL_BINDING_PROFILE, KEY_ENCRYPTION_PROFILE,
-    ProfileRegistry,
+    CredentialProfileKind, DOMAIN_CONTROL_PROFILE, EMAIL_BINDING_PROFILE, ProfileRegistry,
 };
 
 /// Host execution proof purpose for the EmailBinding Anchor profile.
 pub const ANCHOR_EMAIL_BINDING_ISSUE_PURPOSE: &str = "anchor.email-binding.issue";
-/// Host execution proof purpose for the KeyEncryption Anchor profile.
-pub const ANCHOR_KEY_ENCRYPTION_ISSUE_PURPOSE: &str = "anchor.key-encryption.issue";
 /// Host execution proof purpose for the DomainControl Anchor profile.
 pub const ANCHOR_DOMAIN_CONTROL_ISSUE_PURPOSE: &str = "anchor.domain-control.issue";
 
@@ -189,7 +186,7 @@ pub(crate) fn verify_host_evidence_only(
         .map_err(|error| HostedAnchorClaimError::IssuerHostInvalid(error.to_string()))?;
 
     match kind {
-        CredentialProfileKind::EmailBinding | CredentialProfileKind::KeyEncryption => {
+        CredentialProfileKind::EmailBinding => {
             let subject_host = record
                 .subject_host
                 .as_deref()
@@ -252,11 +249,6 @@ fn expected_profile(
             CredentialProfileKind::EmailBinding,
             ANCHOR_EMAIL_BINDING_ISSUE_PURPOSE,
         )),
-        AnchorClaimContext::KeyEncryption { .. } => Ok((
-            KEY_ENCRYPTION_PROFILE,
-            CredentialProfileKind::KeyEncryption,
-            ANCHOR_KEY_ENCRYPTION_ISSUE_PURPOSE,
-        )),
         AnchorClaimContext::DomainControl { .. } => Ok((
             DOMAIN_CONTROL_PROFILE,
             CredentialProfileKind::DomainControl,
@@ -276,8 +268,7 @@ fn verify_subject(
     context: &AnchorClaimContext<'_>,
 ) -> Result<(), HostedAnchorClaimError> {
     match context {
-        AnchorClaimContext::EmailBinding { email, .. }
-        | AnchorClaimContext::KeyEncryption { email, .. } => {
+        AnchorClaimContext::EmailBinding { email, .. } => {
             let expected = canonical_email(email)
                 .map_err(|error| HostedAnchorClaimError::InputInvalid(error.to_string()))?;
             match record.subject.as_ref() {
@@ -320,13 +311,14 @@ mod tests {
     use super::*;
     use crate::anchor_claim::{
         AnchorClaimContext, domain_control_preimage, domain_control_txt_value,
-        email_binding_preimage, key_encryption_preimage, payload_hash,
+        email_binding_preimage, payload_hash,
     };
     use crate::host::runtime::test_support::initialize_test_main;
 
     const ISSUER: &str = "did:key:z6MkTestIssuer";
     const DID: &str = "did:key:z6MkTestDid";
     const EMAIL: &str = "alice@example.com";
+    const KEY_AGREEMENT_PUBLIC_KEY: &str = "foWHoS3zKhJZPeXs5xtCqo157CAUMFqFKcMatb_uuhg";
     const SUBJECT_HOST: &str =
         "host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8";
 
@@ -371,24 +363,35 @@ mod tests {
     }
 
     fn email_record(profile: &str) -> AnchorRecord {
-        let preimage = email_binding_preimage(DID, EMAIL, ISSUER).unwrap();
-        record(
+        let preimage =
+            email_binding_preimage(DID, EMAIL, ISSUER, KEY_AGREEMENT_PUBLIC_KEY).unwrap();
+        let mut record = record(
             profile,
             AnchorType::EmailBinding,
             payload_hash(&preimage),
             AnchorSubject::Email(EMAIL.into()),
             Some(SUBJECT_HOST),
-        )
+        );
+        record.public_payload = Some(serde_json::json!({
+            "did": DID,
+            "keyAgreementPublicKey": KEY_AGREEMENT_PUBLIC_KEY,
+        }));
+        record
+    }
+
+    fn email_context<'a>() -> AnchorClaimContext<'a> {
+        AnchorClaimContext::EmailBinding {
+            did: DID,
+            email: EMAIL,
+            key_agreement_public_key: KEY_AGREEMENT_PUBLIC_KEY,
+        }
     }
 
     #[tokio::test]
-    async fn email_and_key_anchor_host_evidence_verify() {
+    async fn email_anchor_host_evidence_verifies() {
         let (runtime, _dir) = initialize_test_main().await;
         let host = runtime.context();
-        let context = AnchorClaimContext::EmailBinding {
-            did: DID,
-            email: EMAIL,
-        };
+        let context = email_context();
         let email = sign_host(
             email_record(EMAIL_BINDING_PROFILE),
             EMAIL_BINDING_PROFILE,
@@ -397,29 +400,15 @@ mod tests {
         );
         verify_hosted_anchor_claim(&email, &context).unwrap();
 
-        let enc_pub_b64 = "AQIDBA==";
-        let preimage = key_encryption_preimage(DID, EMAIL, ISSUER, enc_pub_b64).unwrap();
-        let key_record = sign_host(
-            record(
-                KEY_ENCRYPTION_PROFILE,
-                AnchorType::KeyEncryption,
-                payload_hash(&preimage),
-                AnchorSubject::Email(EMAIL.into()),
-                Some(SUBJECT_HOST),
-            ),
-            KEY_ENCRYPTION_PROFILE,
-            ANCHOR_KEY_ENCRYPTION_ISSUE_PURPOSE,
-            &host,
-        );
-        verify_hosted_anchor_claim(
-            &key_record,
-            &AnchorClaimContext::KeyEncryption {
-                did: DID,
-                email: EMAIL,
-                enc_pub_b64,
-            },
-        )
-        .unwrap();
+        // The key agreement public key is covered by the type-level claim hash.
+        let mut wrong_key = email.clone();
+        wrong_key.public_payload.as_mut().unwrap()["keyAgreementPublicKey"] =
+            serde_json::Value::String("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE".into());
+        assert!(verify_hosted_anchor_claim(&wrong_key, &context).is_err());
+        // A profile-bearing record must not lose its key agreement payload.
+        let mut missing_key = email;
+        missing_key.public_payload = None;
+        assert!(verify_hosted_anchor_claim(&missing_key, &context).is_err());
     }
 
     #[tokio::test]
@@ -470,10 +459,7 @@ mod tests {
     async fn missing_and_wrong_host_evidence_is_rejected() {
         let (runtime, _dir) = initialize_test_main().await;
         let host = runtime.context();
-        let context = AnchorClaimContext::EmailBinding {
-            did: DID,
-            email: EMAIL,
-        };
+        let context = email_context();
         let valid = sign_host(
             email_record(EMAIL_BINDING_PROFILE),
             EMAIL_BINDING_PROFILE,
@@ -503,7 +489,7 @@ mod tests {
         );
 
         let mut wrong_kind = valid;
-        wrong_kind.anchor_type = AnchorType::KeyEncryption;
+        wrong_kind.anchor_type = AnchorType::DomainControl;
         wrong_kind = sign_host(
             wrong_kind,
             EMAIL_BINDING_PROFILE,
@@ -520,10 +506,7 @@ mod tests {
     async fn type_claim_verifier_enforces_profile_host_evidence() {
         let (runtime, _dir) = initialize_test_main().await;
         let host = runtime.context();
-        let context = AnchorClaimContext::EmailBinding {
-            did: DID,
-            email: EMAIL,
-        };
+        let context = email_context();
         let valid = sign_host(
             email_record(EMAIL_BINDING_PROFILE),
             EMAIL_BINDING_PROFILE,

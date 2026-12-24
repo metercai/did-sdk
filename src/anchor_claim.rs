@@ -58,6 +58,12 @@ pub enum AnchorClaimError {
     /// The supplied HostIdentityAnchor claim could not be validated.
     #[error("invalid HostIdentityAnchor anchor claim: {0}")]
     InvalidHostIdentityAnchor(String),
+    /// The EmailBinding `keyAgreementPublicKey` is missing or malformed.
+    #[error("invalid EmailBinding keyAgreementPublicKey: {0}")]
+    InvalidKeyAgreementPublicKey(String),
+    /// The EmailBinding anchor `public_payload` does not match the signed claim.
+    #[error("invalid EmailBinding public_payload: {0}")]
+    InvalidEmailBindingPublicPayload(String),
     /// A profile-bearing AnchorRecord failed Host/profile evidence verification.
     #[error("invalid Anchor host evidence: {0}")]
     HostEvidence(String),
@@ -73,21 +79,16 @@ pub enum AnchorClaimError {
 
 /// Evidence required to rebuild one type-level Anchor claim.
 pub enum AnchorClaimContext<'a> {
-    /// `EmailBinding`: DID bound to a normalized email address under the record issuer.
+    /// `EmailBinding` anchor v2: DID bound to a normalized email address and an X25519
+    /// key-agreement public key under the record issuer.
     EmailBinding {
         /// DID claimed by the email binding.
         did: &'a str,
         /// Email address claimed by the binding.
         email: &'a str,
-    },
-    /// `KeyEncryption`: encryption public key for a DID/email binding.
-    KeyEncryption {
-        /// DID claimed by the binding.
-        did: &'a str,
-        /// Email address claimed by the binding.
-        email: &'a str,
-        /// Base64-encoded encryption public key.
-        enc_pub_b64: &'a str,
+        /// Canonical base64url (unpadded) X25519 key-agreement public key from
+        /// `record.public_payload.keyAgreementPublicKey`.
+        key_agreement_public_key: &'a str,
     },
     /// `DomainControl`: domain and DNS TXT records resolved for that domain.
     DomainControl {
@@ -117,7 +118,6 @@ impl AnchorClaimContext<'_> {
     fn expected_type(&self) -> &'static str {
         match self {
             Self::EmailBinding { .. } => "EmailBinding",
-            Self::KeyEncryption { .. } => "KeyEncryption",
             Self::DomainControl { .. } => "DomainControl",
             Self::IssuedVc { .. } => "IssuedVc",
             Self::HostIdentityAnchor { .. } => "HostIdentityAnchor",
@@ -125,15 +125,34 @@ impl AnchorClaimContext<'_> {
     }
 }
 
-/// `EmailBinding-v1\n{did}\n{email}\n{issuer_did}\n`.
+/// EmailBinding anchor v2 canonical preimage:
+///
+/// ```text
+/// EmailBinding-v2
+/// {did}
+/// {email}
+/// {issuer_did}
+/// {keyAgreementPublicKey}
+/// ```
+///
+/// Every line is terminated by `\n`. `email` is the trimmed, lower-cased bare addr-spec.
+/// `keyAgreementPublicKey` is the canonical unpadded base64url encoding of the 32-byte X25519
+/// public key, identical to the `keyAgreementPublicKey` field of `record.public_payload`.
 pub fn email_binding_preimage(
     did: &str,
     email: &str,
     issuer_did: &str,
+    key_agreement_public_key: &str,
 ) -> Result<Vec<u8>, AnchorClaimError> {
     let email = canonical_email(email)?;
-    let lines = check_fields([("did", did), ("email", &email), ("issuer_did", issuer_did)])?;
-    Ok(preimage("EmailBinding-v1", &lines))
+    let key_agreement_public_key = canonical_key_agreement_public_key(key_agreement_public_key)?;
+    let lines = check_fields([
+        ("did", did),
+        ("email", &email),
+        ("issuer_did", issuer_did),
+        ("keyAgreementPublicKey", &key_agreement_public_key),
+    ])?;
+    Ok(preimage("EmailBinding-v2", &lines))
 }
 
 /// `DomainControl-v1\n{domain}\n{issuer_did}\n`.
@@ -144,23 +163,6 @@ pub fn domain_control_preimage(
     let domain = canonical_domain(domain)?;
     let lines = check_fields([("domain", &domain), ("issuer_did", issuer_did)])?;
     Ok(preimage("DomainControl-v1", &lines))
-}
-
-/// `KeyEncryption-v1\n{did}\n{email}\n{issuer_did}\n{enc_pub_b64}\n`.
-pub fn key_encryption_preimage(
-    did: &str,
-    email: &str,
-    issuer_did: &str,
-    enc_pub_b64: &str,
-) -> Result<Vec<u8>, AnchorClaimError> {
-    let email = canonical_email(email)?;
-    let lines = check_fields([
-        ("did", did),
-        ("email", &email),
-        ("issuer_did", issuer_did),
-        ("enc_pub_b64", enc_pub_b64.trim()),
-    ])?;
-    Ok(preimage("KeyEncryption-v1", &lines))
 }
 
 /// DNS TXT record name for DomainControl verification.
@@ -184,6 +186,89 @@ pub fn domain_control_txt_value(anchor_id: &str) -> String {
 pub fn payload_hash(preimage: &[u8]) -> String {
     let digest = crate::keyvault_core::crypto::blake2::blake2b256(preimage);
     format!("blake2b:{}", hex::encode(digest))
+}
+
+/// Decodes canonical EmailBinding v2 `keyAgreementPublicKey`.
+///
+/// Wire form: unpadded base64url of exactly 32 X25519 public-key bytes. Any other encoding
+/// (padding, non-URL alphabet, wrong length, all-zero key) fails closed.
+pub fn decode_key_agreement_public_key(
+    key_agreement_public_key: &str,
+) -> Result<[u8; 32], AnchorClaimError> {
+    let value = key_agreement_public_key.trim();
+    let bytes = crate::keyvault_core::sd::canonical_base64url_decode(value)
+        .map_err(|error| AnchorClaimError::InvalidKeyAgreementPublicKey(error.to_string()))?;
+    let bytes: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+        AnchorClaimError::InvalidKeyAgreementPublicKey(format!(
+            "must decode to 32 bytes, got {}",
+            bytes.len()
+        ))
+    })?;
+    if bytes.iter().all(|byte| *byte == 0) {
+        return Err(AnchorClaimError::InvalidKeyAgreementPublicKey(
+            "must not be the all-zero X25519 public key".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn canonical_key_agreement_public_key(value: &str) -> Result<String, AnchorClaimError> {
+    decode_key_agreement_public_key(value)?;
+    Ok(value.trim().to_string())
+}
+
+/// Checks that `record.public_payload` is exactly the EmailBinding v2 claim envelope:
+/// `{"did": "...", "keyAgreementPublicKey": "<canonical base64url>"}`.
+fn verify_email_binding_public_payload(
+    record: &AnchorRecord,
+    did: &str,
+    key_agreement_public_key: &str,
+) -> Result<(), AnchorClaimError> {
+    let payload = record.public_payload.as_ref().ok_or_else(|| {
+        AnchorClaimError::InvalidEmailBindingPublicPayload(
+            "record.public_payload is required for EmailBinding anchor v2".into(),
+        )
+    })?;
+    let object = payload.as_object().ok_or_else(|| {
+        AnchorClaimError::InvalidEmailBindingPublicPayload(
+            "record.public_payload must be a JSON object".into(),
+        )
+    })?;
+    if object.len() != 2
+        || !object.contains_key("did")
+        || !object.contains_key("keyAgreementPublicKey")
+    {
+        return Err(AnchorClaimError::InvalidEmailBindingPublicPayload(
+            "record.public_payload must contain exactly did and keyAgreementPublicKey".into(),
+        ));
+    }
+    let payload_did = object
+        .get("did")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            AnchorClaimError::InvalidEmailBindingPublicPayload(
+                "public_payload.did must be a string".into(),
+            )
+        })?;
+    if payload_did != did {
+        return Err(AnchorClaimError::InvalidEmailBindingPublicPayload(
+            "public_payload.did does not match the claim DID".into(),
+        ));
+    }
+    let payload_key = object
+        .get("keyAgreementPublicKey")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            AnchorClaimError::InvalidEmailBindingPublicPayload(
+                "public_payload.keyAgreementPublicKey must be a string".into(),
+            )
+        })?;
+    if payload_key != key_agreement_public_key {
+        return Err(AnchorClaimError::InvalidEmailBindingPublicPayload(
+            "public_payload.keyAgreementPublicKey does not match the claim".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Verify the type-level claim for one Anchor record.
@@ -215,17 +300,17 @@ pub(crate) fn verify_anchor_type_claim_only(
         });
     }
     match context {
-        AnchorClaimContext::EmailBinding { did, email } => {
-            let preimage = email_binding_preimage(did, email, &record.issuer_did)?;
-            verify_payload_hash(record, &preimage)
-        }
-        AnchorClaimContext::KeyEncryption {
+        AnchorClaimContext::EmailBinding {
             did,
             email,
-            enc_pub_b64,
+            key_agreement_public_key,
         } => {
-            let preimage = key_encryption_preimage(did, email, &record.issuer_did, enc_pub_b64)?;
-            verify_payload_hash(record, &preimage)
+            let key_agreement_public_key =
+                canonical_key_agreement_public_key(key_agreement_public_key)?;
+            let preimage =
+                email_binding_preimage(did, email, &record.issuer_did, &key_agreement_public_key)?;
+            verify_payload_hash(record, &preimage)?;
+            verify_email_binding_public_payload(record, did, &key_agreement_public_key)
         }
         AnchorClaimContext::DomainControl {
             domain,
@@ -469,71 +554,211 @@ mod tests {
         }
     }
 
+    const KEY_AGREEMENT_PUBLIC_KEY: &str = "foWHoS3zKhJZPeXs5xtCqo157CAUMFqFKcMatb_uuhg";
+    const OTHER_KEY_AGREEMENT_PUBLIC_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
+
     fn email_record() -> AnchorRecord {
-        let preimage = email_binding_preimage("did:key:z6MkAlice", "Alice@Test.Local", ISSUER)
-            .expect("preimage");
-        record(AnchorType::EmailBinding, &payload_hash(&preimage))
+        let did = "did:key:z6MkAlice";
+        let email = "Alice@Test.Local";
+        let preimage =
+            email_binding_preimage(did, email, ISSUER, KEY_AGREEMENT_PUBLIC_KEY).expect("preimage");
+        let mut record = record(AnchorType::EmailBinding, &payload_hash(&preimage));
+        record.subject = Some(AnchorSubject::Email("alice@test.local".into()));
+        record.public_payload = Some(serde_json::json!({
+            "did": did,
+            "keyAgreementPublicKey": KEY_AGREEMENT_PUBLIC_KEY,
+        }));
+        record
+    }
+
+    fn email_context<'a>(
+        did: &'a str,
+        email: &'a str,
+        key_agreement_public_key: &'a str,
+    ) -> AnchorClaimContext<'a> {
+        AnchorClaimContext::EmailBinding {
+            did,
+            email,
+            key_agreement_public_key,
+        }
     }
 
     #[test]
-    fn preimages_are_canonical_four_line_payloads() {
+    fn email_binding_v2_vector_is_frozen() {
+        let did = "did:key:z6MkehRgf7yJbgaGfYsdoAsKdBPE3dj2CYhowQdcjqSJgvVd";
+        let preimage = email_binding_preimage(
+            did,
+            "Alice@Example.com",
+            "did:web:gateway.example",
+            KEY_AGREEMENT_PUBLIC_KEY,
+        )
+        .unwrap();
         assert_eq!(
-            String::from_utf8(
-                email_binding_preimage("did:key:x", " Alice@Test.Local ", ISSUER).unwrap()
+            String::from_utf8(preimage.clone()).unwrap(),
+            concat!(
+                "EmailBinding-v2\n",
+                "did:key:z6MkehRgf7yJbgaGfYsdoAsKdBPE3dj2CYhowQdcjqSJgvVd\n",
+                "alice@example.com\n",
+                "did:web:gateway.example\n",
+                "foWHoS3zKhJZPeXs5xtCqo157CAUMFqFKcMatb_uuhg\n",
             )
-            .unwrap(),
-            "EmailBinding-v1\ndid:key:x\nalice@test.local\ndid:key:z6MkIssuer\n"
         );
         assert_eq!(
-            String::from_utf8(domain_control_preimage("Example.COM", ISSUER).unwrap()).unwrap(),
-            "DomainControl-v1\nexample.com\ndid:key:z6MkIssuer\n"
+            payload_hash(&preimage),
+            "blake2b:403464783488ee3bdca1283a1eabe119d6a2aceac5919abbb9d817da1d177c33"
         );
         assert_eq!(
-            String::from_utf8(
-                key_encryption_preimage("did:key:x", "a@example.com", ISSUER, " AAAA ").unwrap()
-            )
-            .unwrap(),
-            "KeyEncryption-v1\ndid:key:x\na@example.com\ndid:key:z6MkIssuer\nAAAA\n"
+            decode_key_agreement_public_key(KEY_AGREEMENT_PUBLIC_KEY).unwrap(),
+            hex::decode("7e8587a12df32a12593de5ece71b42aa8d79ec2014305a8529c31ab5bfeeba18")
+                .unwrap()
+                .as_slice()
         );
+    }
+
+    #[test]
+    fn email_binding_v2_key_encoding_fails_closed() {
+        let did = "did:key:x";
+        let issuer = "did:web:gateway.example";
+        // Padded base64/base64url is not the canonical unpadded base64url wire form.
+        assert!(matches!(
+            email_binding_preimage(
+                did,
+                "alice@example.com",
+                issuer,
+                "foWHoS3zKhJZPeXs5xtCqo157CAUMFqFKcMatb_uuhg="
+            ),
+            Err(AnchorClaimError::InvalidKeyAgreementPublicKey(_))
+        ));
+        // Standard base64 (not base64url) is rejected.
+        assert!(matches!(
+            email_binding_preimage(
+                did,
+                "alice@example.com",
+                issuer,
+                "foWHoS3zKhJZPeXs5xtCqo157CAUMFqFKcMatb/uuhg"
+            ),
+            Err(AnchorClaimError::InvalidKeyAgreementPublicKey(_))
+        ));
+        // Wrong length.
+        assert!(matches!(
+            email_binding_preimage(did, "alice@example.com", issuer, "AQEBAQ"),
+            Err(AnchorClaimError::InvalidKeyAgreementPublicKey(_))
+        ));
+        // The all-zero X25519 public key is not a usable agreement key.
+        assert!(matches!(
+            email_binding_preimage(
+                did,
+                "alice@example.com",
+                issuer,
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ),
+            Err(AnchorClaimError::InvalidKeyAgreementPublicKey(_))
+        ));
+        assert!(matches!(
+            email_binding_preimage(did, "alice@example.com", issuer, ""),
+            Err(AnchorClaimError::InvalidKeyAgreementPublicKey(_))
+        ));
     }
 
     #[test]
     fn email_binding_claim_verifies_and_rejects_changed_evidence() {
         let record = email_record();
+        let did = "did:key:z6MkAlice";
+        let email = "alice@test.local";
         verify_anchor_type_claim(
             &record,
-            &AnchorClaimContext::EmailBinding {
-                did: "did:key:z6MkAlice",
-                email: "alice@test.local",
-            },
+            &email_context(did, email, KEY_AGREEMENT_PUBLIC_KEY),
         )
         .expect("valid email claim");
+
         assert!(matches!(
             verify_anchor_type_claim(
                 &record,
-                &AnchorClaimContext::EmailBinding {
-                    did: "did:key:z6MkBob",
-                    email: "alice@test.local",
-                },
+                &email_context("did:key:z6MkBob", email, KEY_AGREEMENT_PUBLIC_KEY),
+            ),
+            Err(AnchorClaimError::PayloadHashMismatch { .. })
+        ));
+        assert!(matches!(
+            verify_anchor_type_claim(
+                &record,
+                &email_context(did, email, OTHER_KEY_AGREEMENT_PUBLIC_KEY),
+            ),
+            Err(AnchorClaimError::PayloadHashMismatch { .. })
+        ));
+        // EmailBinding v1 (a four-line preimage without the key agreement key) is not accepted.
+        let legacy_preimage =
+            b"EmailBinding-v1\ndid:key:z6MkAlice\nalice@test.local\ndid:key:z6MkIssuer\n";
+        let mut legacy_record = record.clone();
+        legacy_record.payload_hash = payload_hash(legacy_preimage);
+        assert!(matches!(
+            verify_anchor_type_claim(
+                &legacy_record,
+                &email_context(did, email, KEY_AGREEMENT_PUBLIC_KEY),
             ),
             Err(AnchorClaimError::PayloadHashMismatch { .. })
         ));
     }
 
     #[test]
-    fn key_encryption_claim_verifies() {
-        let preimage =
-            key_encryption_preimage("did:key:x", "alice@example.com", ISSUER, "enc-key").unwrap();
-        let record = record(AnchorType::KeyEncryption, &payload_hash(&preimage));
-        verify_anchor_type_claim(
-            &record,
-            &AnchorClaimContext::KeyEncryption {
-                did: "did:key:x",
-                email: "alice@example.com",
-                enc_pub_b64: "enc-key",
-            },
-        )
-        .expect("valid key encryption claim");
+    fn email_binding_public_payload_is_part_of_the_signed_claim() {
+        let record = email_record();
+        let context = email_context(
+            "did:key:z6MkAlice",
+            "alice@test.local",
+            KEY_AGREEMENT_PUBLIC_KEY,
+        );
+
+        let mut missing = record.clone();
+        missing.public_payload = None;
+        assert!(matches!(
+            verify_anchor_type_claim(&missing, &context),
+            Err(AnchorClaimError::InvalidEmailBindingPublicPayload(_))
+        ));
+
+        let mut missing_key = record.clone();
+        missing_key.public_payload = Some(serde_json::json!({"did": "did:key:z6MkAlice"}));
+        assert!(matches!(
+            verify_anchor_type_claim(&missing_key, &context),
+            Err(AnchorClaimError::InvalidEmailBindingPublicPayload(_))
+        ));
+
+        let mut wrong_key = record.clone();
+        wrong_key.public_payload = Some(serde_json::json!({
+            "did": "did:key:z6MkAlice",
+            "keyAgreementPublicKey": OTHER_KEY_AGREEMENT_PUBLIC_KEY,
+        }));
+        assert!(matches!(
+            verify_anchor_type_claim(&wrong_key, &context),
+            Err(AnchorClaimError::InvalidEmailBindingPublicPayload(_))
+        ));
+
+        let mut wrong_did = record.clone();
+        wrong_did.public_payload = Some(serde_json::json!({
+            "did": "did:key:z6MkBob",
+            "keyAgreementPublicKey": KEY_AGREEMENT_PUBLIC_KEY,
+        }));
+        assert!(matches!(
+            verify_anchor_type_claim(&wrong_did, &context),
+            Err(AnchorClaimError::InvalidEmailBindingPublicPayload(_))
+        ));
+
+        let mut non_string_key = record.clone();
+        non_string_key.public_payload = Some(serde_json::json!({
+            "did": "did:key:z6MkAlice",
+            "keyAgreementPublicKey": 7,
+        }));
+        assert!(matches!(
+            verify_anchor_type_claim(&non_string_key, &context),
+            Err(AnchorClaimError::InvalidEmailBindingPublicPayload(_))
+        ));
+
+        let mut extra_field = record;
+        extra_field.public_payload.as_mut().unwrap()["email"] =
+            serde_json::Value::String("alice@test.local".into());
+        assert!(matches!(
+            verify_anchor_type_claim(&extra_field, &context),
+            Err(AnchorClaimError::InvalidEmailBindingPublicPayload(_))
+        ));
     }
 
     #[test]
@@ -577,10 +802,9 @@ mod tests {
         let record = email_record();
         let error = verify_anchor_type_claim(
             &record,
-            &AnchorClaimContext::KeyEncryption {
-                did: "did:key:x",
-                email: "alice@example.com",
-                enc_pub_b64: "AAAA",
+            &AnchorClaimContext::DomainControl {
+                domain: "example.com",
+                txt_records: &[],
             },
         )
         .expect_err("wrong evidence type");
@@ -628,7 +852,9 @@ mod tests {
 
     #[test]
     fn address_normalization_and_placeholders() {
-        assert!(email_binding_preimage("did:key:x", "a@", ISSUER).is_err());
+        assert!(
+            email_binding_preimage("did:key:x", "a@", ISSUER, KEY_AGREEMENT_PUBLIC_KEY).is_err()
+        );
         assert!(domain_control_preimage("", ISSUER).is_err());
         assert_eq!(
             domain_control_txt_name("Example.COM."),

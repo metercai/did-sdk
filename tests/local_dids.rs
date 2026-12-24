@@ -108,7 +108,7 @@ async fn attach_an_existing_host_key_and_sign_with_it() {
         .unwrap();
     let public = match vault.public_key(&key_id).await.unwrap() {
         PublicKey::Ed25519(bytes) => bytes,
-        PublicKey::Sr25519(_) => panic!("expected ed25519"),
+        PublicKey::Sr25519(_) | PublicKey::X25519(_) => panic!("expected ed25519"),
     };
     let did = encode_did_key(&public);
 
@@ -159,4 +159,51 @@ async fn verify_with_did_rejects_unsupported_methods() {
         error,
         did_sdk::DidSdkError::UnsupportedDidMethod(_)
     ));
+}
+
+#[tokio::test]
+async fn address_key_agreement_child_shares_the_one_did_and_cannot_back_a_second_did() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(MemoryKeystore::new());
+    let sdk = build_did_sdk_with_vault(&config(dir.path()), vault.clone()).unwrap();
+    sdk.set_request_handler(Arc::new(AutoConfirmHandler));
+
+    let key_id = vault
+        .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    let public = match vault.public_key(&key_id).await.unwrap() {
+        PublicKey::Ed25519(bytes) => bytes,
+        PublicKey::Sr25519(_) | PublicKey::X25519(_) => panic!("expected ed25519"),
+    };
+    let did = encode_did_key(&public);
+    sdk.attach_did_key(&did, key_id.clone(), Some("address".into()))
+        .await
+        .unwrap();
+
+    // Signing and verification keep using the one address did:key DID.
+    let signature = sdk
+        .sign_with_did(&did, b"mail-signing", context("mail-signing"))
+        .await
+        .unwrap();
+    assert!(
+        sdk.verify_with_did(&did, b"mail-signing", &signature.0)
+            .await
+            .unwrap()
+    );
+
+    // The X25519 child agrees with a peer but is not a second DID/identity.
+    let agreement_key = vault.derive_x25519(&key_id).await.unwrap();
+    assert!(matches!(
+        vault.public_key(&agreement_key).await.unwrap(),
+        PublicKey::X25519(_)
+    ));
+    let locals = sdk.list_local_dids();
+    assert_eq!(
+        locals.len(),
+        1,
+        "the X25519 child must not create another DID"
+    );
+    assert_eq!(locals[0].did, did);
+    assert!(sdk.attach_did_key(&did, agreement_key, None).await.is_err());
 }

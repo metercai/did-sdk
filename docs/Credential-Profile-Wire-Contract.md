@@ -39,8 +39,7 @@ one.
 | `host.key-binding/v1` | HostKeyBinding | VC / ProviderVc | Host | HostSelf | Required | yes |
 | `host.principal-binding/v1` | PrincipalHostBinding | VC / ProviderVc | HostedPrincipal | PrincipalAuthority | BoundByHostBinding | yes |
 | `host.identity-anchor/v1` | HostIdentityAnchor | Anchor / AnchorClaim | Host | HostSelf | Required | yes |
-| `anchor.email-binding/v1` | EmailBinding | Anchor / AnchorClaim | Address | GatewayService | BoundByHostBinding | yes |
-| `anchor.key-encryption/v1` | KeyEncryption | Anchor / AnchorClaim | Address | GatewayService | BoundByHostBinding | yes |
+| `anchor.email-binding/v2` | EmailBinding | Anchor / AnchorClaim | Address | GatewayService | BoundByHostBinding | yes |
 | `anchor.domain-control/v1` | DomainControl | Anchor / AnchorClaim | Resource | GatewayService | Forbidden | yes |
 | `credential.email-binding-vc/v1` | EmailBindingVc | VC / W3cVc | Address | GatewayService | BoundByHostBinding | yes |
 | `credential.host-license/v1` | HostLicense | VC / ProviderVc | Host | AdvancedService | Required | yes |
@@ -341,16 +340,29 @@ Profiles and issuer Host proof purposes:
 
 | Profile | Purpose | Subject type | subjectHost |
 |---|---|---|---|
-| `anchor.email-binding/v1` | `anchor.email-binding.issue` | Address (Email) | required |
-| `anchor.key-encryption/v1` | `anchor.key-encryption.issue` | Address (Email) | required |
+| `anchor.email-binding/v2` | `anchor.email-binding.issue` | Address (Email) | required |
 | `anchor.domain-control/v1` | `anchor.domain-control.issue` | Resource (Domain) | forbidden |
 
 The stored `AnchorRecord` gains optional fields `profile`, `issuer_host`,
 `issuer_host_proof` and `subject_host` (serde skips them when absent for old records). Current
-records for these three profiles MUST carry `profile`, `issuer_host` and `issuer_host_proof`;
-`subject_host` is a valid HostID for EmailBinding/KeyEncryption and absent for DomainControl. The
+records for these two profiles MUST carry `profile`, `issuer_host` and `issuer_host_proof`;
+`subject_host` is a valid HostID for EmailBinding and absent for DomainControl. The
 chain-owner G8 envelope covers the complete stored record, including these fields and lifecycle
 state.
+
+EmailBinding anchor v2 carries the `keyAgreementPublicKey` field in `record.public_payload`:
+
+```json
+{"did":"did:key:...","keyAgreementPublicKey":"<unpadded base64url of the 32-byte X25519 public key>"}
+```
+
+`record.public_payload` must contain exactly these two string fields. The EmailBinding v2
+preimage is `EmailBinding-v2\n{did}\n{email}\n{issuer_did}\n{keyAgreementPublicKey}\n`
+(`email` canonical lower-case; `keyAgreementPublicKey` canonical unpadded base64url, 43
+characters); its BLAKE2b-256 `payload_hash` covers the key. There is no separate address
+key-agreement proof type and no `KeyEncryption` claim/profile. EmailBinding v1 is not accepted.
+The Host evidence claims include `public_payload` and `payload_hash`, so the issuer Host proof
+covers the key as well; the AnchorProof covers the complete stored record.
 
 The issuer Host proof signs this canonical input:
 
@@ -367,10 +379,9 @@ serialize as `null`; all fields are committed). It excludes chain-owner record m
 `issuer_host_proof.payload_hash` is over the canonical input and its HostRef must equal
 `issuer_host`.
 
-The type-level EmailBinding/KeyEncryption/DomainControl preimages and payload hash remain
-unchanged. The record subject must match the claim context (Email for the two Address profiles,
-Domain for DomainControl); Address profiles require a valid `subject_host`, DomainControl forbids
-it. `verify_hosted_anchor_claim` verifies the profile, subject rules, Host proof and type-level
+The EmailBinding v2 and DomainControl v1 type-level preimages and payload hash are above. The
+record subject must match the claim context (Email for the Address profile, Domain for
+DomainControl); the Address profile requires a valid `subject_host`, DomainControl forbids it. `verify_hosted_anchor_claim` verifies the profile, subject rules, Host proof and type-level
 claim; the caller first verifies G8 and then issuer authority, Host-key currentness and the
 subject Address's active PrincipalHostBinding. The historical `verify_anchor_type_claim` remains
 for hostless legacy records; when `record.profile` is present it automatically runs the same Host

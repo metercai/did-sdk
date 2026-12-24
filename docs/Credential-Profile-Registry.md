@@ -22,8 +22,7 @@ list.
 | HostIdentityAnchor | `host.identity-anchor/v1` | Anchor claim | Host | Host self | Required |
 | ServiceIdentityBinding | `credential.service-identity-binding/v1` | Provider VC | Service | ChainOwner authority | AnyActiveHostBinding |
 | EmailBindingVC | `credential.email-binding-vc/v1` | W3C VC | Address | Gateway Service | BoundByHostBinding |
-| EmailBinding | `anchor.email-binding/v1` | Anchor claim | Address | Gateway Service | BoundByHostBinding |
-| KeyEncryption | `anchor.key-encryption/v1` | Anchor claim | Address | Gateway Service | BoundByHostBinding |
+| EmailBinding | `anchor.email-binding/v2` | Anchor claim | Address | Gateway Service | BoundByHostBinding |
 | DomainControl | `anchor.domain-control/v1` | Anchor claim | Resource | Gateway Service | Forbidden |
 | AuthorityDelegation | `credential.authority-delegation/v2` | Provider VC | HostedPrincipal | ChainOwner governance | AnyActiveHostBinding |
 | HostLicense | `credential.host-license/v1` | Provider VC | Host | Advanced Service | Required |

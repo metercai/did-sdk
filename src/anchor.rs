@@ -20,7 +20,7 @@ use crate::keyvault_core::crypto::{decode_did_key_pubkey, ed25519};
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value")]
 pub enum AnchorSubject {
-    /// Email subject for an EmailBinding / KeyEncryption anchor.
+    /// Email subject for an EmailBinding anchor.
     Email(String),
     /// Domain subject for a DomainControl anchor.
     Domain(String),
@@ -50,8 +50,6 @@ pub enum AnchorType {
     IssuedVc,
     /// Gateway access.
     GatewayAccess,
-    /// Key-encryption public key.
-    KeyEncryption,
     /// Host current HostKeyBinding chain/currentness Anchor.
     HostIdentityAnchor,
     /// Custom type registered by the backend.
@@ -84,10 +82,9 @@ impl AnchorType {
     #[must_use]
     pub fn profile_class(&self) -> AnchorProfileClass {
         match self {
-            Self::EmailBinding
-            | Self::KeyEncryption
-            | Self::DomainControl
-            | Self::HostIdentityAnchor => AnchorProfileClass::Core,
+            Self::EmailBinding | Self::DomainControl | Self::HostIdentityAnchor => {
+                AnchorProfileClass::Core
+            }
             Self::IssuedVc => AnchorProfileClass::Extension,
             Self::DidDocument
             | Self::Warrant
@@ -109,7 +106,6 @@ impl AnchorType {
             Self::OrgMembership => "OrgMembership",
             Self::IssuedVc => "IssuedVc",
             Self::GatewayAccess => "GatewayAccess",
-            Self::KeyEncryption => "KeyEncryption",
             Self::HostIdentityAnchor => "HostIdentityAnchor",
             Self::Custom(name) => name,
         }
@@ -124,7 +120,6 @@ mod tests {
     fn anchor_type_profile_classes_follow_the_owner_catalog() {
         for ty in [
             AnchorType::EmailBinding,
-            AnchorType::KeyEncryption,
             AnchorType::DomainControl,
             AnchorType::HostIdentityAnchor,
         ] {

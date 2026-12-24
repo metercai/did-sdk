@@ -13,9 +13,10 @@ SIGNER_DID = "did:key:z6MkehRgf7yJbgaGfYsdoAsKdBPE3dj2CYhowQdcjqSJgvVd"
 EMAIL = "alice@example.com"
 DID = "did:key:z6MkTestDid"
 ISSUER_DID = "did:key:z6MkTestIssuer"
-EMAIL_BINDING_PROFILE = "anchor.email-binding/v1"
+EMAIL_BINDING_PROFILE = "anchor.email-binding/v2"
+KEY_AGREEMENT_PUBLIC_KEY = "foWHoS3zKhJZPeXs5xtCqo157CAUMFqFKcMatb_uuhg"
 EMAIL_BINDING_PAYLOAD_HASH = (
-    "blake2b:6b9197cf5313cd1e495bc4a4a7eb9edc30a730c3ae16a7b0c7c0cdfefa41d308"
+    "blake2b:458cca605f7cd490bed7707f79c839f9c1adcb423e4ce21c9f90b88901d99310"
 )
 
 
@@ -110,7 +111,10 @@ def test_verify_hosted_anchor_claim_checks_profile_host_evidence():
             "subject_host": host.host_id,
             "service_id": "service:test",
             "delegated_by_did": None,
-            "public_payload": None,
+            "public_payload": {
+                "did": DID,
+                "keyAgreementPublicKey": KEY_AGREEMENT_PUBLIC_KEY,
+            },
             "issuer_host": issuer_host,
         }
         signing_input = DidSdk.anchor_host_evidence_v1_bytes(
@@ -126,11 +130,20 @@ def test_verify_hosted_anchor_claim_checks_profile_host_evidence():
             "subject": {"kind": "Email", "value": EMAIL},
             "service_id": "service:test",
             "profile": EMAIL_BINDING_PROFILE,
+            "public_payload": {
+                "did": DID,
+                "keyAgreementPublicKey": KEY_AGREEMENT_PUBLIC_KEY,
+            },
             "issuer_host": issuer_host,
             "issuer_host_proof": proof,
             "subject_host": host.host_id,
         }
-        context = {"kind": "EmailBinding", "did": DID, "email": EMAIL}
+        context = {
+            "kind": "EmailBinding",
+            "did": DID,
+            "email": EMAIL,
+            "key_agreement_public_key": KEY_AGREEMENT_PUBLIC_KEY,
+        }
 
         DidSdk.verify_hosted_anchor_claim(anchor, context)
         with pytest.raises(InvalidArgumentError):

@@ -269,6 +269,23 @@ pub(crate) fn validate_local_id(
                 ));
             }
         }
+        KeyNamespace::AddressKeyAgreement => {
+            let encoded = local_id.strip_prefix("x25519_").ok_or_else(|| {
+                KeyVaultError::InvalidKeyFormat(format!(
+                    "invalid X25519 local id for {namespace:?}: expected x25519_ prefix"
+                ))
+            })?;
+            let bytes = hex::decode(encoded).map_err(|error| {
+                KeyVaultError::InvalidKeyFormat(format!(
+                    "invalid X25519 local id for {namespace:?}: {error}"
+                ))
+            })?;
+            if bytes.len() != 32 {
+                return Err(KeyVaultError::InvalidKeyFormat(format!(
+                    "invalid X25519 local id for {namespace:?}: expected 32 bytes"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -287,6 +304,7 @@ fn key_files_exist(index_path: &Path) -> Result<bool, KeyVaultError> {
         KeyNamespace::IssuerDid,
         KeyNamespace::Attestation,
         KeyNamespace::HostRoot,
+        KeyNamespace::AddressKeyAgreement,
     ] {
         directories.push(root.join(namespace.dir_name()));
     }

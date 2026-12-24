@@ -24,6 +24,8 @@ pub enum KeyNamespace {
     /// Host 根秘密（HostSeed）的 namespace。该 namespace 只能通过 secret API 存取，
     /// 不是签名 key namespace。
     HostRoot,
+    /// 地址 X25519 子钥（由同一地址的 Ed25519 key 域分离派生）。
+    AddressKeyAgreement,
 }
 
 impl KeyNamespace {
@@ -38,6 +40,7 @@ impl KeyNamespace {
             Self::IssuerDid => "issuer-did/",
             Self::Attestation => "attestation/",
             Self::HostRoot => "host-root/",
+            Self::AddressKeyAgreement => "address-key-agreement/",
         }
     }
 
@@ -52,6 +55,7 @@ impl KeyNamespace {
             Self::IssuerDid => "issuer-did",
             Self::Attestation => "attestation",
             Self::HostRoot => "host-root",
+            Self::AddressKeyAgreement => "address-key-agreement",
         }
     }
 
@@ -71,6 +75,8 @@ impl KeyNamespace {
             Some(Self::IssuerDid)
         } else if key_id.starts_with(Self::Attestation.prefix()) {
             Some(Self::Attestation)
+        } else if key_id.starts_with(Self::AddressKeyAgreement.prefix()) {
+            Some(Self::AddressKeyAgreement)
         } else if key_id.starts_with(Self::HostRoot.prefix()) {
             Some(Self::HostRoot)
         } else {
@@ -88,7 +94,8 @@ impl KeyNamespace {
             Self::ServiceDid => 0x04,
             Self::IssuerDid => 0x05,
             Self::Attestation => 0x06,
-            Self::HostRoot => 0x08,
+            Self::AddressKeyAgreement => 0x08,
+            Self::HostRoot => 0x09,
         }
     }
 
@@ -102,7 +109,8 @@ impl KeyNamespace {
             0x04 => Some(Self::ServiceDid),
             0x05 => Some(Self::IssuerDid),
             0x06 => Some(Self::Attestation),
-            0x08 => Some(Self::HostRoot),
+            0x08 => Some(Self::AddressKeyAgreement),
+            0x09 => Some(Self::HostRoot),
             _ => None,
         }
     }
@@ -117,6 +125,7 @@ impl KeyNamespace {
             | Self::ServiceDid
             | Self::IssuerDid
             | Self::Attestation => KeyAlgorithm::Ed25519,
+            Self::AddressKeyAgreement => KeyAlgorithm::X25519,
             // HostRoot is a secret namespace, not a signing namespace. The placeholder keeps
             // the infallible mapping; secret entry validation never calls this method.
             Self::HostRoot => KeyAlgorithm::Ed25519,
@@ -138,6 +147,8 @@ pub enum KeyAlgorithm {
     Ed25519,
     /// sr25519。
     Sr25519,
+    /// X25519（地址 key-agreement 子钥）。
+    X25519,
 }
 
 impl KeyAlgorithm {
@@ -146,6 +157,7 @@ impl KeyAlgorithm {
         match self {
             Self::Ed25519 => 0x01,
             Self::Sr25519 => 0x02,
+            Self::X25519 => 0x03,
         }
     }
 
@@ -154,6 +166,7 @@ impl KeyAlgorithm {
         match value {
             0x01 => Some(Self::Ed25519),
             0x02 => Some(Self::Sr25519),
+            0x03 => Some(Self::X25519),
             _ => None,
         }
     }
@@ -222,6 +235,8 @@ pub enum PublicKey {
     Ed25519([u8; 32]),
     /// sr25519 公钥。
     Sr25519([u8; 32]),
+    /// X25519 公钥。
+    X25519([u8; 32]),
 }
 
 /// 私钥对枚举。故意不实现 `Clone` / `Serialize` / `Debug`。
@@ -230,6 +245,8 @@ pub enum Keypair {
     Ed25519(SigningKey),
     /// sr25519 私钥。
     Sr25519(SecretKey),
+    /// X25519 私钥。
+    X25519(x25519_dalek::StaticSecret),
 }
 
 /// KeyVault 错误。
@@ -268,6 +285,9 @@ pub enum KeyVaultError {
     /// 密钥派生失败。
     #[error("Key derivation failed: {0}")]
     DerivationFailed(String),
+    /// X25519 key agreement 失败（包含非贡献对端公钥）。
+    #[error("Key agreement failed: {0}")]
+    AgreementFailed(String),
     /// 用户拒绝签名（为未来设备安全区预留）。
     #[error("User rejected signing")]
     UserRejected,
@@ -355,6 +375,34 @@ pub trait KeyVault: Send + Sync {
         length: usize,
     ) -> Result<DerivedSecret, KeyVaultError> {
         let _ = (key_id, expected_namespace, context, length);
+        Err(KeyVaultError::Unsupported)
+    }
+
+    /// 从地址 Ed25519 key 派生并保存 X25519 key-agreement 子钥。
+    ///
+    /// 只接受 `client-did/` 下的 Ed25519 地址 key。子钥在 KeyVault 内部用
+    /// HKDF-SHA-256（`info = "did-ddk/address-key-agreement/v1"`）从 Ed25519 seed 派生，
+    /// 存放在 `address-key-agreement/` namespace；Ed25519 seed 不离开 KeyVault。
+    /// 同一地址 key 重复派生是幂等的，返回同一个 [`KeyId`]。
+    ///
+    /// 默认实现返回 `Unsupported`。
+    async fn derive_x25519(&self, address_key_id: &KeyId) -> Result<KeyId, KeyVaultError> {
+        let _ = address_key_id;
+        Err(KeyVaultError::Unsupported)
+    }
+
+    /// 用本地 X25519 key-agreement key 与对端公钥做 X25519，返回 32 字节共享秘密。
+    ///
+    /// 只接受 `address-key-agreement/` 下的 X25519 key。共享秘密非贡献（对端为低阶/全零）
+    /// 时 fail closed。返回值不可序列化/打印，并在析构时清零。
+    ///
+    /// 默认实现返回 `Unsupported`。
+    async fn x25519_agree(
+        &self,
+        key_id: &KeyId,
+        peer_public_key: &[u8; 32],
+    ) -> Result<DerivedSecret, KeyVaultError> {
+        let _ = (key_id, peer_public_key);
         Err(KeyVaultError::Unsupported)
     }
 

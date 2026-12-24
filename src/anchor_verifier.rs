@@ -10,10 +10,9 @@
 //!    host-grounded evidence.
 //!
 //! The default registry is deliberately small and fail-closed. It contains AnchorProof v1 and
-//! only the stable claim verifiers that can be registered without the EmailBinding v2 work:
-//! DomainControl v1 and HostIdentityAnchor v1. EmailBinding v2 is added by registering its
-//! claim verifier explicitly once that claim lands; EmailBinding v1, KeyEncryption, IssuedVc
-//! (an extension) and removed Anchor types are not accepted by the default registry.
+//! the three owner-approved claim verifiers: EmailBinding anchor v2 (`anchor.email-binding/v2`),
+//! DomainControl v1 and HostIdentityAnchor v1. EmailBinding v1, KeyEncryption, IssuedVc (an
+//! extension) and removed Anchor types are not accepted by the default registry.
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -26,12 +25,13 @@ use crate::anchor::{
     AnchorProof, AnchorRecord, AnchorType, AnchorVerificationError, verify_anchor_active,
 };
 use crate::anchor_claim::{
-    AnchorClaimContext, AnchorClaimError, canonical_domain, verify_anchor_type_claim_only,
+    AnchorClaimContext, AnchorClaimError, canonical_domain, canonical_email,
+    decode_key_agreement_public_key, verify_anchor_type_claim_only,
 };
-use crate::anchor_host::verify_hosted_anchor_claim;
+use crate::anchor_host::{HostedAnchorClaimError, verify_hosted_anchor_claim};
 use crate::host::{HOST_IDENTITY_ANCHOR_PROFILE, HostIdentityAnchor};
 use crate::keyvault_core::crypto::{decode_did_key_pubkey, ed25519};
-use crate::profile::DOMAIN_CONTROL_PROFILE;
+use crate::profile::{DOMAIN_CONTROL_PROFILE, EMAIL_BINDING_PROFILE};
 
 /// Signing domain for AnchorProof version 1.
 pub const ANCHOR_PROOF_V1_DOMAIN: &str = "AnchorProof-v1";
@@ -426,6 +426,93 @@ impl AnchorClaimVerifier for DomainControlClaimVerifier {
     }
 }
 
+/// Verified EmailBinding anchor v2 claim.
+///
+/// The claim carries the address `did:key`, the canonical email address and the X25519
+/// `keyAgreementPublicKey` published in `record.public_payload`. All three are covered by the
+/// EmailBinding v2 preimage hash, the issuer Host evidence and the AnchorProof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmailBindingClaim {
+    /// Address `did:key` DID.
+    pub did: String,
+    /// Canonical lower-case bare email address.
+    pub email: String,
+    /// Canonical unpadded base64url encoding of the 32-byte X25519 public key.
+    pub key_agreement_public_key: String,
+}
+
+impl EmailBindingClaim {
+    /// Decodes the 32-byte X25519 key-agreement public key.
+    pub fn key_agreement_public_key_bytes(&self) -> Result<[u8; 32], AnchorClaimError> {
+        decode_key_agreement_public_key(&self.key_agreement_public_key)
+    }
+}
+
+impl AnchorClaim for EmailBindingClaim {
+    fn key(&self) -> AnchorClaimKey {
+        AnchorClaimKey::new(
+            AnchorType::EmailBinding,
+            Some(EMAIL_BINDING_PROFILE.to_string()),
+        )
+    }
+}
+
+/// Verifier for `EmailBinding` anchors at `anchor.email-binding/v2`.
+///
+/// It checks the exact profile, Host evidence, the EmailBinding v2 preimage hash (including
+/// `keyAgreementPublicKey`), the matching `public_payload` and the `subject_host` rule.
+/// EmailBinding v1 and the retired KeyEncryption claim are not accepted.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EmailBindingClaimVerifier;
+
+impl AnchorClaimVerifier for EmailBindingClaimVerifier {
+    fn key(&self) -> AnchorClaimKey {
+        AnchorClaimKey::new(
+            AnchorType::EmailBinding,
+            Some(EMAIL_BINDING_PROFILE.to_string()),
+        )
+    }
+
+    fn verify(
+        &self,
+        record: &AnchorRecord,
+        ctx: &AnchorClaimContext<'_>,
+    ) -> Result<Box<dyn AnchorClaim>, AnchorClaimError> {
+        if record.anchor_type != AnchorType::EmailBinding {
+            return Err(AnchorClaimError::TypeMismatch {
+                expected: "EmailBinding",
+                actual: record.anchor_type.clone(),
+            });
+        }
+        if record.profile.as_deref() != Some(EMAIL_BINDING_PROFILE) {
+            return Err(AnchorClaimError::ProfileMismatch {
+                expected: Some(EMAIL_BINDING_PROFILE.to_string()),
+                actual: record.profile.clone(),
+            });
+        }
+        let AnchorClaimContext::EmailBinding {
+            did,
+            email,
+            key_agreement_public_key,
+        } = ctx
+        else {
+            return Err(AnchorClaimError::TypeMismatch {
+                expected: "EmailBinding",
+                actual: record.anchor_type.clone(),
+            });
+        };
+        verify_hosted_anchor_claim(record, ctx).map_err(|error| match error {
+            HostedAnchorClaimError::Claim(error) => error,
+            other => AnchorClaimError::HostEvidence(other.to_string()),
+        })?;
+        Ok(Box::new(EmailBindingClaim {
+            did: (*did).to_string(),
+            email: canonical_email(email)?,
+            key_agreement_public_key: key_agreement_public_key.trim().to_string(),
+        }))
+    }
+}
+
 /// Verifier for `HostIdentityAnchor` anchors at `host.identity-anchor/v1`.
 ///
 /// The Anchor record must carry the `host.identity-anchor/v1` top-level profile; the embedded
@@ -599,8 +686,8 @@ pub enum AnchorError {
 
 /// Anchor verifier facade with frozen default registries and explicit extension registration.
 ///
-/// Default registry: AnchorProof v1, DomainControl v1 and HostIdentityAnchor v1. EmailBinding v2
-/// becomes available by registering its claim verifier; all other claim keys fail closed.
+/// Default registry: AnchorProof v1, EmailBinding v2, DomainControl v1 and HostIdentityAnchor v1.
+/// All other claim keys fail closed.
 pub struct AnchorVerifier {
     roots: AnchorProofRoots,
     proof_verifiers: BTreeMap<u8, Box<dyn AnchorProofVerifier>>,
@@ -619,6 +706,10 @@ impl AnchorVerifier {
         )]);
         let claim_verifiers: HashMap<AnchorClaimKey, Box<dyn AnchorClaimVerifier>> =
             HashMap::from([
+                (
+                    EmailBindingClaimVerifier.key(),
+                    Box::new(EmailBindingClaimVerifier) as Box<dyn AnchorClaimVerifier>,
+                ),
                 (
                     DomainControlClaimVerifier.key(),
                     Box::new(DomainControlClaimVerifier) as Box<dyn AnchorClaimVerifier>,

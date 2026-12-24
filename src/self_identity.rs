@@ -815,7 +815,7 @@ impl SelfIdentityManager {
         }
         match self.vault.public_key(key_id).await.map_err(map_vault_err)? {
             PublicKey::Ed25519(bytes) => Ok(crate::keyvault_core::crypto::encode_did_key(&bytes)),
-            PublicKey::Sr25519(_) => Err(DidSdkError::UnsupportedDidMethod(
+            PublicKey::Sr25519(_) | PublicKey::X25519(_) => Err(DidSdkError::UnsupportedDidMethod(
                 "self identity requires an Ed25519 key".into(),
             )),
         }
@@ -971,7 +971,7 @@ impl SelfIdentityManager {
                 Ok(PublicKey::Ed25519(bytes)) => {
                     Some(crate::keyvault_core::crypto::encode_did_key(&bytes))
                 }
-                Ok(PublicKey::Sr25519(_)) => None,
+                Ok(PublicKey::Sr25519(_) | PublicKey::X25519(_)) => None,
                 Err(KeyVaultError::KeyNotFound(_)) => None,
                 Err(error) => return Err(map_vault_err(error)),
             }
@@ -1058,7 +1058,7 @@ impl SelfIdentityManager {
                 Ok(PublicKey::Ed25519(bytes)) => {
                     crate::keyvault_core::crypto::encode_did_key(&bytes)
                 }
-                Ok(PublicKey::Sr25519(_)) => {
+                Ok(PublicKey::Sr25519(_) | PublicKey::X25519(_)) => {
                     return Err(DidSdkError::SelfIdentityBindingInvalid);
                 }
                 Err(KeyVaultError::KeyNotFound(_)) => {

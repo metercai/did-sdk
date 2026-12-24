@@ -93,11 +93,8 @@ enum AnchorClaimContextInput {
     EmailBinding {
         did: String,
         email: String,
-    },
-    KeyEncryption {
-        did: String,
-        email: String,
-        enc_pub_b64: String,
+        #[serde(alias = "keyAgreementPublicKey")]
+        key_agreement_public_key: String,
     },
     DomainControl {
         domain: String,
@@ -108,17 +105,14 @@ enum AnchorClaimContextInput {
 impl AnchorClaimContextInput {
     fn as_claim_context(&self) -> did_sdk::anchor_claim::AnchorClaimContext<'_> {
         match self {
-            Self::EmailBinding { did, email } => {
-                did_sdk::anchor_claim::AnchorClaimContext::EmailBinding { did, email }
-            }
-            Self::KeyEncryption {
+            Self::EmailBinding {
                 did,
                 email,
-                enc_pub_b64,
-            } => did_sdk::anchor_claim::AnchorClaimContext::KeyEncryption {
+                key_agreement_public_key,
+            } => did_sdk::anchor_claim::AnchorClaimContext::EmailBinding {
                 did,
                 email,
-                enc_pub_b64,
+                key_agreement_public_key,
             },
             Self::DomainControl {
                 domain,

@@ -94,6 +94,9 @@ pub(crate) fn map_vault_err(error: KeyVaultError) -> DidSdkError {
         KE::DerivationFailed(message) => {
             DidSdkError::SigningFailed(format!("key derivation failed: {message}"))
         }
+        KE::AgreementFailed(message) => {
+            DidSdkError::SigningFailed(format!("key agreement failed: {message}"))
+        }
         KE::IoError(message) => DidSdkError::BackendUnavailable(message),
         KE::InvalidKeyFormat(message) => DidSdkError::InvalidKeyFormat(message),
         KE::DecryptionFailed => DidSdkError::DecryptionFailed,

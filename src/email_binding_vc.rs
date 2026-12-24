@@ -36,7 +36,8 @@ pub struct EmailBindingVcIssueRequest {
     pub subject_host: String,
     /// Optional RFC3339 expiration date.
     pub expiration_date: Option<String>,
-    /// Optional standard W3C credentialStatus object/array.
+    /// Optional standard W3C credentialStatus object/array. For a current EmailBinding VC this
+    /// references the same EmailBinding anchor v2 (`anchorId`), not a separate key authority.
     pub credential_status: Option<serde_json::Value>,
 }
 
@@ -382,12 +383,18 @@ mod tests {
         let holder_did = sdk.generate_did_key().await.unwrap();
         let (runtime, _runtime_dir) = initialize_test_main().await;
         let host = runtime.context();
+        let anchor_id = "anchor:email-binding-v2";
+        let credential_status = json!({
+            "id": format!("chain:{anchor_id}"),
+            "type": "AnchorStatus",
+            "anchorId": anchor_id,
+        });
         let request = EmailBindingVcIssueRequest {
             holder_did: holder_did.clone(),
             email: "Alice@Example.com".into(),
             subject_host: format!("host_{}", "33".repeat(32)),
             expiration_date: Some("2035-01-01T00:00:00Z".into()),
-            credential_status: None,
+            credential_status: Some(credential_status.clone()),
         };
         let issued = sdk
             .issue_email_binding_vc(
@@ -412,6 +419,11 @@ mod tests {
         assert_eq!(
             issued.credential.credential_subject["id"],
             serde_json::Value::String(holder_did)
+        );
+        assert_eq!(
+            issued.credential.credential_status,
+            Some(credential_status),
+            "credentialStatus must point at the same EmailBinding anchor"
         );
         assert!(issued.credential.host_proof.is_some());
         verify_email_binding_vc_host_evidence(&issued.credential).unwrap();

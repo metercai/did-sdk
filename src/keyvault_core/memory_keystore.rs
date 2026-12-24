@@ -9,6 +9,7 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::keyvault_core::crypto::x25519 as x25519_crypto;
 use crate::keyvault_core::crypto::{account_id_to_ss58, encode_did_key};
 use crate::keyvault_core::{
     DerivedSecret, KeyAlgorithm, KeyId, KeyNamespace, KeyVault, KeyVaultError, Keypair, PublicKey,
@@ -54,6 +55,18 @@ impl MemoryKeystore {
         let local_id = account_id_to_ss58(&public, 42);
         Ok((Keypair::Sr25519(secret), local_id))
     }
+
+    fn generate_x25519() -> Result<(Keypair, String), KeyVaultError> {
+        let mut secret = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut secret[..])
+            .map_err(|e| KeyVaultError::SigningFailed(format!("entropy unavailable: {e}")))?;
+        let public = x25519_crypto::public_key(&secret);
+        let local_id = format!("x25519_{}", hex::encode(public));
+        Ok((
+            Keypair::X25519(x25519_dalek::StaticSecret::from(*secret)),
+            local_id,
+        ))
+    }
 }
 
 #[async_trait]
@@ -76,6 +89,7 @@ impl KeyVault for MemoryKeystore {
         let (keypair, local_id) = match algorithm {
             KeyAlgorithm::Ed25519 => Self::generate_ed25519()?,
             KeyAlgorithm::Sr25519 => Self::generate_sr25519()?,
+            KeyAlgorithm::X25519 => Self::generate_x25519()?,
         };
         let key_id = KeyId::new(namespace, &local_id);
         self.keys
@@ -130,6 +144,9 @@ impl KeyVault for MemoryKeystore {
             Keypair::Sr25519(secret_key) => {
                 Ok(PublicKey::Sr25519(secret_key.to_public().to_bytes()))
             }
+            Keypair::X25519(secret_key) => Ok(PublicKey::X25519(
+                x25519_dalek::PublicKey::from(secret_key).to_bytes(),
+            )),
         }
     }
 
@@ -310,6 +327,118 @@ impl KeyVault for MemoryKeystore {
         self.secrets.write().await.remove(key_id);
         Ok(())
     }
+
+    async fn derive_x25519(&self, address_key_id: &KeyId) -> Result<KeyId, KeyVaultError> {
+        let actual_namespace = address_key_id.namespace().ok_or_else(|| {
+            KeyVaultError::InvalidKeyFormat(format!(
+                "missing namespace prefix: {}",
+                address_key_id.0
+            ))
+        })?;
+        if actual_namespace != KeyNamespace::ClientDid {
+            return Err(KeyVaultError::NamespaceViolation {
+                key: address_key_id.0.clone(),
+                actual: actual_namespace,
+                expected: KeyNamespace::ClientDid,
+            });
+        }
+        let (derived, secret) = {
+            let guard = self.keys.read().await;
+            let Some((namespace, algorithm, keypair)) = guard.get(address_key_id) else {
+                return Err(KeyVaultError::KeyNotFound(address_key_id.0.clone()));
+            };
+            if *namespace != actual_namespace {
+                return Err(KeyVaultError::NamespaceViolation {
+                    key: address_key_id.0.clone(),
+                    actual: *namespace,
+                    expected: actual_namespace,
+                });
+            }
+            if *algorithm != KeyAlgorithm::Ed25519 {
+                return Err(KeyVaultError::AlgorithmMismatch {
+                    key: address_key_id.0.clone(),
+                    actual: *algorithm,
+                    expected: KeyAlgorithm::Ed25519,
+                });
+            }
+            let Keypair::Ed25519(signing_key) = keypair else {
+                return Err(KeyVaultError::AlgorithmMismatch {
+                    key: address_key_id.0.clone(),
+                    actual: *algorithm,
+                    expected: KeyAlgorithm::Ed25519,
+                });
+            };
+            let seed = signing_key.to_bytes();
+            let secret = x25519_crypto::derive_address_agreement_secret(&seed)?;
+            let public = x25519_crypto::public_key(&secret);
+            let derived = KeyId::new(
+                KeyNamespace::AddressKeyAgreement,
+                &format!("x25519_{}", hex::encode(public)),
+            );
+            (derived, *secret)
+        };
+        self.keys
+            .write()
+            .await
+            .entry(derived.clone())
+            .or_insert_with(|| {
+                (
+                    KeyNamespace::AddressKeyAgreement,
+                    KeyAlgorithm::X25519,
+                    Keypair::X25519(x25519_dalek::StaticSecret::from(secret)),
+                )
+            });
+        Ok(derived)
+    }
+
+    async fn x25519_agree(
+        &self,
+        key_id: &KeyId,
+        peer_public_key: &[u8; 32],
+    ) -> Result<DerivedSecret, KeyVaultError> {
+        let actual_namespace = key_id.namespace().ok_or_else(|| {
+            KeyVaultError::InvalidKeyFormat(format!("missing namespace prefix: {}", key_id.0))
+        })?;
+        if actual_namespace != KeyNamespace::AddressKeyAgreement {
+            return Err(KeyVaultError::NamespaceViolation {
+                key: key_id.0.clone(),
+                actual: actual_namespace,
+                expected: KeyNamespace::AddressKeyAgreement,
+            });
+        }
+        let guard = self.keys.read().await;
+        let Some((namespace, algorithm, keypair)) = guard.get(key_id) else {
+            return Err(KeyVaultError::KeyNotFound(key_id.0.clone()));
+        };
+        if *namespace != actual_namespace {
+            return Err(KeyVaultError::NamespaceViolation {
+                key: key_id.0.clone(),
+                actual: *namespace,
+                expected: actual_namespace,
+            });
+        }
+        if *algorithm != KeyAlgorithm::X25519 {
+            return Err(KeyVaultError::AlgorithmMismatch {
+                key: key_id.0.clone(),
+                actual: *algorithm,
+                expected: KeyAlgorithm::X25519,
+            });
+        }
+        let Keypair::X25519(secret_key) = keypair else {
+            return Err(KeyVaultError::AlgorithmMismatch {
+                key: key_id.0.clone(),
+                actual: *algorithm,
+                expected: KeyAlgorithm::X25519,
+            });
+        };
+        let shared = secret_key.diffie_hellman(&x25519_dalek::PublicKey::from(*peer_public_key));
+        if !shared.was_contributory() {
+            return Err(KeyVaultError::AgreementFailed(
+                "x25519 peer public key is not contributory".into(),
+            ));
+        }
+        Ok(DerivedSecret::new(shared.to_bytes().to_vec()))
+    }
 }
 
 fn derive_ed25519_secret(
@@ -339,6 +468,9 @@ fn sign_with(
             let signature = secret_key.sign_simple(b"substrate", payload, &public_key);
             Ok(Signature(signature.to_bytes().to_vec()))
         }
+        (KeyAlgorithm::X25519, Keypair::X25519(_)) => Err(KeyVaultError::SigningFailed(
+            "X25519 keys cannot sign".into(),
+        )),
         _ => Err(KeyVaultError::AlgorithmMismatch {
             key: String::new(),
             actual: algorithm,

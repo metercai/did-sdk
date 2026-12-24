@@ -11,9 +11,11 @@ const SIGNER_DID = "did:key:z6MkehRgf7yJbgaGfYsdoAsKdBPE3dj2CYhowQdcjqSJgvVd";
 const EMAIL = "alice@example.com";
 const DID = "did:key:z6MkTestDid";
 const ISSUER_DID = "did:key:z6MkTestIssuer";
-const EMAIL_BINDING_PROFILE = "anchor.email-binding/v1";
+const EMAIL_BINDING_PROFILE = "anchor.email-binding/v2";
+const KEY_AGREEMENT_PUBLIC_KEY =
+  "foWHoS3zKhJZPeXs5xtCqo157CAUMFqFKcMatb_uuhg";
 const EMAIL_BINDING_PAYLOAD_HASH =
-  "blake2b:6b9197cf5313cd1e495bc4a4a7eb9edc30a730c3ae16a7b0c7c0cdfefa41d308";
+  "blake2b:458cca605f7cd490bed7707f79c839f9c1adcb423e4ce21c9f90b88901d99310";
 
 function anchorRecord(): Record<string, unknown> {
   return {
@@ -115,7 +117,10 @@ describe("anchor verification helpers", () => {
       subject_host: host.hostId,
       service_id: "service:test",
       delegated_by_did: null,
-      public_payload: null,
+      public_payload: {
+        did: DID,
+        keyAgreementPublicKey: KEY_AGREEMENT_PUBLIC_KEY,
+      },
       issuer_host: issuerHost,
     };
     const input = DidSdk.anchorHostEvidenceV1Bytes(
@@ -132,11 +137,20 @@ describe("anchor verification helpers", () => {
       subject: { kind: "Email", value: EMAIL },
       service_id: "service:test",
       profile: EMAIL_BINDING_PROFILE,
+      public_payload: {
+        did: DID,
+        keyAgreementPublicKey: KEY_AGREEMENT_PUBLIC_KEY,
+      },
       issuer_host: issuerHost,
       issuer_host_proof: proof,
       subject_host: host.hostId,
     };
-    const context = { kind: "EmailBinding", did: DID, email: EMAIL };
+    const context = {
+      kind: "EmailBinding",
+      did: DID,
+      email: EMAIL,
+      key_agreement_public_key: KEY_AGREEMENT_PUBLIC_KEY,
+    };
 
     DidSdk.verifyHostedAnchorClaim(anchor, context);
     expect(() =>
