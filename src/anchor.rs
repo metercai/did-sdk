@@ -333,7 +333,7 @@ pub fn verify_attested_anchor(
         AnchorVerificationError::InvalidProof(format!("signature hex: {error}"))
     })?;
     let input = format!(
-        "AnchorAttestation-v1\n{}\n{}\n{}",
+        "AnchorProof-v1\n{}\n{}\n{}",
         attested.proof.nonce, attested.proof.attested_at, attested.anchor_json
     );
     if !ed25519::verify(&public, input.as_bytes(), &signature) {

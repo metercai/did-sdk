@@ -1501,7 +1501,7 @@ nonce and an explicitly selected attestation signer, it:
 6. verifies the Ed25519 signature over:
 
    ```text
-   AnchorAttestation-v1\n{nonce}\n{attested_at}\n{anchor_json}
+   AnchorProof-v1\n{nonce}\n{attested_at}\n{anchor_json}
    ```
 
    where `{anchor_json}` is the exact signed JSON text.
@@ -1573,7 +1573,7 @@ adapters. Product clients use the built-in `ChainOwnerTrustDomain` preload API:
   roots with any-of semantics. See `ChainOwner-Trust-Bundle.md`.
 
 A source is a host-defined trust-domain label; the store does not discover it from network
-responses. The current profile verifies the G8/`AnchorAttestation-v1` attestation scheme;
+responses. The current profile verifies the G8/`AnchorProof-v1` attestation scheme;
 different trust proof schemes (for example future distributed-ledger proofs) require a separate
 verifier behind the same anchor-record/VC-binding boundary.
 

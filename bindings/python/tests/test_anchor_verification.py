@@ -48,7 +48,7 @@ def g8_fixture():
     anchor_json = json.dumps(anchor, separators=(",", ":"))
     nonce = "bm9uY2U"
     attested_at = 1_700_000_000
-    preimage = f"AnchorAttestation-v1\n{nonce}\n{attested_at}\n{anchor_json}"
+    preimage = f"AnchorProof-v1\n{nonce}\n{attested_at}\n{anchor_json}"
     signature = DidSdk.ed25519_sign_with_seed(SEED, preimage.encode())
     return {
         "anchor_json": anchor_json,

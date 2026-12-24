@@ -45,7 +45,7 @@ function g8Fixture() {
   const anchorJson = JSON.stringify(anchor);
   const nonce = "bm9uY2U";
   const attestedAt = 1_700_000_000;
-  const input = `AnchorAttestation-v1\n${nonce}\n${attestedAt}\n${anchorJson}`;
+  const input = `AnchorProof-v1\n${nonce}\n${attestedAt}\n${anchorJson}`;
   const signature = DidSdk.ed25519SignWithSeed(SEED, Buffer.from(input));
   const attested = {
     anchor_json: anchorJson,

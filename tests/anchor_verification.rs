@@ -60,7 +60,7 @@ fn record(anchor_id: &str, payload_hash: &str, issuer: &str) -> AnchorRecord {
 fn make_attested(record: &AnchorRecord, seed: &[u8; 32]) -> AttestedAnchor {
     let anchor_json = serde_json::to_string(record).unwrap();
     let seed_signer = signer_did(seed);
-    let input = format!("AnchorAttestation-v1\n{NONCE}\n1700000000\n{anchor_json}");
+    let input = format!("AnchorProof-v1\n{NONCE}\n1700000000\n{anchor_json}");
     AttestedAnchor {
         anchor_json,
         proof: AnchorProof {
