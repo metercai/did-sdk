@@ -3,7 +3,6 @@
 //! - 单一 `DidSdk`：本地密钥、显式 DID 签名、VC 钱包与校验；
 //! - 非原生 DID 通过 `DidResolver` 注入。
 
-pub mod actor;
 pub mod anchor;
 pub mod anchor_claim;
 pub mod anchor_host;
@@ -12,7 +11,6 @@ pub mod config;
 pub mod email_binding_vc;
 pub mod error;
 pub mod host;
-pub mod host_id;
 pub mod keyvault_core;
 pub mod profile;
 pub mod provider;
@@ -35,10 +33,6 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use crate::core::{SdkCore, map_vault_err};
 use crate::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault};
 
-pub use actor::{
-    ActorContext, ActorContextError, ActorRoleAuthorizer, PrincipalHostBindingRef, PrincipalRef,
-    RoleRef, VerifiedActor,
-};
 pub use anchor::{
     AnchorProfileClass, AnchorProof, AnchorRecord, AnchorSubject, AnchorType,
     AnchorVerificationError, AttestedAnchor, TrustAnchorStore, verify_anchor_active,
@@ -69,7 +63,6 @@ pub use email_binding_vc::{
 };
 pub use error::DidSdkError;
 pub use host::{HOST_STATE_DOCUMENT_ID, HOST_STATE_DOCUMENT_KIND, host_initialized};
-pub use host_id::{canonical_host_home, derive_host_self_id, machine_fingerprint};
 pub use profile::{
     AUTHORITY_DELEGATION_PROFILE, CredentialFormat, CredentialIssuerAuthority, CredentialKind,
     CredentialProfile, CredentialProfileKind, CredentialSubjectKind, DOMAIN_CONTROL_PROFILE,
