@@ -26,7 +26,6 @@ mod core;
 pub mod crypto;
 pub mod did;
 pub mod resolver;
-pub mod self_identity;
 mod storage;
 mod vc;
 
@@ -95,11 +94,6 @@ pub use provider::{
     issue_service_identity_binding, verify_chain_account_sr25519_authority_proof,
 };
 pub use resolver::DidResolver;
-pub use self_identity::{
-    FileSelfIdentityStateStore, MemorySelfIdentityStateStore, SelfIdentity,
-    SelfIdentityBindingProvider, SelfIdentityBindingVerification, SelfIdentityBindingView,
-    SelfIdentityManager, SelfIdentityState, SelfIdentityStateStore,
-};
 pub use server_request::{
     AuthorizationRequest, AutoConfirmHandler, RequestHandler, SignatureRequest, VcIssueRequest,
     VpRequest,

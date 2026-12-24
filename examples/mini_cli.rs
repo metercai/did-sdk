@@ -1,15 +1,15 @@
-//! Self Identity end-to-end example.
+//! did-sdk end-to-end example.
 //!
-//! Shows a host-provided `KeyVault`, Self Identity bootstrap and DID rotation, signing
-//! with the derived DID, VC issuance and encrypted wallet storage, and a selective
-//! disclosure presentation with verification.
+//! Shows a host-provided `KeyVault`, did:key generation, signing with the local DID,
+//! VC issuance and encrypted wallet storage, and a selective disclosure presentation
+//! with verification.
 
 use std::sync::Arc;
 
-use did_sdk::keyvault_core::{KeyNamespace, KeyVault, MemoryKeystore};
+use did_sdk::keyvault_core::{KeyVault, MemoryKeystore};
 use did_sdk::{
-    AutoConfirmHandler, DidSdkConfig, FileSelfIdentityStateStore, SelectiveVpRequest,
-    SelfIdentityManager, SigningContext, build_did_sdk_with_vault,
+    AutoConfirmHandler, DidSdkConfig, SelectiveVpRequest, SigningContext,
+    build_did_sdk_with_vault,
 };
 use secrecy::SecretString;
 use serde_json::json;
@@ -27,32 +27,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sdk = build_did_sdk_with_vault(&config, vault.clone())?;
     sdk.set_request_handler(Arc::new(AutoConfirmHandler));
 
-    // Self Identity: bootstrap an identity in the same KeyVault, then rotate its DID.
-    let manager = SelfIdentityManager::open(
-        vault.clone(),
-        KeyNamespace::ClientDid,
-        None,
-        Arc::new(FileSelfIdentityStateStore::new(
-            dir.path().join("self-identity.json"),
-        )),
-    )
-    .await?;
-    let host_home = did_sdk::canonical_host_home(dir.path())?;
-    let host_id = did_sdk::derive_host_self_id(&host_home, "example-machine")?;
-    let initial = manager.create(&host_id, Some("mail-service")).await?;
-    let identity = manager.rotate(&initial.self_id).await?;
-    let history = manager.history(&identity.self_id).await?;
-    let vault_keys = vault.list_keys(Some(KeyNamespace::ClientDid)).await?;
-
-    // Use the active Self Identity DID as the SDK's local signing DID.
-    let local = sdk
-        .attach_did_key(
-            &identity.active_did,
-            identity.key_id.clone(),
-            Some("mail-service".into()),
-        )
-        .await?;
-    sdk.set_active_did(&local.did)?;
+    // One local did:key identity for signing; did:key is derived from the KeyVault key.
+    let active_did = sdk.generate_did_key().await?;
 
     let signing_context = SigningContext {
         purpose: "self-identity-demo".into(),
@@ -60,21 +36,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         requestor: None,
     };
     let signature = sdk
-        .sign_with_did(
-            &identity.active_did,
-            b"hello self identity",
-            signing_context,
-        )
+        .sign_with_did(&active_did, b"hello did:key", signing_context)
         .await?;
     let signature_verified = sdk
-        .verify_with_did(&identity.active_did, b"hello self identity", &signature.0)
+        .verify_with_did(&active_did, b"hello did:key", &signature.0)
         .await?;
 
     // VC wallet: issue a credential with two disclosable claims and store it encrypted.
     let claims = json!({
         "type": "ContactCredential",
         "credentialSubject": {
-            "id": identity.active_did,
+            "id": active_did,
             "name": "Alice",
             "email": "alice@example.com"
         }
@@ -101,10 +73,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     let vp_verification = sdk.verify_vp(&vp, "challenge-demo").await?;
 
-    println!("self_id={}", identity.self_id);
-    println!("active_did={}", identity.active_did);
-    println!("did_rotation_history={}", history.len());
-    println!("keyvault_keys={}", vault_keys.len());
+    println!("active_did={active_did}");
     println!("signature_verified={signature_verified}");
     println!("vc_verified={}", vc_verification.verified);
     println!("stored_vc_hash={vc_hash}");
