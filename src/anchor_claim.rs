@@ -61,6 +61,14 @@ pub enum AnchorClaimError {
     /// A profile-bearing AnchorRecord failed Host/profile evidence verification.
     #[error("invalid Anchor host evidence: {0}")]
     HostEvidence(String),
+    /// The record's Anchor profile does not match the exact profile handled by a claim verifier.
+    #[error("anchor profile mismatch: expected {expected:?}, got {actual:?}")]
+    ProfileMismatch {
+        /// Profile required by the claim verifier.
+        expected: Option<String>,
+        /// Profile carried by the Anchor record.
+        actual: Option<String>,
+    },
 }
 
 /// Evidence required to rebuild one type-level Anchor claim.

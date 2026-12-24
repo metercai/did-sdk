@@ -7,6 +7,7 @@ pub mod actor;
 pub mod anchor;
 pub mod anchor_claim;
 pub mod anchor_host;
+pub mod anchor_verifier;
 pub mod config;
 pub mod email_binding_vc;
 pub mod error;
@@ -44,10 +45,19 @@ pub use anchor::{
     AnchorVerificationError, AttestedAnchor, TrustAnchorStore, verify_anchor_active,
     verify_attested_anchor, verify_attested_vc_anchor, verify_vc_anchor_binding,
 };
+pub use anchor_claim::{AnchorClaimContext, AnchorClaimError};
 pub use anchor_host::{
     ANCHOR_DOMAIN_CONTROL_ISSUE_PURPOSE, ANCHOR_EMAIL_BINDING_ISSUE_PURPOSE,
     ANCHOR_KEY_ENCRYPTION_ISSUE_PURPOSE, AnchorHostEvidenceClaims, HostedAnchorClaimError,
     verify_hosted_anchor_claim,
+};
+pub use anchor_verifier::{
+    ANCHOR_PROOF_V1_DOMAIN, ANCHOR_PROOF_V1_VERSION, AnchorClaim, AnchorClaimKey,
+    AnchorClaimVerifier, AnchorError, AnchorEvidence, AnchorProofError, AnchorProofRoots,
+    AnchorProofV1Verifier, AnchorProofVerifier, AnchorVerifier, DomainControlClaim,
+    DomainControlClaimVerifier, Expectation, HostIdentityAnchorClaimVerifier, IssuedVcClaim,
+    IssuedVcClaimVerifier, VerifiedAnchor, VerifiedHostIdentityAnchor,
+    anchor_proof_v1_signing_input,
 };
 pub use config::{
     DidSdkConfig, KeyVaultConfig, build_did_sdk, build_did_sdk_with_vault,
