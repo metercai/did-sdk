@@ -11,7 +11,7 @@
 //!
 //! The default registry is deliberately small and fail-closed. It contains AnchorProof v1 and
 //! the three owner-approved claim verifiers: EmailBinding anchor v2 (`anchor.email-binding/v2`),
-//! DomainControl v1 and HostIdentityAnchor v1. EmailBinding v1, KeyEncryption, IssuedVc (an
+//! DomainControl v1 and HostIdentityAnchor v1. EmailBinding v1, retired encryption claims, IssuedVc (an
 //! extension) and removed Anchor types are not accepted by the default registry.
 
 use std::any::Any;
@@ -461,7 +461,7 @@ impl AnchorClaim for EmailBindingClaim {
 ///
 /// It checks the exact profile, Host evidence, the EmailBinding v2 preimage hash (including
 /// `keyAgreementPublicKey`), the matching `public_payload` and the `subject_host` rule.
-/// EmailBinding v1 and the retired KeyEncryption claim are not accepted.
+/// EmailBinding v1 and retired encryption claims are not accepted.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EmailBindingClaimVerifier;
 

@@ -108,7 +108,6 @@ mod tests {
             "Delegation",
             "OrgMembership",
             "GatewayAccess",
-            "KeyEncryption",
             "Custom",
         ] {
             let invalid = serde_json::json!({"kind": kind});
