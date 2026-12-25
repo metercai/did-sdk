@@ -310,7 +310,8 @@ if (!nativeBinding) {
   throw new Error(`Failed to load native binding`)
 }
 
-const { DidSdk, HostRuntime } = nativeBinding
+const { DidSdk, hostInitialized, HostRuntime } = nativeBinding
 
 module.exports.DidSdk = DidSdk
+module.exports.hostInitialized = hostInitialized
 module.exports.HostRuntime = HostRuntime

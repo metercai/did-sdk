@@ -28,12 +28,10 @@ function seedSigner(inputHex: string): string {
 function sibClaims(authority: HostRuntime) {
   return {
     binding_id: "ffi-sib-1",
-    service_id: "service:ffi",
-    subject_did: "did:key:z6MkTestService",
-    binding_target: "service_did",
-    roles: ["service"],
-    scope_kind: "system",
-    scope_id: "service:ffi",
+    service_id: "did:web:service.ffi.example",
+    verification_method: "did:web:service.ffi.example#issuer-mail",
+    role: "issuer",
+    scope: "mail",
     authority_kind: "chain_account",
     authority: AUTHORITY_SS58,
     issued_at: 1_700_000_000,
@@ -72,7 +70,7 @@ describe("HostContext-consuming SIB/AD issuance FFI", () => {
 
     const tampered = {
       ...binding,
-      claims: { ...binding.claims, roles: ["service", "issuer"] },
+      claims: { ...binding.claims, role: "service" },
     };
     expect(() => DidSdk.verifyServiceIdentityBinding(tampered)).toThrow();
 

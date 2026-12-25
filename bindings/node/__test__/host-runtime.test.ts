@@ -16,19 +16,19 @@ describe("HostRuntime", () => {
   test("initializes an explicit Host and exposes signing helpers", async () => {
     const runtime = await HostRuntime.initializeMain(hostHome(), { storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-host-store-")), password: "did-sdk-host-store-password" }, trustRootsFile());
 
-    expect(runtime.hostId).toMatch(/^host_[0-9a-f]{64}$/);
-    expect(runtime.hostDid).toMatch(/^did:key:/);
+    expect(runtime.hostId).toMatch(/^did:key:z6Mk/);
     expect(runtime.hostHome.length).toBeGreaterThan(0);
     expect(runtime.isMain).toBe(true);
+    expect((runtime as any).hostDid).toBeUndefined();
+    expect((runtime as any).rotate).toBeUndefined();
 
     const hostRef = runtime.hostRef();
+    expect(Object.keys(hostRef).sort()).toEqual(["host_id", "host_key_binding_hash"]);
     expect(hostRef.host_id).toBe(runtime.hostId);
-    expect(hostRef.host_did).toBe(runtime.hostDid);
-    expect(hostRef.generation).toBe(1);
 
     const info = runtime.info();
     expect(info.host_id).toBe(runtime.hostId);
-    expect(info.host_did).toBe(runtime.hostDid);
+    expect(info.host_ref).toEqual(hostRef);
     expect(info.is_main).toBe(true);
 
     expect(runtime.signCurrent(Buffer.from("hello")).length).toBe(64);
@@ -37,9 +37,12 @@ describe("HostRuntime", () => {
       "test.execution",
       Buffer.from("payload")
     );
+    expect(proof.profile).toBe("host.execution-proof/v2");
     expect(proof.purpose).toBe("test.execution");
     expect(proof.host_id).toBe(runtime.hostId);
-    expect(proof.host_did).toBe(runtime.hostDid);
+    expect(proof.host_key_binding_hash).toBe(hostRef.host_key_binding_hash);
+    expect(proof.host_did).toBeUndefined();
+    expect(proof.generation).toBeUndefined();
   });
 
   test("opening a missing Host home fails instead of creating a Host", async () => {
@@ -48,24 +51,10 @@ describe("HostRuntime", () => {
     ).rejects.toMatchObject({ code: "DidSdkError" });
   });
 
-  test("rotates to the next HostKeyBinding generation", async () => {
+  test("has no HostKeyBinding rotation API", async () => {
     const runtime = await HostRuntime.initializeMain(hostHome(), { storeRoot: mkdtempSync(join(tmpdir(), "did-sdk-host-store-")), password: "did-sdk-host-store-password" }, trustRootsFile());
-    const previousDid = runtime.hostDid;
-
-    const binding = await runtime.rotate();
-    expect(binding.generation).toBe(2);
-    expect(runtime.hostDid).not.toBe(previousDid);
-    expect(runtime.hostRef().generation).toBe(2);
-
-    const proof = runtime.signExecution(
-      "test.execution",
-      Buffer.from("payload")
-    );
-    expect(proof.generation).toBe(2);
-    expect(proof.host_did).toBe(runtime.hostDid);
-    expect(proof.host_key_binding_hash).toBe(
-      runtime.hostRef().host_key_binding_hash
-    );
+    expect((runtime as any).rotate).toBeUndefined();
+    expect(runtime.hostId).toBe(runtime.hostRef().host_id);
   });
 
   test("child sessions inherit identity without main rotation rights", async () => {
@@ -75,7 +64,7 @@ describe("HostRuntime", () => {
 
     const child = HostRuntime.fromChildSession(session);
     expect(child.hostId).toBe(parent.hostId);
-    expect(child.hostDid).toBe(parent.hostDid);
+    expect(child.hostRef()).toEqual(parent.hostRef());
     expect(child.isMain).toBe(false);
 
     const proof = child.signExecution(
@@ -83,8 +72,7 @@ describe("HostRuntime", () => {
       Buffer.from("payload")
     );
     expect(proof.host_id).toBe(parent.hostId);
-    expect(proof.host_did).toBe(parent.hostDid);
-    await expect(child.rotate()).rejects.toMatchObject({ code: "DidSdkError" });
+    expect((child as any).rotate).toBeUndefined();
   });
 
   test("accepts HostBinding claims and signs HostIdentityAnchor claims", async () => {
@@ -102,24 +90,18 @@ describe("HostRuntime", () => {
       valid_until: null,
       binding_state: "active",
       initial_host_key_binding_hash: hostRef.host_key_binding_hash,
-      initial_hkb_generation: hostRef.generation,
       issuer_host: hostRef,
     };
 
     const acceptance = host.acceptPrincipalHostBinding(claims);
     expect(acceptance.purpose).toBe("host.principal-binding.accept");
     expect(acceptance.host_id).toBe(host.hostId);
-    expect(acceptance.host_did).toBe(host.hostDid);
     expect(acceptance.host_key_binding_hash).toBe(
       hostRef.host_key_binding_hash
     );
-
-    const anchor = host.signHostIdentityAnchorUpdate("anchor:previous");
-    expect(anchor.claim.profile).toBe("host.identity-anchor/v2");
-    expect(anchor.claim.host_key_binding.host_id).toBe(host.hostId);
-    expect(anchor.claim.previous_anchor_id).toBe("anchor:previous");
-    expect(anchor.host_proof.purpose).toBe("host.identity-anchor");
-
+    expect(acceptance.host_did).toBeUndefined();
+    expect(acceptance.generation).toBeUndefined();
+    expect((host as any).signHostIdentityAnchorUpdate).toBeUndefined();
     expect(() => host.signInitialHostIdentityAnchor([])).toThrow();
   });
 

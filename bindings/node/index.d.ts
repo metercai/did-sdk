@@ -41,9 +41,14 @@ export interface JsRequestHandlerEvent {
   anchorIntent?: any
   anchorPayloadHash?: string
 }
+/**
+ * Whether a Host is initialized for this home and Host-scope store.
+ *
+ * Missing Host state returns `false`; store/scope failures are errors. This never creates or
+ * repairs a Host.
+ */
+export declare function hostInitialized(hostHome: string, config?: JsConfigOverrides | undefined | null): Promise<boolean>
 /** did-sdk Node/TypeScript 客户端。 */
-export declare function hostInitialized(hostHome: string, config?: JsConfigOverrides): Promise<boolean>
-
 export declare class DidSdk {
   constructor(overrides?: JsConfigOverrides | undefined | null)
   generateDidKey(): Promise<string>
@@ -114,7 +119,7 @@ export declare class DidSdk {
    */
   static authorHostLicenseGrant(issuerDid: string, claims: any, signer: (arg: string) => any): Promise<any>
   static isServiceIdentityBindingActive(binding: any, now: bigint): boolean
-  /** Compute the immutable PrincipalHostBinding claims hash used by ActorContext. */
+  /** Compute the immutable PrincipalHostBinding claims hash used by the Host authority context. */
   static principalHostBindingHash(binding: any): string
   /**
    * Verify a PrincipalHostBinding's structure, authority proof and both Host proofs.
@@ -141,16 +146,17 @@ export declare class HostRuntime {
   /**
    * Initialize a new Host in an explicit Host home.
    *
-   * `trustRootsFile` first-provisions the single Host trust-roots document from a JSON array of
-   * Ed25519 did:key signer DIDs; when omitted, the compile-time bundle is used. After the first
-   * successful write the file is never read again.
+   * The Host scope DidStore is opened from this configuration (storeRoot/password); the
+   * host scope itself is always `StoreScope::for_host_home(hostHome)`. `trustRootsFile`
+   * first-provisions the single Host trust-roots document from a JSON array of Ed25519
+   * did:key signer DIDs in exactly that file; when omitted, the compile-time bundle is used.
    */
-  static initializeMain(hostHome: string, config?: JsConfigOverrides, trustRootsFile?: string): Promise<HostRuntime>
+  static initializeMain(hostHome: string, config?: JsConfigOverrides | undefined | null, trustRootsFile?: string | undefined | null): Promise<HostRuntime>
   /**
    * Open an existing Host in an explicit Host home. Missing/corrupt state never
    * triggers implicit Host creation.
    */
-  static openMain(hostHome: string, config?: JsConfigOverrides): Promise<HostRuntime>
+  static openMain(hostHome: string, config?: JsConfigOverrides | undefined | null): Promise<HostRuntime>
   /** Stable Host identifier. */
   get hostId(): string
   /** Canonical Host home. */
@@ -163,9 +169,7 @@ export declare class HostRuntime {
   info(): any
   /** Read the verified Host trust-root signer DIDs from the Host store document. */
   trustRoots(): Promise<Array<string>>
-  /**
-   * Replace the whole Host trust-root set (Host main only), signed by the current HostDID.
-   */
+  /** Replace the whole Host trust-root set (Host main only), signed by the current HostDID. */
   replaceTrustRoots(rootDids: Array<string>): Promise<void>
   /** Sign arbitrary bytes with the current HostDID. */
   signCurrent(payload: Buffer): Buffer
@@ -197,6 +201,8 @@ export declare class HostRuntime {
    * signature (hex or `{ signatureHex }`). `authority` is the SS58 chain account.
    */
   issueServiceIdentityBinding(authority: string, claims: any, signer: (arg: string) => any): Promise<any>
+  /** Issue a HostLicenseIssuerBinding with authority Host evidence. */
+  issueHostLicenseIssuerBinding(authority: string, claims: any, signer: (arg: string) => any): Promise<any>
   /**
    * Issue an AuthorityDelegation v2 as the authority Host.
    *

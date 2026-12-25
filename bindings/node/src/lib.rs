@@ -949,7 +949,7 @@ impl DidSdk {
         Ok(binding.is_active_at(now))
     }
 
-    /// Compute the immutable PrincipalHostBinding claims hash used by ActorContext.
+    /// Compute the immutable PrincipalHostBinding claims hash used by the Host authority context.
     #[napi(js_name = "principalHostBindingHash")]
     pub fn principal_host_binding_hash(binding: serde_json::Value) -> napi::Result<String> {
         let binding: did_sdk::host::PrincipalHostBinding = parse_json(binding)?;
@@ -1088,6 +1088,26 @@ impl did_sdk::ServiceIdentityBindingAuthoritySigner for JsSr25519AuthoritySigner
             .map_err(|error| {
                 CoreError::SigningFailed(format!(
                     "ServiceIdentityBinding authority signer failed: {error}"
+                ))
+            })
+    }
+}
+
+#[async_trait]
+impl did_sdk::HostLicenseIssuerBindingAuthoritySigner for JsSr25519AuthoritySigner {
+    fn authority(&self) -> &str {
+        &self.authority
+    }
+
+    async fn sign_host_license_issuer_binding_claims(
+        &self,
+        signing_input: &[u8],
+    ) -> Result<Vec<u8>, CoreError> {
+        call_js_authority_signer(&self.callback, signing_input)
+            .await
+            .map_err(|error| {
+                CoreError::SigningFailed(format!(
+                    "HostLicenseIssuerBinding authority signer failed: {error}"
                 ))
             })
     }
@@ -1433,6 +1453,26 @@ impl HostRuntime {
             callback: signer,
         };
         let binding = did_sdk::issue_service_identity_binding(&host, &signer, claims)
+            .await
+            .map_err(invalid_argument)?;
+        to_json(&binding)
+    }
+
+    /// Issue a HostLicenseIssuerBinding with authority Host evidence.
+    #[napi(js_name = "issueHostLicenseIssuerBinding")]
+    pub async fn issue_host_license_issuer_binding(
+        &self,
+        authority: String,
+        claims: serde_json::Value,
+        signer: ThreadsafeFunction<String, ErrorStrategy::Fatal>,
+    ) -> napi::Result<serde_json::Value> {
+        let claims: did_sdk::HostLicenseIssuerBindingClaims = parse_json(claims)?;
+        let host = self.inner.context().clone();
+        let signer = JsSr25519AuthoritySigner {
+            authority,
+            callback: signer,
+        };
+        let binding = did_sdk::issue_host_license_issuer_binding(&host, &signer, claims)
             .await
             .map_err(invalid_argument)?;
         to_json(&binding)

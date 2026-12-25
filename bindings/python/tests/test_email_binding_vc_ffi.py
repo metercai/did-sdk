@@ -49,7 +49,12 @@ def test_issuer_host_issues_and_verifies_email_binding_vc():
         assert credential["credentialSubject"]["issuer_host"] == issuer.host_ref()
         assert credential["credentialSubject"]["subject_host"] == issuer.host_id
         assert credential["host_proof"]["host_id"] == issuer.host_id
-        assert credential["host_proof"]["host_did"] == issuer.host_did
+        assert credential["host_proof"]["profile"] == "host.execution-proof/v2"
+        assert (
+            credential["host_proof"]["host_key_binding_hash"]
+            == issuer.host_ref()["host_key_binding_hash"]
+        )
+        assert "host_did" not in credential["host_proof"]
 
         verification = await sdk.verify_vc(credential)
         assert verification["verified"] is True

@@ -18,12 +18,10 @@ OTHER_SS58 = "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
 def sib_claims(authority: HostRuntime) -> dict:
     return {
         "binding_id": "ffi-sib-1",
-        "service_id": "service:ffi",
-        "subject_did": "did:key:z6MkTestService",
-        "binding_target": "service_did",
-        "roles": ["service"],
-        "scope_kind": "system",
-        "scope_id": "service:ffi",
+        "service_id": "did:web:service.ffi.example",
+        "verification_method": "did:web:service.ffi.example#issuer-mail",
+        "role": "issuer",
+        "scope": "mail",
         "authority_kind": "chain_account",
         "authority": AUTHORITY_SS58,
         "issued_at": 1_700_000_000,

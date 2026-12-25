@@ -81,7 +81,7 @@ describe("HostLicense v1 grant FFI", () => {
     const authority = await newHost("did-sdk-license-authority-");
     const licensed = await newHost("did-sdk-license-host-");
     const other = await newHost("did-sdk-license-other-");
-    const sib = await authority.issueServiceIdentityBinding(
+    const sib = await authority.issueHostLicenseIssuerBinding(
       AUTHORITY_SS58,
       sibClaims(authority),
       srSigner

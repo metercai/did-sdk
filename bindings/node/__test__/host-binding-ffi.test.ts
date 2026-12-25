@@ -30,7 +30,6 @@ function bindingClaims(authority: HostRuntime, bound: HostRuntime) {
     valid_until: null,
     binding_state: "active",
     initial_host_key_binding_hash: boundRef.host_key_binding_hash,
-    initial_hkb_generation: boundRef.generation,
     issuer_host: authority.hostRef(),
   };
 }

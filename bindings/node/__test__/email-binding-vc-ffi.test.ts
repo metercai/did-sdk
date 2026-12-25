@@ -56,7 +56,11 @@ describe("HostContext-consuming EmailBindingVC FFI", () => {
     expect(credential.credentialSubject.issuer_host).toEqual(issuer.hostRef());
     expect(credential.credentialSubject.subject_host).toBe(issuer.hostId);
     expect(credential.host_proof.host_id).toBe(issuer.hostId);
-    expect(credential.host_proof.host_did).toBe(issuer.hostDid);
+    expect(credential.host_proof.profile).toBe("host.execution-proof/v2");
+    expect(credential.host_proof.host_key_binding_hash).toBe(
+      issuer.hostRef().host_key_binding_hash
+    );
+    expect(credential.host_proof.host_did).toBeUndefined();
 
     const verification = await sdk.verifyVc(credential);
     expect(verification.verified).toBe(true);

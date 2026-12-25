@@ -901,7 +901,7 @@ impl DidSdk {
         Ok(binding.is_active_at(now))
     }
 
-    /// Compute the immutable PrincipalHostBinding claims hash used by ActorContext.
+    /// Compute the immutable PrincipalHostBinding claims hash used by the Host authority context.
     #[staticmethod]
     fn principal_host_binding_hash(binding: &Bound<'_, PyAny>) -> PyResult<String> {
         let binding: did_sdk::host::PrincipalHostBinding = parse_py_object(binding)?;
@@ -1189,6 +1189,24 @@ impl did_sdk::ServiceIdentityBindingAuthoritySigner for PySr25519AuthoritySigner
         call_authority_signer(&self.signer, signing_input).map_err(|error| {
             CoreError::SigningFailed(format!(
                 "ServiceIdentityBinding authority signer failed: {error}"
+            ))
+        })
+    }
+}
+
+#[async_trait]
+impl did_sdk::HostLicenseIssuerBindingAuthoritySigner for PySr25519AuthoritySigner {
+    fn authority(&self) -> &str {
+        &self.authority
+    }
+
+    async fn sign_host_license_issuer_binding_claims(
+        &self,
+        signing_input: &[u8],
+    ) -> Result<Vec<u8>, CoreError> {
+        call_authority_signer(&self.signer, signing_input).map_err(|error| {
+            CoreError::SigningFailed(format!(
+                "HostLicenseIssuerBinding authority signer failed: {error}"
             ))
         })
     }
@@ -1543,6 +1561,25 @@ impl HostRuntime {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let signer = PySr25519AuthoritySigner { authority, signer };
             let binding = did_sdk::issue_service_identity_binding(&host, &signer, claims)
+                .await
+                .map_err(invalid_argument)?;
+            Python::with_gil(|py| to_py_object(py, &binding))
+        })
+    }
+
+    /// Issue a HostLicenseIssuerBinding with authority Host evidence.
+    fn issue_host_license_issuer_binding<'py>(
+        &self,
+        py: Python<'py>,
+        authority: String,
+        claims: &Bound<'_, PyAny>,
+        signer: Py<PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let claims: did_sdk::HostLicenseIssuerBindingClaims = parse_py_object(claims)?;
+        let host = self.inner.context().clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let signer = PySr25519AuthoritySigner { authority, signer };
+            let binding = did_sdk::issue_host_license_issuer_binding(&host, &signer, claims)
                 .await
                 .map_err(invalid_argument)?;
             Python::with_gil(|py| to_py_object(py, &binding))

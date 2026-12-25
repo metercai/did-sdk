@@ -86,7 +86,7 @@ def test_platform_grant_is_completed_by_the_licensed_host():
             password="did-sdk-host-store-password",
             trust_roots_file=trust_roots_file(),
         )
-        sib = await authority.issue_service_identity_binding(
+        sib = await authority.issue_host_license_issuer_binding(
             AUTHORITY_SS58, sib_claims(authority), sr_signer
         )
         claims = license_claims(licensed, sib)

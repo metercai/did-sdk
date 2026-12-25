@@ -1,7 +1,7 @@
 //! ServiceIdentityBinding: authority-issued service identity binding with Host evidence.
 //!
 //! This is the host-grounded `credential.service-identity-binding/v2` profile. The legacy
-//! chain-sdk `SelfIdentityBinding-v1` line format remains a separate historical type and is not
+//! chain-sdk legacy service-identity line format remains a separate historical type and is not
 //! accepted as this profile.
 
 use async_trait::async_trait;

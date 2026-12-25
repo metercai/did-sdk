@@ -28,7 +28,6 @@ def binding_claims(authority: HostRuntime, bound: HostRuntime) -> dict:
         "valid_until": None,
         "binding_state": "active",
         "initial_host_key_binding_hash": bound_ref["host_key_binding_hash"],
-        "initial_hkb_generation": bound_ref["generation"],
         "issuer_host": authority.host_ref(),
     }
 
