@@ -45,9 +45,13 @@ fn host_identity_vector_matches() {
     );
 
     let key_seed = derive_host_key_seed(&host_seed, &root).unwrap();
+    assert_eq!(
+        hex::encode(*key_seed),
+        expected["host_key_seed_hex"].as_str().unwrap()
+    );
     let host_id = host_id_from_key_seed(&key_seed);
+    assert_eq!(host_id, expected["host_id"].as_str().unwrap());
     assert!(host_id.starts_with("did:key:z6Mk"));
-    assert_eq!(host_id, host_id_from_key_seed(&key_seed));
 
     let mut binding = HostKeyBinding {
         profile: HOST_KEY_BINDING_PROFILE.into(),
@@ -61,5 +65,14 @@ fn host_identity_vector_matches() {
     };
     binding.signature =
         did_sdk::crypto::ed25519::sign_with_seed(&key_seed, &binding.signing_input());
+    assert_eq!(
+        binding.binding_hash(),
+        expected["binding_hash"].as_str().unwrap()
+    );
+    assert_eq!(
+        hex::encode(&binding.signature),
+        expected["signature_hex"].as_str().unwrap()
+    );
     binding.verify_self().expect("valid v8 HostKeyBinding");
+    assert!(binding.signing_input().starts_with(b"HostKeyBinding-v2\n"));
 }
