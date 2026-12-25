@@ -406,7 +406,7 @@ mod tests {
     fn unknown_profiles_and_wrong_kinds_are_rejected() {
         assert!(
             ProfileRegistry::CORE
-                .lookup("host.key-binding/v2")
+                .lookup("host.key-binding/v9")
                 .is_none()
         );
         assert!(ProfileRegistry::CORE.lookup("EmailBinding-v1").is_none());

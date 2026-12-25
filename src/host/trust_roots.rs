@@ -2,10 +2,9 @@
 //!
 //! A Host scope has exactly one chain-owner trust domain: one set of AnchorProof trust-root
 //! signer `did:key` DIDs (any-of). The set is persisted as the `host-trust-roots/current`
-//! document, encrypted by the Host scope store, and signed by a HostDID from this Host's
-//! HostKeyBinding chain. Rotation does not re-sign the document: an older signature stays valid
-//! through the matching HostKeyBinding in HostState. Only [`replace_trust_roots`] changes the
-//! set after first provisioning.
+//! document, encrypted by the Host scope store, and signed by the HostID key (the same key as
+//! the Host's did:key identity). There is no rotation chain. Only [`replace_trust_roots`] changes
+//! the set after first provisioning.
 //!
 //! [`replace_trust_roots`]: super::HostRuntime::replace_trust_roots
 
@@ -18,10 +17,10 @@ use crate::DidSdkError;
 use crate::anchor_verifier::AnchorProofRoots;
 use crate::crypto::ed25519;
 use crate::keyvault_core::crypto::decode_did_key_pubkey;
-use crate::keyvault_core::signing_input::host_trust_roots_v1;
+use crate::keyvault_core::signing_input::host_trust_roots_v2;
 use crate::store::{DocumentKey, DocumentStore};
 
-use super::identity::HostDidSeed;
+use super::identity::HostKeySeed;
 use super::key_binding::HostKeyBinding;
 
 /// Document kind of the Host trust-roots document.
@@ -29,7 +28,7 @@ pub const HOST_TRUST_ROOTS_DOCUMENT_KIND: &str = "host-trust-roots";
 /// Fixed document id of the Host trust-roots document.
 pub const HOST_TRUST_ROOTS_DOCUMENT_ID: &str = "current";
 /// Schema of the Host trust-roots document payload.
-pub const HOST_TRUST_ROOTS_SCHEMA: &str = "did-ddk/host-trust-roots/v1";
+pub const HOST_TRUST_ROOTS_SCHEMA: &str = "did-ddk/host-trust-roots/v2";
 
 /// First-provisioning source for a Host trust-roots document.
 ///
@@ -120,8 +119,6 @@ pub(crate) fn host_trust_roots_key() -> DocumentKey {
 pub(crate) struct HostTrustRootsDocument {
     schema: String,
     host_id: String,
-    host_did: String,
-    generation: u64,
     root_dids: Vec<String>,
     signature: Vec<u8>,
 }
@@ -129,8 +126,8 @@ pub(crate) struct HostTrustRootsDocument {
 impl HostTrustRootsDocument {
     fn sign(
         host_id: &str,
-        binding: &HostKeyBinding,
-        seed: &HostDidSeed,
+        _binding: &HostKeyBinding,
+        seed: &HostKeySeed,
         roots: &AnchorProofRoots,
     ) -> Result<Self, DidSdkError> {
         if roots.is_empty() {
@@ -139,13 +136,10 @@ impl HostTrustRootsDocument {
             ));
         }
         let root_dids: Vec<String> = roots.iter().map(str::to_owned).collect();
-        let signing_input =
-            host_trust_roots_v1(host_id, &binding.host_did, binding.generation, &root_dids);
+        let signing_input = host_trust_roots_v2(host_id, &root_dids);
         Ok(Self {
             schema: HOST_TRUST_ROOTS_SCHEMA.into(),
             host_id: host_id.into(),
-            host_did: binding.host_did.clone(),
-            generation: binding.generation,
             root_dids,
             signature: ed25519::sign_with_seed(seed, &signing_input),
         })
@@ -153,13 +147,13 @@ impl HostTrustRootsDocument {
 
     fn signing_input(&self, roots: &AnchorProofRoots) -> Vec<u8> {
         let root_dids: Vec<String> = roots.iter().map(str::to_owned).collect();
-        host_trust_roots_v1(&self.host_id, &self.host_did, self.generation, &root_dids)
+        host_trust_roots_v2(&self.host_id, &root_dids)
     }
 
     fn verify(
         &self,
         host_id: &str,
-        chain: &[HostKeyBinding],
+        binding: &HostKeyBinding,
     ) -> Result<AnchorProofRoots, DidSdkError> {
         if self.schema != HOST_TRUST_ROOTS_SCHEMA {
             return Err(DidSdkError::HostTrustRootsInvalid(format!(
@@ -172,19 +166,7 @@ impl HostTrustRootsDocument {
                 "Host trust-roots host_id does not match HostState".into(),
             ));
         }
-        let binding = chain
-            .iter()
-            .find(|binding| {
-                binding.host_id == self.host_id
-                    && binding.host_did == self.host_did
-                    && binding.generation == self.generation
-            })
-            .ok_or_else(|| {
-                DidSdkError::HostTrustRootsInvalid(
-                    "Host trust-roots signer is not a HostKeyBinding in the HostState chain".into(),
-                )
-            })?;
-        if binding.host_id != host_id {
+        if binding.host_id != self.host_id {
             return Err(DidSdkError::HostTrustRootsInvalid(
                 "Host trust-roots signer belongs to another HostID".into(),
             ));
@@ -195,7 +177,7 @@ impl HostTrustRootsDocument {
             ))
         })?;
         let roots = require_roots(roots, "Host trust-roots document")?;
-        let public = decode_did_key_pubkey(&self.host_did).map_err(|error| {
+        let public = decode_did_key_pubkey(&self.host_id).map_err(|error| {
             DidSdkError::HostTrustRootsInvalid(format!(
                 "Host trust-roots signer is not a valid did:key: {error}"
             ))
@@ -216,7 +198,7 @@ pub(crate) async fn persist(
     documents: &Arc<dyn DocumentStore>,
     host_id: &str,
     binding: &HostKeyBinding,
-    seed: &HostDidSeed,
+    seed: &HostKeySeed,
     roots: &AnchorProofRoots,
 ) -> Result<(), DidSdkError> {
     let document = HostTrustRootsDocument::sign(host_id, binding, seed, roots)?;
@@ -235,7 +217,7 @@ pub(crate) async fn persist(
 pub(crate) async fn load_verified(
     documents: &Arc<dyn DocumentStore>,
     host_id: &str,
-    chain: &[HostKeyBinding],
+    binding: &HostKeyBinding,
 ) -> Result<AnchorProofRoots, DidSdkError> {
     let key = host_trust_roots_key();
     let stored = documents.read(&key).await.map_err(|error| {
@@ -256,5 +238,5 @@ pub(crate) async fn load_verified(
         serde_json::from_slice(&stored.payload).map_err(|error| {
             DidSdkError::HostTrustRootsInvalid(format!("parse Host trust-roots document: {error}"))
         })?;
-    document.verify(host_id, chain)
+    document.verify(host_id, binding)
 }

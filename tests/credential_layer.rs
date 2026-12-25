@@ -34,10 +34,8 @@ const ABSENT_VC_HASH: &str = "00000000000000000000000000000000000000000000000000
 fn test_host_ref(seed: &[u8; 32]) -> HostRef {
     let public = did_sdk::crypto::ed25519::public_key_from_seed(seed);
     HostRef {
-        host_id: format!("host_{}", "11".repeat(32)),
-        host_did: did_sdk::crypto::encode_did_key(&public),
+        host_id: did_sdk::crypto::encode_did_key(&public),
         host_key_binding_hash: format!("blake2b:{}", "22".repeat(32)),
-        generation: 1,
     }
 }
 
@@ -61,9 +59,7 @@ fn attach_test_host_proof(vc: &mut VerifiableCredential, seed: &[u8; 32]) {
         purpose: EMAIL_BINDING_VC_ISSUE_PURPOSE.into(),
         payload_hash: did_sdk::host::proof::payload_hash(&input),
         host_id: host.host_id.clone(),
-        host_did: host.host_did.clone(),
         host_key_binding_hash: host.host_key_binding_hash.clone(),
-        generation: host.generation,
         issued_at: 1_700_000_000,
         nonce: "ab".repeat(32),
         signature: Vec::new(),
@@ -316,7 +312,7 @@ async fn email_binding_vc_is_content_addressed_and_credential_status_is_signed()
     });
     let host_seed = [0x42; 32];
     let issuer_host_ref = test_host_ref(&host_seed);
-    let subject_host = format!("host_{}", "33".repeat(32));
+    let subject_host = issuer_host_ref.host_id.clone();
     let fact_anchor = "anchor-email-binding-1";
     let request = ServiceCredentialRequest {
         credential_type: EMAIL_BINDING_VC_TYPE.into(),

@@ -131,13 +131,13 @@ protected Host process-tree channel. It is never derived from HostRootHash alone
 
 ## 4. HostKeyBinding v1
 
-Profile ID: `host.key-binding/v1`.
+Profile ID: `host.key-binding/v2`.
 
 JSON fields (all are signed through the canonical signing input):
 
 | Field | Type | Rules |
 |---|---|---|
-| `profile` | string | Must equal `host.key-binding/v1` |
+| `profile` | string | Must equal `host.key-binding/v2` |
 | `host_id` | string | `host_` + 64 lowercase hex characters |
 | `host_did` | string | did:key for the current HostDID |
 | `generation` | u64 | Starts at 1; increases by exactly 1 |
@@ -186,14 +186,14 @@ HostKeyBinding-v1
 
 ## 5. Host execution proof v1
 
-Profile: `host.execution-proof/v1`.
+Profile: `host.execution-proof/v2`.
 
 Every new Host-grounded Credential/Anchor carries a Host execution proof generated from the
 current HostDID. The proof binds a purpose, payload digest and HostKeyBinding state:
 
 | Field | Type | Rules |
 |---|---|---|
-| `profile` | string | `host.execution-proof/v1` |
+| `profile` | string | `host.execution-proof/v2` |
 | `purpose` | string | Non-empty, single-line action/domain name |
 | `payload_hash` | string | `blake2b:` + lowercase hex of `BLAKE2b-256(exact payload)` |
 | `host_id` | string | HostID |

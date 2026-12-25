@@ -17,7 +17,7 @@ Anchor acceptance runs one fixed sequence owned by `did_sdk::AnchorVerifier`:
 
 The default registry is frozen to AnchorProof v1 plus:
 `EmailBinding` + `anchor.email-binding/v2`, `DomainControl` + `anchor.domain-control/v1`, and
-`HostIdentityAnchor` + `host.identity-anchor/v1`. `IssuedVc` is an explicit extension
+`HostIdentityAnchor` + `host.identity-anchor/v2`. `IssuedVc` is an explicit extension
 (`IssuedVcClaimVerifier`) and is not accepted until registered. Removed legacy AnchorType kinds
 no longer exist in the enum; unknown wire kinds fail to decode and unknown claim keys fail closed.
 

@@ -311,22 +311,13 @@ pub(crate) fn verify_anchor_type_claim_only(
         }
         AnchorClaimContext::IssuedVc { vc } => crate::anchor::verify_vc_anchor_binding(vc, record)
             .map_err(|error| AnchorClaimError::InvalidIssuedVc(error.to_string())),
-        AnchorClaimContext::HostIdentityAnchor {
-            previous_anchor_id,
-            previous_host_key_binding,
-        } => verify_host_identity_anchor_claim(
-            record,
-            *previous_anchor_id,
-            *previous_host_key_binding,
-        ),
+        AnchorClaimContext::HostIdentityAnchor { .. } => {
+            verify_host_identity_anchor_claim(record)
+        }
     }
 }
 
-fn verify_host_identity_anchor_claim(
-    record: &AnchorRecord,
-    previous_anchor_id: Option<&str>,
-    previous_host_key_binding: Option<&HostKeyBinding>,
-) -> Result<(), AnchorClaimError> {
+fn verify_host_identity_anchor_claim(record: &AnchorRecord) -> Result<(), AnchorClaimError> {
     let payload = record.public_payload.as_ref().ok_or_else(|| {
         AnchorClaimError::InvalidHostIdentityAnchor(
             "record.public_payload is required for HostIdentityAnchor".into(),
@@ -337,9 +328,9 @@ fn verify_host_identity_anchor_claim(
             "record.public_payload is not a HostIdentityAnchor: {error}"
         ))
     })?;
-    if record.issuer_did != anchor.claim.host_key_binding.host_did {
+    if record.issuer_did != anchor.claim.host_key_binding.host_id {
         return Err(AnchorClaimError::InvalidHostIdentityAnchor(
-            "record issuer_did does not match the HostKeyBinding HostDID".into(),
+            "record issuer_did does not match the HostID".into(),
         ));
     }
     match record.subject.as_ref() {
@@ -362,24 +353,9 @@ fn verify_host_identity_anchor_claim(
             actual,
         });
     }
-    match (previous_anchor_id, previous_host_key_binding) {
-        (None, None) => {
-            if anchor.claim.previous_anchor_id.is_some() {
-                return Err(AnchorClaimError::InvalidHostIdentityAnchor(
-                    "update HostIdentityAnchor requires previous anchor context".into(),
-                ));
-            }
-            anchor
-                .verify_host_proof()
-                .map_err(|error| AnchorClaimError::InvalidHostIdentityAnchor(error.to_string()))
-        }
-        (Some(previous_anchor_id), Some(previous_host_key_binding)) => anchor
-            .verify_update(previous_anchor_id, previous_host_key_binding)
-            .map_err(|error| AnchorClaimError::InvalidHostIdentityAnchor(error.to_string())),
-        _ => Err(AnchorClaimError::InvalidHostIdentityAnchor(
-            "previous anchor id and HostKeyBinding must be supplied together".into(),
-        )),
-    }
+    anchor
+        .verify_host_proof()
+        .map_err(|error| AnchorClaimError::InvalidHostIdentityAnchor(error.to_string()))
 }
 
 fn verify_payload_hash(record: &AnchorRecord, preimage: &[u8]) -> Result<(), AnchorClaimError> {

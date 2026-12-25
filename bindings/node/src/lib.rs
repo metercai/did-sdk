@@ -1208,6 +1208,21 @@ fn open_host_store(
     config.open_store().map_err(to_napi_err)
 }
 
+/// Whether a Host is initialized for this home and Host-scope store.
+///
+/// Missing Host state returns `false`; store/scope failures are errors. This never creates or
+/// repairs a Host.
+#[napi]
+pub async fn host_initialized(
+    host_home: String,
+    config: Option<JsConfigOverrides>,
+) -> napi::Result<bool> {
+    let store = open_host_store(&host_home, config)?;
+    did_sdk::host::host_initialized(&host_home, &store)
+        .await
+        .map_err(to_napi_err)
+}
+
 /// Process-level Host runtime handle. State is never created implicitly: callers must
 /// explicitly initialize a new Host home or open an existing one.
 #[napi]
@@ -1261,12 +1276,6 @@ impl HostRuntime {
         self.inner.host_id().to_string()
     }
 
-    /// Current HostDID.
-    #[napi(getter)]
-    pub fn host_did(&self) -> String {
-        self.inner.host_did()
-    }
-
     /// Canonical Host home.
     #[napi(getter)]
     pub fn host_home(&self) -> String {
@@ -1279,7 +1288,7 @@ impl HostRuntime {
         self.inner.is_main()
     }
 
-    /// Current HostRef (HostID, HostDID, current HostKeyBinding hash and generation).
+    /// Current HostRef (HostID and current HostKeyBinding hash).
     #[napi]
     pub fn host_ref(&self) -> napi::Result<serde_json::Value> {
         to_json(&self.inner.context().host_ref())
@@ -1291,10 +1300,8 @@ impl HostRuntime {
         let host_ref = self.inner.context().host_ref();
         Ok(serde_json::json!({
             "host_id": host_ref.host_id,
-            "host_did": host_ref.host_did,
             "host_home": self.inner.host_home().display().to_string(),
             "is_main": self.inner.is_main(),
-            "generation": host_ref.generation,
             "host_ref": host_ref,
         }))
     }
@@ -1343,13 +1350,6 @@ impl HostRuntime {
             .sign_execution(&purpose, payload.as_ref())
             .map_err(to_napi_err)?;
         to_json(&proof)
-    }
-
-    /// Rotate the Host main process to a new HostKeyBinding generation.
-    #[napi]
-    pub async fn rotate(&self) -> napi::Result<serde_json::Value> {
-        let binding = self.inner.rotate().await.map_err(to_napi_err)?;
-        to_json(&binding)
     }
 
     /// Issue a sensitive child-session payload that inherits this Host's current identity.
@@ -1490,17 +1490,4 @@ impl HostRuntime {
         to_json(&anchor)
     }
 
-    /// Sign a HostIdentityAnchor update continuing from `previous_anchor_id`.
-    #[napi]
-    pub fn sign_host_identity_anchor_update(
-        &self,
-        previous_anchor_id: String,
-    ) -> napi::Result<serde_json::Value> {
-        let anchor = self
-            .inner
-            .context()
-            .sign_host_identity_anchor_update(previous_anchor_id)
-            .map_err(invalid_argument)?;
-        to_json(&anchor)
-    }
 }

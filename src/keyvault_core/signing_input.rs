@@ -252,6 +252,51 @@ pub fn host_execution_proof_v1(
     .into_bytes()
 }
 
+/// v8 HostKeyBinding bytes (single fixed HostKey, HostID = did:key).
+pub fn host_key_binding_v2(
+    profile: &str,
+    host_id: &str,
+    issued_at: u64,
+    valid_from: Option<u64>,
+    valid_until: Option<u64>,
+    host_root_scheme: u32,
+    host_fingerprint_provider: &str,
+) -> Vec<u8> {
+    let valid_from = valid_from.map(|v| v.to_string()).unwrap_or_else(|| "-".into());
+    let valid_until = valid_until.map(|v| v.to_string()).unwrap_or_else(|| "-".into());
+    format!(
+        "HostKeyBinding-v2\n{profile}\n{host_id}\n{issued_at}\n{valid_from}\n{valid_until}\n{host_root_scheme}\n{host_fingerprint_provider}"
+    )
+    .into_bytes()
+}
+
+/// v8 HostExecutionProof bytes: HostID is the verification key, no separate host_did/generation.
+#[allow(clippy::too_many_arguments)]
+pub fn host_execution_proof_v2(
+    profile: &str,
+    purpose: &str,
+    payload_hash: &str,
+    host_id: &str,
+    host_key_binding_hash: &str,
+    issued_at: u64,
+    nonce: &str,
+) -> Vec<u8> {
+    format!(
+        "HostExecutionProof-v2\n{profile}\n{purpose}\n{payload_hash}\n{host_id}\n{host_key_binding_hash}\n{issued_at}\n{nonce}"
+    )
+    .into_bytes()
+}
+
+/// v8 Host trust-roots document bytes: signed by HostID, no separate host_did/generation.
+pub fn host_trust_roots_v2(host_id: &str, root_dids: &[String]) -> Vec<u8> {
+    let mut out = format!("HostTrustRoots-v2\n{host_id}");
+    for root_did in root_dids {
+        out.push('\n');
+        out.push_str(root_did);
+    }
+    out.into_bytes()
+}
+
 /// 构造 chain-owner currentness 状态的待签名字节。
 ///
 /// 这是独立的 currentness G8 proof 域，不能使用普通 AnchorAttestation 的签名域。
@@ -340,7 +385,7 @@ mod tests {
     #[test]
     fn host_key_binding_layout() {
         let bytes = host_key_binding_v1(
-            "host.key-binding/v1",
+            "host.key-binding/v2",
             "host_abc",
             "did:key:zExample",
             2,
@@ -355,14 +400,14 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8(bytes).unwrap(),
-            "HostKeyBinding-v1\nhost.key-binding/v1\nhost_abc\ndid:key:zExample\n2\nblake2b:prev\ndid:key:zPrev\n10\n10\n-\n001122\n1\ntest.provider"
+            "HostKeyBinding-v1\nhost.key-binding/v2\nhost_abc\ndid:key:zExample\n2\nblake2b:prev\ndid:key:zPrev\n10\n10\n-\n001122\n1\ntest.provider"
         );
     }
 
     #[test]
     fn host_execution_proof_layout() {
         let bytes = host_execution_proof_v1(
-            "host.execution-proof/v1",
+            "host.execution-proof/v2",
             "credential.issue",
             "blake2b:abc",
             "host_abc",
@@ -374,7 +419,7 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8(bytes).unwrap(),
-            "HostExecutionProof-v1\nhost.execution-proof/v1\ncredential.issue\nblake2b:abc\nhost_abc\ndid:key:zExample\nblake2b:binding\n2\n100\n001122"
+            "HostExecutionProof-v1\nhost.execution-proof/v2\ncredential.issue\nblake2b:abc\nhost_abc\ndid:key:zExample\nblake2b:binding\n2\n100\n001122"
         );
     }
 

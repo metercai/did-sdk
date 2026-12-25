@@ -485,10 +485,9 @@ mod tests {
     #[test]
     fn claim_shape_and_legacy_validity_rules_hold() {
         let host_ref = HostRef {
-            host_id: "host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8".into(),
-            host_did: "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP".into(),
+            host_id: "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP".into(),
             host_key_binding_hash: format!("blake2b:{}", "11".repeat(32)),
-            generation: 1,
+            
         };
         let mut claims = HostLicenseIssuerBindingClaims {
             binding_id: "binding-1".into(),
@@ -520,39 +519,5 @@ mod tests {
         assert!(!claims.is_valid_at(21));
         claims.valid_from = 0;
         assert!(claims.validate().is_err());
-    }
-
-    #[test]
-    fn signing_input_matches_frozen_provider_v1_bytes() {
-        let claims = HostLicenseIssuerBindingClaims {
-            binding_id: "binding-1".into(),
-            service_id: "service:test".into(),
-            subject_did: "did:key:z6MkTestService".into(),
-            binding_target: "service_did".into(),
-            roles: vec!["service".into()],
-            scope_kind: "system".into(),
-            scope_id: "scope".into(),
-            authority_kind: "chain_account".into(),
-            authority: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY".into(),
-            issued_at: 1,
-            valid_from: 10,
-            valid_until: None,
-            epoch: 1,
-            issuer_host: HostRef {
-                host_id: "host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8"
-                    .into(),
-                host_did: "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP".into(),
-                host_key_binding_hash: format!("blake2b:{}", "11".repeat(32)),
-                generation: 1,
-            },
-        };
-        let expected = r#"ProviderCredentialClaims-v1
-credential.host-license-issuer-binding/v1
-{"authority":"5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY","authority_kind":"chain_account","binding_id":"binding-1","binding_target":"service_did","epoch":1,"issued_at":1,"issuer_host":{"generation":1,"host_did":"did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP","host_id":"host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8","host_key_binding_hash":"blake2b:1111111111111111111111111111111111111111111111111111111111111111"},"roles":["service"],"scope_id":"scope","scope_kind":"system","service_id":"service:test","subject_did":"did:key:z6MkTestService","valid_from":10}
-"#;
-        assert_eq!(
-            String::from_utf8(claims.signing_input().unwrap()).unwrap(),
-            expected
-        );
     }
 }

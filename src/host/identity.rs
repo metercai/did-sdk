@@ -21,15 +21,14 @@ pub const HOST_SEED_LEN: usize = 32;
 /// secret item and is never sent to a child process.
 pub type HostSeed = Zeroizing<[u8; HOST_SEED_LEN]>;
 
-/// A HostSeed-derived Ed25519 seed for one HostDID generation.
+/// A HostSeed-derived Ed25519 seed for the Host's one fixed HostKey.
 ///
 /// This is the capability a Host child process receives; it is not the HostSeed.
-pub type HostDidSeed = Zeroizing<[u8; HOST_SEED_LEN]>;
+pub type HostKeySeed = Zeroizing<[u8; HOST_SEED_LEN]>;
 
 const HOST_FINGERPRINT_DOMAIN: &[u8] = b"AimailHostHardware-v1";
 const HOST_ROOT_DOMAIN: &[u8] = b"AimailHostRoot-v1";
-const HOST_ID_DOMAIN: &[u8] = b"AimailHostID-v1";
-const HOST_DID_INFO_DOMAIN: &[u8] = b"AimailHostDID-v1";
+const HOST_KEY_INFO_DOMAIN: &[u8] = b"AimailHostKey-v1";
 
 /// Hash the selected provider and normalized fingerprint value.
 pub fn host_fingerprint_hash(fingerprint: &HostFingerprint) -> [u8; 32] {
@@ -58,55 +57,24 @@ pub fn derive_host_root_hash(
     Ok(digest.finalize().into())
 }
 
-/// Derive the public HostID from a HostRootHash.
-pub fn derive_host_id(host_root_hash: &[u8; 32]) -> String {
-    let mut digest = Sha256::new();
-    digest.update(HOST_ID_DOMAIN);
-    digest.update([0]);
-    digest.update(host_root_hash);
-    format!("host_{}", hex::encode(digest.finalize()))
-}
-
-/// Derive the 32-byte Ed25519 seed for one HostDID generation.
+/// Derive the 32-byte Ed25519 seed for the Host's one fixed HostKey.
 ///
-/// `info` is versioned and includes the HostID, generation, issuance time and 32-byte nonce.
-/// The caller must derive a public DID only through [`host_did_from_seed`] or an equivalent
-/// did:key encoder.
-pub fn derive_host_did_seed(
+/// v8: there is no generation, issuance time or nonce in the derivation. HostID is exactly the
+/// did:key of this key; replacing the key means replacing the HostID (no continuity proof).
+pub fn derive_host_key_seed(
     host_seed: &[u8; HOST_SEED_LEN],
     host_root_hash: &[u8; 32],
-    host_id: &str,
-    generation: u64,
-    issued_at: u64,
-    key_nonce: &[u8; 32],
-) -> Result<HostDidSeed, DidSdkError> {
-    if generation == 0 {
-        return Err(DidSdkError::InvalidArgument(
-            "HostDID generation must be greater than zero".into(),
-        ));
-    }
-    crate::validate_field("host_id", host_id)?;
+) -> Result<HostKeySeed, DidSdkError> {
     let hkdf = Hkdf::<Sha256>::new(Some(host_root_hash), host_seed);
-    let mut info =
-        Vec::with_capacity(HOST_DID_INFO_DOMAIN.len() + 1 + host_id.len() + 1 + 8 + 1 + 8 + 1 + 32);
-    info.extend_from_slice(HOST_DID_INFO_DOMAIN);
-    info.push(0);
-    info.extend_from_slice(host_id.as_bytes());
-    info.push(0);
-    info.extend_from_slice(&generation.to_be_bytes());
-    info.push(0);
-    info.extend_from_slice(&issued_at.to_be_bytes());
-    info.push(0);
-    info.extend_from_slice(key_nonce);
     let mut output = [0u8; 32];
-    hkdf.expand(&info, &mut output)
-        .map_err(|_| DidSdkError::HostStateInvalid("HostDID HKDF expansion failed".into()))?;
+    hkdf.expand(HOST_KEY_INFO_DOMAIN, &mut output)
+        .map_err(|_| DidSdkError::HostStateInvalid("HostKey HKDF expansion failed".into()))?;
     Ok(Zeroizing::new(output))
 }
 
-/// Return the did:key for a derived HostDID seed.
+/// Return the HostID (did:key) for a derived HostKey seed.
 #[must_use]
-pub fn host_did_from_seed(seed: &[u8; HOST_SEED_LEN]) -> String {
+pub fn host_id_from_key_seed(seed: &[u8; HOST_SEED_LEN]) -> String {
     let public_key = crate::crypto::ed25519::public_key_from_seed(seed);
     crate::keyvault_core::crypto::encode_did_key(&public_key)
 }
@@ -133,23 +101,13 @@ pub fn generate_key_nonce() -> Result<[u8; 32], DidSdkError> {
     Ok(nonce)
 }
 
-/// Validate the public `host_` + 64 hex identifier shape.
+/// Validate the public HostID shape: it is a did:key (the key is the identifier).
 pub fn validate_host_id_shape(host_id: &str) -> Result<(), DidSdkError> {
-    let Some(hex_part) = host_id.strip_prefix("host_") else {
-        return Err(DidSdkError::InvalidArgument(
-            "HostID must start with host_".into(),
-        ));
-    };
-    if hex_part.len() != 64
-        || !hex_part
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(DidSdkError::InvalidArgument(
-            "HostID must be host_ followed by 64 lowercase hex characters".into(),
-        ));
-    }
-    Ok(())
+    crate::keyvault_core::crypto::decode_did_key_pubkey(host_id)
+        .map(|_| ())
+        .map_err(|error| {
+            DidSdkError::InvalidArgument(format!("HostID must be an Ed25519 did:key: {error}"))
+        })
 }
 
 #[cfg(test)]
@@ -176,48 +134,32 @@ mod tests {
     }
 
     #[test]
-    fn host_root_and_id_are_deterministic_and_input_sensitive() {
-        let fp = fingerprint("value");
-        let root = derive_host_root_hash("/tmp/host-a", &fp).unwrap();
-        let same = derive_host_root_hash("/tmp/host-a", &fp).unwrap();
-        let other_home = derive_host_root_hash("/tmp/host-b", &fp).unwrap();
-        assert_eq!(root, same);
-        assert_ne!(root, other_home);
-        let host_id = derive_host_id(&root);
-        assert!(host_id.starts_with("host_"));
-        assert_eq!(host_id.len(), 69);
-        validate_host_id_shape(&host_id).unwrap();
-        assert_ne!(host_id, derive_host_id(&other_home));
-    }
-
-    #[test]
-    fn host_did_seed_is_deterministic_and_context_bound() {
+    fn host_key_seed_is_deterministic_and_input_sensitive() {
         let seed = [7u8; 32];
         let root = [9u8; 32];
-        let nonce = [3u8; 32];
-        let host_id = derive_host_id(&root);
-        let first = derive_host_did_seed(&seed, &root, &host_id, 1, 100, &nonce).unwrap();
-        let same = derive_host_did_seed(&seed, &root, &host_id, 1, 100, &nonce).unwrap();
+        let first = derive_host_key_seed(&seed, &root).unwrap();
+        let same = derive_host_key_seed(&seed, &root).unwrap();
         assert_eq!(*first, *same);
-        let different_generation =
-            derive_host_did_seed(&seed, &root, &host_id, 2, 100, &nonce).unwrap();
-        let different_time = derive_host_did_seed(&seed, &root, &host_id, 1, 101, &nonce).unwrap();
-        assert_ne!(*first, *different_generation);
-        assert_ne!(*first, *different_time);
+        assert_ne!(*first, *derive_host_key_seed(&seed, &[8u8; 32]).unwrap());
+        assert_ne!(*first, *derive_host_key_seed(&[8u8; 32], &root).unwrap());
+        assert_ne!(*first, seed);
     }
 
     #[test]
-    fn host_did_seed_rejects_zero_generation() {
-        let seed = [7u8; 32];
-        let root = [9u8; 32];
-        assert!(derive_host_did_seed(&seed, &root, "host_id", 0, 100, &[3u8; 32]).is_err());
+    fn host_id_is_the_ed25519_did_key_of_the_host_key() {
+        let seed = derive_host_key_seed(&[7u8; 32], &[9u8; 32]).unwrap();
+        let host_id = host_id_from_key_seed(&seed);
+        assert!(host_id.starts_with("did:key:z"));
+        validate_host_id_shape(&host_id).unwrap();
+        assert_ne!(
+            host_id,
+            host_id_from_key_seed(&derive_host_key_seed(&[8u8; 32], &[9u8; 32]).unwrap())
+        );
     }
 
     #[test]
-    fn host_did_is_ed25519_did_key() {
-        let seed = [1u8; 32];
-        let did = host_did_from_seed(&seed);
-        assert!(did.starts_with("did:key:z"));
-        crate::keyvault_core::crypto::decode_did_key_pubkey(&did).unwrap();
+    fn host_id_rejects_non_did_key_shape() {
+        assert!(validate_host_id_shape("host_tonya").is_err());
+        assert!(validate_host_id_shape("did:web:example.test").is_err());
     }
 }

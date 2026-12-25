@@ -28,7 +28,6 @@ impl std::fmt::Debug for HostContext {
             .field("host_id", &self.host_id())
             .field("host_home", &self.host_home())
             .field("is_main", &self.is_main())
-            .field("generation", &self.current_generation())
             .finish_non_exhaustive()
     }
 }
@@ -60,18 +59,6 @@ impl HostContext {
     #[must_use]
     pub fn current_host_key_binding(&self) -> HostKeyBinding {
         self.runtime.current_host_key_binding()
-    }
-
-    /// Current HostKeyBinding generation.
-    #[must_use]
-    pub fn current_generation(&self) -> u64 {
-        self.runtime.current_generation()
-    }
-
-    /// Current HostDID.
-    #[must_use]
-    pub fn host_did(&self) -> String {
-        self.runtime.host_did()
     }
 
     /// Current Host reference derived from the current HostKeyBinding.

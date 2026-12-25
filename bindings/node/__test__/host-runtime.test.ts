@@ -115,7 +115,7 @@ describe("HostRuntime", () => {
     );
 
     const anchor = host.signHostIdentityAnchorUpdate("anchor:previous");
-    expect(anchor.claim.profile).toBe("host.identity-anchor/v1");
+    expect(anchor.claim.profile).toBe("host.identity-anchor/v2");
     expect(anchor.claim.host_key_binding.host_id).toBe(host.hostId);
     expect(anchor.claim.previous_anchor_id).toBe("anchor:previous");
     expect(anchor.host_proof.purpose).toBe("host.identity-anchor");

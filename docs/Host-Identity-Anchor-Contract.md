@@ -23,7 +23,7 @@ Related contracts: `Host-Identity-Contract.md`, `Host-Currentness-Contract.md`,
 
 ## Profile and body
 
-Profile: `host.identity-anchor/v1`.
+Profile: `host.identity-anchor/v2`.
 
 ```text
 HostIdentityAnchor {
@@ -36,7 +36,7 @@ HostIdentityAnchor {
 
 | Field | Meaning |
 |---|---|
-| `profile` | `host.identity-anchor/v1` |
+| `profile` | `host.identity-anchor/v2` |
 | `host_key_binding` | current HostKeyBinding (HostID, HostDID, generation/hash, previous HKB link, root scheme/provider) |
 | `previous_anchor_id` | previous HostIdentityAnchor id; `None` for initial anchor only |
 | `initial_authority_host_bindings` | authority HostBindings; required for initial anchor, empty for subsequent anchors |
@@ -97,7 +97,7 @@ HostIdentityAnchorClaim-v1
   the context's current HostKeyBinding.
 
 `HostIdentityAnchor` is registered in `ProfileRegistry::CORE` under
-`host.identity-anchor/v1`; its claim shape validation resolves the profile through the registry.
+`host.identity-anchor/v2`; its claim shape validation resolves the profile through the registry.
 See `Credential-Profile-Registry.md`.
 
 The authority verifier is injected by the authority integration. It is responsible for current

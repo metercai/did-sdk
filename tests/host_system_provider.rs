@@ -11,7 +11,7 @@
 
 #![allow(clippy::expect_used)]
 
-use did_sdk::host::{HostRuntime, host_did_from_seed};
+use did_sdk::host::{HostRuntime, host_id_from_key_seed};
 use did_sdk::{DidStore, StoreConfig, StoreScope, TrustRootSource};
 use secrecy::SecretString;
 
@@ -28,7 +28,7 @@ async fn initialize_and_reopen_with_system_provider() {
     };
     let store = DidStore::open_file(&config, &password).expect("open Host store");
     let trust_roots_file = root.path().join("host-trust-roots.json");
-    let trust_root = host_did_from_seed(&[0x41; 32]);
+    let trust_root = host_id_from_key_seed(&[0x41; 32]);
     std::fs::write(
         &trust_roots_file,
         serde_json::to_vec(&[trust_root]).expect("serialize trust roots"),

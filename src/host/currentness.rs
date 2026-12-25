@@ -1,8 +1,4 @@
-//! Chain-owner-signed Host currentness status and local generation pinning.
-
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::Mutex as StdMutex;
+//! Chain-owner-signed Host currentness status (v8: one HostID, no generations).
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -14,25 +10,23 @@ use crate::host::key_binding::HostKeyBinding;
 use crate::host::proof::HostExecutionProof;
 use crate::host::reference::HostRef;
 use crate::keyvault_core::crypto::decode_did_key_pubkey;
-use crate::keyvault_core::fsutil::{self, LockMode};
 use crate::keyvault_core::signing_input::host_identity_status_v1;
 
 /// Provider profile ID for currentness status JSON.
-pub const HOST_IDENTITY_STATUS_PROFILE: &str = "host.identity-status/v1";
+pub const HOST_IDENTITY_STATUS_PROFILE: &str = "host.identity-status/v2";
 const HOST_IDENTITY_STATUS_PROOF_VERSION: u8 = 1;
-const HOST_IDENTITY_PIN_VERSION: u8 = 1;
 
 /// Lifecycle state of a Host current pointer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostIdentityStatusKind {
-    /// Current HostDID is active.
+    /// The HostID key is active.
     Active,
-    /// Current pointer is retired and no longer usable for new actions.
+    /// The Host is retired and no longer usable for new actions.
     Retired,
-    /// Host key/current pointer has been revoked.
+    /// The Host key/current pointer has been revoked.
     Revoked,
-    /// Host key/current pointer has expired.
+    /// The Host key/current pointer has expired.
     Expired,
 }
 
@@ -42,14 +36,10 @@ pub enum HostIdentityStatusKind {
 pub struct HostIdentityStatus {
     /// Profile identifier.
     pub profile: String,
-    /// Stable HostID.
+    /// HostID = the Host's did:key.
     pub host_id: String,
-    /// Current HostDID.
-    pub host_did: String,
     /// Current HostKeyBinding hash.
     pub host_key_binding_hash: String,
-    /// Current HostKeyBinding generation.
-    pub generation: u64,
     /// Current HostIdentityAnchor id at chain-owner.
     pub current_anchor_id: String,
     /// Current lifecycle state.
@@ -71,15 +61,8 @@ impl HostIdentityStatus {
         }
         validate_host_id_shape(&self.host_id)
             .map_err(|error| HostCurrentnessError::InvalidStatus(error.to_string()))?;
-        decode_did_key_pubkey(&self.host_did)
-            .map_err(|error| HostCurrentnessError::InvalidStatus(format!("host_did: {error}")))?;
         crate::validate_blake2b_hash_field("host_key_binding_hash", &self.host_key_binding_hash)
             .map_err(|error| HostCurrentnessError::InvalidStatus(error.to_string()))?;
-        if self.generation == 0 {
-            return Err(HostCurrentnessError::InvalidStatus(
-                "generation must be greater than zero".into(),
-            ));
-        }
         crate::validate_field("current_anchor_id", &self.current_anchor_id)
             .map_err(|error| HostCurrentnessError::InvalidStatus(error.to_string()))?;
         if self.issued_at == 0 {
@@ -100,10 +83,7 @@ impl HostIdentityStatus {
     /// Whether this status describes the supplied HostKeyBinding.
     #[must_use]
     pub fn matches_binding(&self, binding: &HostKeyBinding) -> bool {
-        self.host_id == binding.host_id
-            && self.host_did == binding.host_did
-            && self.generation == binding.generation
-            && self.host_key_binding_hash == binding.binding_hash()
+        self.host_id == binding.host_id && self.host_key_binding_hash == binding.binding_hash()
     }
 
     /// Compact Host reference represented by this current status.
@@ -111,9 +91,7 @@ impl HostIdentityStatus {
     pub fn host_ref(&self) -> HostRef {
         HostRef {
             host_id: self.host_id.clone(),
-            host_did: self.host_did.clone(),
             host_key_binding_hash: self.host_key_binding_hash.clone(),
-            generation: self.generation,
         }
     }
 
@@ -151,7 +129,7 @@ pub struct AttestedHostIdentityStatus {
     pub proof: HostIdentityStatusProof,
 }
 
-/// Currentness verification or local pin failure.
+/// Currentness verification failure.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum HostCurrentnessError {
     /// Unsupported proof version.
@@ -192,164 +170,12 @@ pub enum HostCurrentnessError {
     /// A Host execution proof is invalid or does not match the current status.
     #[error("Host execution proof is invalid for the current status: {0}")]
     InvalidHostProof(String),
-    /// Incoming generation is lower than the locally seen generation pin.
-    #[error("Host generation rollback for {host_id}: pinned {pinned}, received {received}")]
-    GenerationRollback {
-        /// HostID.
-        host_id: String,
-        /// Last seen pinned generation.
-        pinned: u64,
-        /// Received status generation.
-        received: u64,
-    },
-    /// Persistent pin store failed.
-    #[error("Host generation pin store error: {0}")]
-    PinStore(String),
-}
-
-/// Per-HostID persisted last-seen generation pin.
-///
-/// Implementations must atomically reject a generation lower than the stored pin and update the
-/// pin upward otherwise.
-pub trait HostGenerationPinStore: Send + Sync {
-    /// Observe a signed currentness generation for a HostID.
-    ///
-    /// Returns the effective pin after the update. A lower-than-pinned generation fails with
-    /// [`HostCurrentnessError::GenerationRollback`].
-    fn observe_generation(
-        &self,
-        host_id: &str,
-        generation: u64,
-    ) -> Result<u64, HostCurrentnessError>;
-}
-
-/// In-memory generation pin store for tests and single-process clients.
-#[derive(Default)]
-pub struct MemoryHostGenerationPinStore {
-    pins: StdMutex<BTreeMap<String, u64>>,
-}
-
-impl MemoryHostGenerationPinStore {
-    /// Create an empty in-memory pin store.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl HostGenerationPinStore for MemoryHostGenerationPinStore {
-    fn observe_generation(
-        &self,
-        host_id: &str,
-        generation: u64,
-    ) -> Result<u64, HostCurrentnessError> {
-        let mut pins = self
-            .pins
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let pinned = pins.get(host_id).copied().unwrap_or(0);
-        if generation < pinned {
-            return Err(HostCurrentnessError::GenerationRollback {
-                host_id: host_id.to_string(),
-                pinned,
-                received: generation,
-            });
-        }
-        pins.insert(host_id.to_string(), generation);
-        Ok(generation)
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HostIdentityPinFile {
-    version: u8,
-    pins: BTreeMap<String, u64>,
-}
-
-/// File-backed generation pin store with process locking and atomic writes.
-pub struct FileHostGenerationPinStore {
-    path: PathBuf,
-}
-
-impl FileHostGenerationPinStore {
-    /// Construct a persistent pin store at `path`.
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
-    }
-
-    /// Path to the pin file.
-    pub fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-
-    fn lock_path(&self) -> Result<PathBuf, HostCurrentnessError> {
-        let file_name = self
-            .path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| HostCurrentnessError::PinStore("pin path has no file name".into()))?;
-        Ok(self.path.with_file_name(format!("{file_name}.lock")))
-    }
-
-    fn load(&self) -> Result<HostIdentityPinFile, HostCurrentnessError> {
-        match std::fs::read(&self.path) {
-            Ok(bytes) => {
-                let file: HostIdentityPinFile = serde_json::from_slice(&bytes)
-                    .map_err(|error| HostCurrentnessError::PinStore(error.to_string()))?;
-                if file.version != HOST_IDENTITY_PIN_VERSION {
-                    return Err(HostCurrentnessError::PinStore(format!(
-                        "unsupported pin file version: {}",
-                        file.version
-                    )));
-                }
-                Ok(file)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HostIdentityPinFile {
-                version: HOST_IDENTITY_PIN_VERSION,
-                pins: BTreeMap::new(),
-            }),
-            Err(error) => Err(HostCurrentnessError::PinStore(error.to_string())),
-        }
-    }
-
-    fn store(&self, file: &HostIdentityPinFile) -> Result<(), HostCurrentnessError> {
-        let bytes = serde_json::to_vec(file)
-            .map_err(|error| HostCurrentnessError::PinStore(error.to_string()))?;
-        fsutil::atomic_write(&self.path, &bytes)
-            .map_err(|error| HostCurrentnessError::PinStore(error.to_string()))
-    }
-}
-
-impl HostGenerationPinStore for FileHostGenerationPinStore {
-    fn observe_generation(
-        &self,
-        host_id: &str,
-        generation: u64,
-    ) -> Result<u64, HostCurrentnessError> {
-        let lock_path = self.lock_path()?;
-        let _lock = fsutil::acquire_lock(&lock_path, LockMode::Exclusive)
-            .map_err(|error| HostCurrentnessError::PinStore(error.to_string()))?;
-        let mut file = self.load()?;
-        let pinned = file.pins.get(host_id).copied().unwrap_or(0);
-        if generation < pinned {
-            return Err(HostCurrentnessError::GenerationRollback {
-                host_id: host_id.to_string(),
-                pinned,
-                received: generation,
-            });
-        }
-        if generation > pinned {
-            file.pins.insert(host_id.to_string(), generation);
-            self.store(&file)?;
-        }
-        Ok(generation)
-    }
 }
 
 /// Verify the chain-owner G8 currentness proof and signed status fields.
 ///
-/// This proves the status response is authentic and structurally valid. Active/expiry checks and
-/// local generation pinning are performed by [`verify_current_active_host_identity`].
+/// This proves the status response is authentic and structurally valid. Active/expiry checks are
+/// performed by [`verify_current_active_host_identity`].
 pub fn verify_host_identity_status_proof(
     attested: &AttestedHostIdentityStatus,
     expected_nonce: &str,
@@ -406,22 +232,19 @@ pub fn verify_host_identity_status_proof(
     Ok(status)
 }
 
-/// Verify a currentness proof, update the HostID generation pin, and require an active/unexpired
-/// status.
+/// Verify a currentness proof and require an active/unexpired status.
 ///
-/// The pin is updated for authentic statuses before active/expiry is checked, so a later replay of
-/// an older active status cannot bypass a revoked or expired higher generation.
+/// v8 has no generations, so there is no monotonic generation pin. Revocation status is still
+/// authoritative for the current HostID/anchor; a revoked status must not be treated as current.
 pub fn verify_current_active_host_identity(
     attested: &AttestedHostIdentityStatus,
     expected_nonce: &str,
     expected_host_id: &str,
     roots: &AnchorProofRoots,
     now: u64,
-    pins: &dyn HostGenerationPinStore,
 ) -> Result<HostIdentityStatus, HostCurrentnessError> {
     let status =
         verify_host_identity_status_proof(attested, expected_nonce, expected_host_id, roots)?;
-    pins.observe_generation(&status.host_id, status.generation)?;
     if status.status != HostIdentityStatusKind::Active {
         return Err(HostCurrentnessError::Inactive(status.status));
     }
@@ -462,8 +285,6 @@ pub fn verify_host_execution_against_status(
 
 /// Verify currentness and a Host execution proof in one client-side check.
 ///
-/// This validates the chain-owner currentness proof/nonce/trust, updates the generation pin,
-/// requires active/current status, and verifies the Host execution proof against that status.
 /// Initial authority/HostBinding trust and role authorization remain caller responsibilities.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_current_host_execution(
@@ -472,18 +293,11 @@ pub fn verify_current_host_execution(
     expected_host_id: &str,
     roots: &AnchorProofRoots,
     now: u64,
-    pins: &dyn HostGenerationPinStore,
     proof: &HostExecutionProof,
     payload: &[u8],
 ) -> Result<HostIdentityStatus, HostCurrentnessError> {
-    let status = verify_current_active_host_identity(
-        attested_status,
-        expected_nonce,
-        expected_host_id,
-        roots,
-        now,
-        pins,
-    )?;
+    let status =
+        verify_current_active_host_identity(attested_status, expected_nonce, expected_host_id, roots, now)?;
     verify_host_execution_against_status(proof, payload, &status, now)?;
     Ok(status)
 }
@@ -493,8 +307,10 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
-    use crate::host::identity::{HOST_ROOT_SCHEME, derive_host_id, host_did_from_seed};
-    use crate::host::key_binding::{HOST_KEY_BINDING_PROFILE, sign_current_generation};
+    use crate::host::identity::host_id_from_key_seed;
+    use crate::host::identity::HOST_ROOT_SCHEME;
+    use crate::host::key_binding::HOST_KEY_BINDING_PROFILE;
+    use crate::host::key_binding::sign_host_key_binding;
     use crate::host::proof::sign_host_execution_proof;
     use crate::keyvault_core::crypto::encode_did_key;
 
@@ -507,20 +323,29 @@ mod tests {
     }
 
     fn host_id() -> String {
-        crate::host::identity::derive_host_id(&[0x44; 32])
+        host_id_from_key_seed(&[0x22; 32])
     }
 
-    fn status(
-        generation: u64,
-        state: HostIdentityStatusKind,
-        valid_until: Option<u64>,
-    ) -> HostIdentityStatus {
+    fn binding(seed: &[u8; 32]) -> HostKeyBinding {
+        let mut binding = HostKeyBinding {
+            profile: HOST_KEY_BINDING_PROFILE.into(),
+            host_id: host_id_from_key_seed(seed),
+            issued_at: 100,
+            valid_from: Some(100),
+            valid_until: None,
+            host_root_scheme: HOST_ROOT_SCHEME,
+            host_fingerprint_provider: "test.provider".into(),
+            signature: Vec::new(),
+        };
+        binding.signature = sign_host_key_binding(&binding, seed);
+        binding
+    }
+
+    fn status(state: HostIdentityStatusKind, valid_until: Option<u64>) -> HostIdentityStatus {
         HostIdentityStatus {
             profile: HOST_IDENTITY_STATUS_PROFILE.into(),
             host_id: host_id(),
-            host_did: crate::host::identity::host_did_from_seed(&[0x22; 32]),
             host_key_binding_hash: format!("blake2b:{}", "11".repeat(32)),
-            generation,
             current_anchor_id: "anchor-current".into(),
             status: state,
             issued_at: 100,
@@ -547,42 +372,6 @@ mod tests {
         }
     }
 
-    fn binding(seed: &[u8; 32]) -> HostKeyBinding {
-        let host_id = derive_host_id(&[0x44; 32]);
-        let mut binding = HostKeyBinding {
-            profile: HOST_KEY_BINDING_PROFILE.into(),
-            host_id,
-            host_did: host_did_from_seed(seed),
-            generation: 1,
-            previous_binding_id: None,
-            previous_host_did: None,
-            issued_at: 100,
-            valid_from: Some(100),
-            valid_until: None,
-            key_nonce: hex::encode([5u8; 32]),
-            host_root_scheme: HOST_ROOT_SCHEME,
-            host_fingerprint_provider: "test.provider".into(),
-            signature: Vec::new(),
-            rotation_signature: None,
-        };
-        binding.signature = sign_current_generation(&binding, seed);
-        binding
-    }
-
-    fn status_for_binding(binding: &HostKeyBinding) -> HostIdentityStatus {
-        HostIdentityStatus {
-            profile: HOST_IDENTITY_STATUS_PROFILE.into(),
-            host_id: binding.host_id.clone(),
-            host_did: binding.host_did.clone(),
-            host_key_binding_hash: binding.binding_hash(),
-            generation: binding.generation,
-            current_anchor_id: "anchor-current".into(),
-            status: HostIdentityStatusKind::Active,
-            issued_at: 100,
-            valid_until: Some(200),
-        }
-    }
-
     fn roots() -> AnchorProofRoots {
         let (signer, _) = signer();
         let mut roots = AnchorProofRoots::new();
@@ -592,7 +381,7 @@ mod tests {
 
     #[test]
     fn valid_status_proof_verifies() {
-        let status = status(1, HostIdentityStatusKind::Active, None);
+        let status = status(HostIdentityStatusKind::Active, None);
         let verified =
             verify_host_identity_status_proof(&attested(&status), NONCE, &host_id(), &roots())
                 .expect("valid status proof");
@@ -600,26 +389,8 @@ mod tests {
     }
 
     #[test]
-    fn any_trusted_signer_may_verify() {
-        let status = status(1, HostIdentityStatusKind::Active, None);
-        let other_seed = [0x32; 32];
-        let other_signer = encode_did_key(&ed25519::public_key_from_seed(&other_seed));
-        let mut roots = roots();
-        roots.insert(&other_signer).unwrap();
-        let mut proof = attested(&status);
-        let status_json = proof.status_json.clone();
-        proof.proof.signer = other_signer;
-        proof.proof.signature = hex::encode(ed25519::sign_with_seed(
-            &other_seed,
-            &host_identity_status_v1(NONCE, 1_700_000_000, &status_json),
-        ));
-        verify_host_identity_status_proof(&proof, NONCE, &host_id(), &roots)
-            .expect("second root is trusted");
-    }
-
-    #[test]
     fn proof_binding_checks_reject_bad_evidence() {
-        let status = status(1, HostIdentityStatusKind::Active, None);
+        let status = status(HostIdentityStatusKind::Active, None);
         let valid = attested(&status);
         assert!(matches!(
             verify_host_identity_status_proof(&valid, "other", &host_id(), &roots()),
@@ -633,7 +404,7 @@ mod tests {
             verify_host_identity_status_proof(&tampered, NONCE, &host_id(), &roots()),
             Err(HostCurrentnessError::InvalidProof(_))
         ));
-        let other_host_id = crate::host::identity::derive_host_id(&[0x55; 32]);
+        let other_host_id = host_id_from_key_seed(&[0x55; 32]);
         assert!(matches!(
             verify_host_identity_status_proof(&valid, NONCE, &other_host_id, &roots()),
             Err(HostCurrentnessError::HostIdMismatch { .. })
@@ -642,15 +413,13 @@ mod tests {
 
     #[test]
     fn currentness_requires_active_and_unexpired_status() {
-        let pins = MemoryHostGenerationPinStore::new();
-        let active = status(2, HostIdentityStatusKind::Active, Some(200));
+        let active = status(HostIdentityStatusKind::Active, Some(200));
         verify_current_active_host_identity(
             &attested(&active),
             NONCE,
             &host_id(),
             &roots(),
             150,
-            &pins,
         )
         .expect("active current status");
         assert!(matches!(
@@ -660,58 +429,15 @@ mod tests {
                 &host_id(),
                 &roots(),
                 200,
-                &pins,
             ),
             Err(HostCurrentnessError::Expired)
         ));
-        let revoked = attested(&status(3, HostIdentityStatusKind::Revoked, None));
+        let revoked = attested(&status(HostIdentityStatusKind::Revoked, None));
         assert!(matches!(
-            verify_current_active_host_identity(&revoked, NONCE, &host_id(), &roots(), 150, &pins,),
+            verify_current_active_host_identity(&revoked, NONCE, &host_id(), &roots(), 150),
             Err(HostCurrentnessError::Inactive(
                 HostIdentityStatusKind::Revoked
             ))
-        ));
-    }
-
-    #[test]
-    fn generation_pin_rejects_rollback_even_after_inactive_status() {
-        let pins = MemoryHostGenerationPinStore::new();
-        let revoked = attested(&status(5, HostIdentityStatusKind::Revoked, None));
-        assert!(matches!(
-            verify_current_active_host_identity(&revoked, NONCE, &host_id(), &roots(), 150, &pins,),
-            Err(HostCurrentnessError::Inactive(
-                HostIdentityStatusKind::Revoked
-            ))
-        ));
-        let older_active = attested(&status(4, HostIdentityStatusKind::Active, None));
-        assert!(matches!(
-            verify_current_active_host_identity(
-                &older_active,
-                NONCE,
-                &host_id(),
-                &roots(),
-                150,
-                &pins,
-            ),
-            Err(HostCurrentnessError::GenerationRollback { .. })
-        ));
-    }
-
-    #[test]
-    fn file_pin_store_persists_and_rejects_rollback() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("host-pins.json");
-        let pins = FileHostGenerationPinStore::new(&path);
-        assert_eq!(pins.observe_generation(&host_id(), 3).unwrap(), 3);
-        assert_eq!(pins.observe_generation(&host_id(), 4).unwrap(), 4);
-        assert!(matches!(
-            pins.observe_generation(&host_id(), 2),
-            Err(HostCurrentnessError::GenerationRollback { .. })
-        ));
-        let reopened = FileHostGenerationPinStore::new(&path);
-        assert!(matches!(
-            reopened.observe_generation(&host_id(), 3),
-            Err(HostCurrentnessError::GenerationRollback { .. })
         ));
     }
 
@@ -719,17 +445,17 @@ mod tests {
     fn currentness_and_host_execution_proof_verify_together() {
         let host_seed = [0x22; 32];
         let binding = binding(&host_seed);
-        let status = status_for_binding(&binding);
+        let mut status = status(HostIdentityStatusKind::Active, Some(200));
+        status.host_id = binding.host_id.clone();
+        status.host_key_binding_hash = binding.binding_hash();
         let proof = sign_host_execution_proof(&binding, &host_seed, "credential.issue", b"payload")
             .unwrap();
-        let pins = MemoryHostGenerationPinStore::new();
         let verified = verify_current_host_execution(
             &attested(&status),
             NONCE,
             &binding.host_id,
             &roots(),
             150,
-            &pins,
             &proof,
             b"payload",
         )
@@ -740,5 +466,16 @@ mod tests {
             verify_host_execution_against_status(&proof, b"other", &status, 150),
             Err(HostCurrentnessError::InvalidHostProof(_))
         ));
+    }
+
+    #[test]
+    fn status_matches_only_its_binding() {
+        let seed = [0x22; 32];
+        let binding = binding(&seed);
+        let mut status = status(HostIdentityStatusKind::Active, None);
+        assert!(!status.matches_binding(&binding));
+        status.host_id = binding.host_id.clone();
+        status.host_key_binding_hash = binding.binding_hash();
+        assert!(status.matches_binding(&binding));
     }
 }

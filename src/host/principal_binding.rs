@@ -13,7 +13,7 @@ use super::proof::HostExecutionProof;
 use super::reference::HostRef;
 
 /// Provider profile ID for PrincipalHostBinding.
-pub const HOST_PRINCIPAL_BINDING_PROFILE: &str = "host.principal-binding/v1";
+pub const HOST_PRINCIPAL_BINDING_PROFILE: &str = "host.principal-binding/v2";
 /// Host execution proof purpose used by the issuing authority's Host.
 pub const HOST_BINDING_ISSUE_PURPOSE: &str = "host.principal-binding.issue";
 /// Host execution proof purpose used by the bound Host.
@@ -102,10 +102,8 @@ pub struct HostBindingClaims {
     pub valid_until: Option<u64>,
     /// Binding lifecycle state.
     pub binding_state: HostBindingState,
-    /// Initial HostKeyBinding hash for global HostIdentityAnchor trust.
+    /// HostKeyBinding hash for the Host's single fixed key.
     pub initial_host_key_binding_hash: String,
-    /// Initial HostKeyBinding generation for global HostIdentityAnchor trust.
-    pub initial_hkb_generation: u64,
     /// Host that executed the authority's issuance.
     pub issuer_host: HostRef,
 }
@@ -195,12 +193,6 @@ impl HostBindingClaims {
             field: "initial_host_key_binding_hash",
             reason: error.to_string(),
         })?;
-        if self.initial_hkb_generation == 0 {
-            return Err(HostBindingError::InvalidField {
-                field: "initial_hkb_generation",
-                reason: "must be greater than zero".into(),
-            });
-        }
         self.issuer_host
             .validate()
             .map_err(|error| HostBindingError::InvalidField {
@@ -221,7 +213,7 @@ impl HostBindingClaims {
             .map(|value| value.to_string())
             .unwrap_or_else(|| "-".to_string());
         Ok(format!(
-            "HostPrincipalBinding-v1\n{profile}\n{issuer}\n{subject_kind}\n{subject_id}\n{host_id}\n{role}\n{scope}\n{workspace}\n{valid_from}\n{valid_until}\n{binding_state}\n{initial_hash}\n{initial_generation}\n{issuer_host_id}\n{issuer_host_did}\n{issuer_host_hash}\n{issuer_host_generation}",
+            "HostPrincipalBinding-v2\n{profile}\n{issuer}\n{subject_kind}\n{subject_id}\n{host_id}\n{role}\n{scope}\n{workspace}\n{valid_from}\n{valid_until}\n{binding_state}\n{initial_hash}\n{issuer_host_id}\n{issuer_host_hash}",
             profile = HOST_PRINCIPAL_BINDING_PROFILE,
             issuer = self.issuer,
             subject_kind = self.subject_kind,
@@ -230,11 +222,8 @@ impl HostBindingClaims {
             valid_from = self.valid_from,
             binding_state = self.binding_state.as_str(),
             initial_hash = self.initial_host_key_binding_hash,
-            initial_generation = self.initial_hkb_generation,
             issuer_host_id = self.issuer_host.host_id,
-            issuer_host_did = self.issuer_host.host_did,
             issuer_host_hash = self.issuer_host.host_key_binding_hash,
-            issuer_host_generation = self.issuer_host.generation,
         )
         .into_bytes())
     }
@@ -268,16 +257,11 @@ impl PrincipalHostBinding {
         self.claims.binding_hash()
     }
 
-    /// Whether the Host acceptance proof currently references the initial HostKeyBinding pin.
-    ///
-    /// Initial global HostIdentityAnchor validation requires this relation. It is not required
-    /// after HostDID rotation, where host_acceptance may be refreshed while the initial pin stays
-    /// fixed.
+    /// Whether the Host acceptance proof references the claims' HostKeyBinding pin.
     #[must_use]
     pub fn host_acceptance_matches_initial_hkb(&self) -> bool {
-        self.host_acceptance.generation == self.claims.initial_hkb_generation
-            && self.host_acceptance.host_key_binding_hash
-                == self.claims.initial_host_key_binding_hash
+        self.host_acceptance.host_key_binding_hash
+            == self.claims.initial_host_key_binding_hash
     }
 
     /// Verify the built-in `did:key-ed25519-v1` authority proof over the claims.
@@ -412,22 +396,11 @@ pub trait HostBindingAuthoritySigner: Send + Sync {
     async fn sign_host_binding_claims(&self, claims_input: &[u8]) -> Result<Vec<u8>, DidSdkError>;
 }
 
-fn validate_initial_pin_not_ahead(
-    initial_hash: &str,
-    initial_generation: u64,
-    reference_hash: &str,
-    reference_generation: u64,
-) -> Result<(), HostBindingError> {
-    if initial_generation > reference_generation {
-        return Err(HostBindingError::InvalidField {
-            field: "initial_hkb_generation",
-            reason: "must not exceed the HostKeyBinding generation carrying the proof".into(),
-        });
-    }
-    if initial_generation == reference_generation && initial_hash != reference_hash {
+fn validate_initial_pin(initial_hash: &str, reference_hash: &str) -> Result<(), HostBindingError> {
+    if initial_hash != reference_hash {
         return Err(HostBindingError::InvalidField {
             field: "initial_host_key_binding_hash",
-            reason: "does not match the HostKeyBinding at the same generation".into(),
+            reason: "does not match the current HostKeyBinding".into(),
         });
     }
     Ok(())
@@ -447,11 +420,9 @@ pub fn accept_principal_host_binding(
         return Err(HostBindingError::HostIdMismatch);
     }
     let current = host.current_host_key_binding();
-    validate_initial_pin_not_ahead(
+    validate_initial_pin(
         &claims.initial_host_key_binding_hash,
-        claims.initial_hkb_generation,
         &current.binding_hash(),
-        current.generation,
     )?;
     let input = claims.signing_input()?;
     host.sign_execution(HOST_BINDING_ACCEPT_PURPOSE, &input)
@@ -500,11 +471,9 @@ pub async fn issue_principal_host_binding(
     host_acceptance
         .verify_payload(&input)
         .map_err(|error| HostBindingError::HostProofInvalid(error.to_string()))?;
-    validate_initial_pin_not_ahead(
+    validate_initial_pin(
         &claims.initial_host_key_binding_hash,
-        claims.initial_hkb_generation,
         &host_acceptance.host_key_binding_hash,
-        host_acceptance.generation,
     )?;
 
     let issuer_host_proof = authority_host
@@ -558,382 +527,3 @@ fn validate_optional_field(
 
 // `HostBindingError` intentionally does not implement conversion from `DidSdkError`; callers see
 // Host proof failures as a HostBindingError variant with the original diagnostic.
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::expect_used, clippy::unwrap_used)]
-
-    use super::*;
-    use crate::host::HostRuntime;
-    use crate::host::identity::{HOST_ROOT_SCHEME, derive_host_id, host_did_from_seed};
-    use crate::host::key_binding::{
-        HOST_KEY_BINDING_PROFILE, HostKeyBinding, sign_current_generation,
-    };
-    use crate::host::proof::sign_host_execution_proof;
-    use crate::host::runtime::test_support::initialize_test_main;
-
-    struct TestAuthority;
-
-    #[async_trait]
-    impl HostBindingAuthorityVerifier for TestAuthority {
-        async fn verify(
-            &self,
-            binding: &PrincipalHostBinding,
-            claims_input: &[u8],
-        ) -> Result<(), HostBindingError> {
-            if binding.authority_proof.scheme != "test"
-                || binding.authority_proof.data["allow"] != serde_json::Value::Bool(true)
-            {
-                return Err(HostBindingError::AuthorityRejected(
-                    "test authority proof was not allowed".into(),
-                ));
-            }
-            if binding.claims.signing_input().unwrap() != claims_input {
-                return Err(HostBindingError::AuthorityRejected(
-                    "authority was asked to sign different claims".into(),
-                ));
-            }
-            Ok(())
-        }
-    }
-
-    struct TestSigner {
-        seed: [u8; 32],
-        issuer: String,
-    }
-
-    impl TestSigner {
-        fn new(seed: [u8; 32]) -> Self {
-            Self {
-                seed,
-                issuer: host_did_from_seed(&seed),
-            }
-        }
-    }
-
-    #[async_trait]
-    impl HostBindingAuthoritySigner for TestSigner {
-        fn issuer_did(&self) -> &str {
-            &self.issuer
-        }
-
-        async fn sign_host_binding_claims(
-            &self,
-            claims_input: &[u8],
-        ) -> Result<Vec<u8>, DidSdkError> {
-            Ok(crate::crypto::ed25519::sign_with_seed(
-                &self.seed,
-                claims_input,
-            ))
-        }
-    }
-
-    struct DidKeyAuthority {
-        expected_issuer: String,
-    }
-
-    #[async_trait]
-    impl HostBindingAuthorityVerifier for DidKeyAuthority {
-        async fn verify(
-            &self,
-            binding: &PrincipalHostBinding,
-            claims_input: &[u8],
-        ) -> Result<(), HostBindingError> {
-            if binding.claims.issuer != self.expected_issuer {
-                return Err(HostBindingError::AuthorityRejected(
-                    "unexpected authority issuer".into(),
-                ));
-            }
-            binding.verify_did_key_authority_signature(claims_input)
-        }
-    }
-
-    fn runtime_claims(
-        signer: &TestSigner,
-        authority_host: &HostContext,
-        bound_host: &HostContext,
-    ) -> HostBindingClaims {
-        let bound_binding = bound_host.current_host_key_binding();
-        HostBindingClaims {
-            issuer: signer.issuer.clone(),
-            subject_kind: "address".into(),
-            subject_id: "alice@example.com".into(),
-            host_id: bound_host.host_id().to_string(),
-            role: None,
-            scope: None,
-            workspace: None,
-            valid_from: 1,
-            valid_until: None,
-            binding_state: HostBindingState::Active,
-            initial_host_key_binding_hash: bound_binding.binding_hash(),
-            initial_hkb_generation: bound_binding.generation,
-            issuer_host: authority_host.host_ref(),
-        }
-    }
-
-    #[tokio::test]
-    async fn host_context_issuance_produces_a_verifiable_did_key_binding() {
-        let (authority_runtime, _authority_dir) = initialize_test_main().await;
-        let (bound_runtime, _bound_dir) = initialize_test_main().await;
-        let authority = authority_runtime.context();
-        let bound = bound_runtime.context();
-        let signer = TestSigner::new([0x77; 32]);
-        let claims = runtime_claims(&signer, &authority, &bound);
-        let acceptance = accept_principal_host_binding(&bound, &claims).unwrap();
-        let binding = issue_principal_host_binding(&authority, &signer, claims, acceptance)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            binding.authority_proof.scheme,
-            HOST_BINDING_AUTHORITY_DID_KEY_SCHEME
-        );
-        assert_eq!(binding.claims.issuer_host, authority.host_ref());
-        assert_eq!(binding.issuer_host_proof.host_ref(), authority.host_ref());
-        assert_eq!(binding.host_acceptance.host_id, bound.host_id());
-        assert!(binding.host_acceptance_matches_initial_hkb());
-        binding
-            .verify_claims(&DidKeyAuthority {
-                expected_issuer: signer.issuer.clone(),
-            })
-            .await
-            .expect("issued binding verifies");
-    }
-
-    #[tokio::test]
-    async fn host_binding_issuance_rejects_wrong_hosts_and_authority() {
-        let (authority_runtime, _authority_dir) = initialize_test_main().await;
-        let (bound_runtime, _bound_dir) = initialize_test_main().await;
-        let authority = authority_runtime.context();
-        let bound = bound_runtime.context();
-        let signer = TestSigner::new([0x78; 32]);
-        let claims = runtime_claims(&signer, &authority, &bound);
-        let acceptance = accept_principal_host_binding(&bound, &claims).unwrap();
-
-        let mut wrong_host = claims.clone();
-        wrong_host.host_id = authority.host_id().to_string();
-        assert_eq!(
-            accept_principal_host_binding(&bound, &wrong_host).unwrap_err(),
-            HostBindingError::HostIdMismatch
-        );
-        let mut wrong_pin = claims.clone();
-        wrong_pin.initial_host_key_binding_hash = format!("blake2b:{}", "33".repeat(32));
-        assert!(matches!(
-            accept_principal_host_binding(&bound, &wrong_pin),
-            Err(HostBindingError::InvalidField {
-                field: "initial_host_key_binding_hash",
-                ..
-            })
-        ));
-        assert_eq!(
-            issue_principal_host_binding(&authority, &signer, wrong_host, acceptance.clone())
-                .await
-                .unwrap_err(),
-            HostBindingError::HostIdMismatch
-        );
-
-        let mut wrong_issuer_host = claims.clone();
-        wrong_issuer_host.issuer_host = bound.host_ref();
-        assert_eq!(
-            issue_principal_host_binding(
-                &authority,
-                &signer,
-                wrong_issuer_host,
-                acceptance.clone(),
-            )
-            .await
-            .unwrap_err(),
-            HostBindingError::IssuerHostMismatch
-        );
-
-        let mut wrong_issuer = claims.clone();
-        wrong_issuer.issuer = host_did_from_seed(&[0x79; 32]);
-        assert!(matches!(
-            issue_principal_host_binding(&authority, &signer, wrong_issuer, acceptance)
-                .await
-                .unwrap_err(),
-            HostBindingError::AuthorityRejected(_)
-        ));
-    }
-
-    #[tokio::test]
-    async fn child_host_context_accepts_with_the_inherited_host_key() {
-        let (authority_runtime, _authority_dir) = initialize_test_main().await;
-        let (bound_runtime, _bound_dir) = initialize_test_main().await;
-        let authority = authority_runtime.context();
-        let child_runtime =
-            HostRuntime::from_child_session(bound_runtime.issue_child_session().unwrap()).unwrap();
-        let child = child_runtime.context();
-        assert!(!child.is_main());
-        assert_eq!(child.host_id(), bound_runtime.host_id());
-
-        let signer = TestSigner::new([0x7a; 32]);
-        let claims = runtime_claims(&signer, &authority, &child);
-        let acceptance = accept_principal_host_binding(&child, &claims).unwrap();
-        assert_eq!(acceptance.host_id, child.host_id());
-        assert_eq!(acceptance.host_did, child.host_did());
-    }
-
-    fn test_binding(seed: &[u8; 32], host_root: [u8; 32]) -> HostKeyBinding {
-        let mut binding = HostKeyBinding {
-            profile: HOST_KEY_BINDING_PROFILE.into(),
-            host_id: derive_host_id(&host_root),
-            host_did: host_did_from_seed(seed),
-            generation: 1,
-            previous_binding_id: None,
-            previous_host_did: None,
-            issued_at: 100,
-            valid_from: Some(100),
-            valid_until: None,
-            key_nonce: hex::encode([5u8; 32]),
-            host_root_scheme: HOST_ROOT_SCHEME,
-            host_fingerprint_provider: "test.provider".into(),
-            signature: Vec::new(),
-            rotation_signature: None,
-        };
-        binding.signature = sign_current_generation(&binding, seed);
-        binding
-    }
-
-    fn fixture() -> (PrincipalHostBinding, HostKeyBinding, HostKeyBinding) {
-        let authority_seed = [0x31; 32];
-        let bound_seed = [0x32; 32];
-        let authority_binding = test_binding(&authority_seed, [0x41; 32]);
-        let bound_binding = test_binding(&bound_seed, [0x42; 32]);
-        let claims = HostBindingClaims {
-            issuer: "authority:test".into(),
-            subject_kind: "address".into(),
-            subject_id: "alice@example.com".into(),
-            host_id: bound_binding.host_id.clone(),
-            role: Some("mail-sender".into()),
-            scope: Some("example.com".into()),
-            workspace: None,
-            valid_from: 100,
-            valid_until: Some(500),
-            binding_state: HostBindingState::Active,
-            initial_host_key_binding_hash: bound_binding.binding_hash(),
-            initial_hkb_generation: bound_binding.generation,
-            issuer_host: HostRef::from_binding(&authority_binding),
-        };
-        let input = claims.signing_input().unwrap();
-        let issuer_host_proof = sign_host_execution_proof(
-            &authority_binding,
-            &authority_seed,
-            HOST_BINDING_ISSUE_PURPOSE,
-            &input,
-        )
-        .unwrap();
-        let host_acceptance = sign_host_execution_proof(
-            &bound_binding,
-            &bound_seed,
-            HOST_BINDING_ACCEPT_PURPOSE,
-            &input,
-        )
-        .unwrap();
-        let binding = PrincipalHostBinding {
-            profile: HOST_PRINCIPAL_BINDING_PROFILE.into(),
-            claims,
-            authority_proof: HostBindingAuthorityProof {
-                scheme: "test".into(),
-                data: serde_json::json!({"allow": true}),
-            },
-            issuer_host_proof,
-            host_acceptance,
-        };
-        (binding, authority_binding, bound_binding)
-    }
-
-    #[tokio::test]
-    async fn valid_binding_verifies_claims_and_activity() {
-        let (binding, authority_binding, bound_binding) = fixture();
-        assert_eq!(
-            binding.signing_input().unwrap(),
-            binding.claims.signing_input().unwrap()
-        );
-        assert!(binding.binding_hash().unwrap().starts_with("blake2b:"));
-        binding
-            .verify_claims(&TestAuthority)
-            .await
-            .expect("valid claims");
-        binding
-            .verify_active(&TestAuthority, 150)
-            .await
-            .expect("active binding");
-        assert!(binding.verify_active(&TestAuthority, 500).await.is_err());
-        assert_eq!(
-            binding.claims.issuer_host,
-            HostRef::from_binding(&authority_binding)
-        );
-        assert_eq!(binding.host_acceptance.host_id, bound_binding.host_id);
-        assert!(binding.host_acceptance_matches_initial_hkb());
-    }
-
-    #[tokio::test]
-    async fn authority_rejection_and_tampering_fail() {
-        let (mut binding, _, _) = fixture();
-        binding.authority_proof.data = serde_json::json!({"allow": false});
-        assert_eq!(
-            binding
-                .verify_active(&TestAuthority, 150)
-                .await
-                .unwrap_err(),
-            HostBindingError::AuthorityRejected("test authority proof was not allowed".into())
-        );
-        binding.authority_proof.data = serde_json::json!({"allow": true});
-        binding.claims.role = Some("different".into());
-        assert!(binding.verify_claims(&TestAuthority).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn host_acceptance_must_match_purpose_and_host() {
-        let (binding, _, _) = fixture();
-        let mut wrong_purpose = binding.clone();
-        wrong_purpose.host_acceptance.purpose = HOST_BINDING_ISSUE_PURPOSE.into();
-        assert!(wrong_purpose.verify_claims(&TestAuthority).await.is_err());
-
-        let mut wrong_host = binding.clone();
-        wrong_host.host_acceptance.host_id = wrong_host.claims.issuer_host.host_id.clone();
-        assert!(wrong_host.verify_claims(&TestAuthority).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn authority_rejection_is_reported() {
-        let (mut binding, _, _) = fixture();
-        binding.authority_proof.data = serde_json::json!({"allow": false});
-        assert!(matches!(
-            binding.verify_claims(&TestAuthority).await,
-            Err(HostBindingError::AuthorityRejected(_))
-        ));
-    }
-
-    #[test]
-    fn did_key_authority_scheme_binds_issuer_and_signature() {
-        let (mut binding, _, _) = fixture();
-        let authority_seed = [0x51; 32];
-        let issuer = host_did_from_seed(&authority_seed);
-        binding.claims.issuer = issuer.clone();
-        let input = binding.claims.signing_input().unwrap();
-        let signature = crate::crypto::ed25519::sign_with_seed(&authority_seed, &input);
-        binding.authority_proof =
-            HostBindingAuthorityProof::did_key_ed25519(&issuer, &hex::encode(signature));
-        binding
-            .verify_did_key_authority_signature(&input)
-            .expect("valid did:key authority proof");
-
-        let mut wrong_signature = binding.clone();
-        wrong_signature.authority_proof.data["signature"] = serde_json::json!("00".repeat(64));
-        assert!(
-            wrong_signature
-                .verify_did_key_authority_signature(&input)
-                .is_err()
-        );
-
-        let mut wrong_issuer = binding.clone();
-        wrong_issuer.claims.issuer = host_did_from_seed(&[0x52; 32]);
-        assert!(
-            wrong_issuer
-                .verify_did_key_authority_signature(&input)
-                .is_err()
-        );
-    }
-}

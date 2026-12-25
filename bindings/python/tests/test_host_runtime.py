@@ -140,7 +140,7 @@ def test_host_runtime_accepts_binding_and_signs_host_identity_anchor():
         )
 
         anchor = host.sign_host_identity_anchor_update("anchor:previous")
-        assert anchor["claim"]["profile"] == "host.identity-anchor/v1"
+        assert anchor["claim"]["profile"] == "host.identity-anchor/v2"
         assert anchor["claim"]["host_key_binding"]["host_id"] == host.host_id
         assert anchor["claim"]["previous_anchor_id"] == "anchor:previous"
         assert anchor["host_proof"]["purpose"] == "host.identity-anchor"

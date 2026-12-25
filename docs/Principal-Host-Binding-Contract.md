@@ -7,13 +7,13 @@ Related contracts: `impl/did-sdk/docs/Host-Identity-Contract.md`,
 
 ## Profile
 
-`host.principal-binding/v1` is a Provider-format VC representing the authority-granted permission
+`host.principal-binding/v2` is a Provider-format VC representing the authority-granted permission
 for a HostedPrincipal to act through a Host.
 
 `PrincipalHostBinding` contains:
 
 ```text
-profile: host.principal-binding/v1
+profile: host.principal-binding/v2
 claims: HostBindingClaims
 authority_proof: HostBindingAuthorityProof
 issuer_host_proof: HostExecutionProof
@@ -43,7 +43,7 @@ All three proofs cover exactly:
 
 ```text
 HostPrincipalBinding-v1
-host.principal-binding/v1
+host.principal-binding/v2
 {issuer}
 {subject_kind}
 {subject_id}

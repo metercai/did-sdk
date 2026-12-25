@@ -1544,11 +1544,11 @@ revocation. See `Principal-Host-Binding-Contract.md` and `Host-Identity-Contract
 `ProfileRegistry::CORE` is the static catalog of implemented owner-approved core credential
 profiles. It currently registers all ten core profiles:
 
-- `host.key-binding/v1` — HostKeyBinding, Provider VC, subject Host, issuer authority Host self,
+- `host.key-binding/v2` — HostKeyBinding, Provider VC, subject Host, issuer authority Host self,
   subjectHost Required;
-- `host.principal-binding/v1` — PrincipalHostBinding, Provider VC, subject HostedPrincipal, issuer
+- `host.principal-binding/v2` — PrincipalHostBinding, Provider VC, subject HostedPrincipal, issuer
   authority Principal authority, subjectHost BoundByHostBinding;
-- `host.identity-anchor/v1` — HostIdentityAnchor, Anchor claim, subject Host, issuer authority Host
+- `host.identity-anchor/v2` — HostIdentityAnchor, Anchor claim, subject Host, issuer authority Host
   self, subjectHost Required.
 - `credential.service-identity-binding/v1` — ServiceIdentityBinding, Provider VC, subject Service,
   issuer authority ChainOwner authority, subjectHost AnyActiveHostBinding.

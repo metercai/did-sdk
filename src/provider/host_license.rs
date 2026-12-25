@@ -781,8 +781,7 @@ mod tests {
                 valid_until: None,
                 binding_state: HostBindingState::Active,
                 initial_host_key_binding_hash: host_ref.host_key_binding_hash.clone(),
-                initial_hkb_generation: host_ref.generation,
-                issuer_host: host_ref,
+                    issuer_host: host_ref,
             },
             authority_proof: HostBindingAuthorityProof {
                 scheme: "test".into(),

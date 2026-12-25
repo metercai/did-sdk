@@ -1081,6 +1081,7 @@ impl DidSdk {
 fn _did_sdk(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<DidSdk>()?;
     module.add_class::<HostRuntime>()?;
+    module.add_function(wrap_pyfunction!(host_initialized, module)?)?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     module.add("DidSdkError", py.get_type::<DidSdkError>())?;
     module.add("UserRejectedError", py.get_type::<UserRejectedError>())?;
@@ -1302,6 +1303,25 @@ fn open_host_store(
     config.open_store().map_err(to_pyerr)
 }
 
+/// Whether a Host is initialized for this home and Host-scope store.
+///
+/// Missing Host state returns False; store/scope failures are errors. This never creates or
+/// repairs a Host.
+#[pyfunction]
+#[pyo3(signature = (host_home, **overrides))]
+fn host_initialized<'py>(
+    py: Python<'py>,
+    host_home: String,
+    overrides: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let store = open_host_store(&host_home, overrides)?;
+    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        did_sdk::host::host_initialized(host_home, &store)
+            .await
+            .map_err(to_pyerr)
+    })
+}
+
 /// Process-level Host runtime handle. State is never created implicitly: callers must
 /// explicitly initialize a new Host home or open an existing one.
 #[pyclass]
@@ -1369,12 +1389,6 @@ impl HostRuntime {
         self.inner.host_id().to_string()
     }
 
-    /// Current HostDID.
-    #[getter]
-    fn host_did(&self) -> String {
-        self.inner.host_did()
-    }
-
     /// Canonical Host home.
     #[getter]
     fn host_home(&self) -> String {
@@ -1387,7 +1401,7 @@ impl HostRuntime {
         self.inner.is_main()
     }
 
-    /// Current HostRef (HostID, HostDID, current HostKeyBinding hash and generation).
+    /// Current HostRef (HostID and current HostKeyBinding hash).
     fn host_ref(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         to_py_object(py, &self.inner.context().host_ref())
     }
@@ -1399,10 +1413,8 @@ impl HostRuntime {
             py,
             &serde_json::json!({
                 "host_id": host_ref.host_id,
-                "host_did": host_ref.host_did,
                 "host_home": self.inner.host_home().display().to_string(),
                 "is_main": self.inner.is_main(),
-                "generation": host_ref.generation,
                 "host_ref": host_ref,
             }),
         )
@@ -1451,15 +1463,6 @@ impl HostRuntime {
             .sign_execution(purpose, payload)
             .map_err(to_pyerr)?;
         to_py_object(py, &proof)
-    }
-
-    /// Rotate the Host main process to a new HostKeyBinding generation.
-    fn rotate<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let binding = inner.rotate().await.map_err(to_pyerr)?;
-            Python::with_gil(|py| to_py_object(py, &binding))
-        })
     }
 
     /// Issue a sensitive child-session payload that inherits this Host's current identity.
@@ -1598,17 +1601,4 @@ impl HostRuntime {
         to_py_object(py, &anchor)
     }
 
-    /// Sign a HostIdentityAnchor update continuing from `previous_anchor_id`.
-    fn sign_host_identity_anchor_update(
-        &self,
-        py: Python<'_>,
-        previous_anchor_id: &str,
-    ) -> PyResult<Py<PyAny>> {
-        let anchor = self
-            .inner
-            .context()
-            .sign_host_identity_anchor_update(previous_anchor_id)
-            .map_err(invalid_argument)?;
-        to_py_object(py, &anchor)
-    }
 }

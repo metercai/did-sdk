@@ -309,7 +309,7 @@ mod tests {
                 "email": "alice@example.com",
                 "profile": EMAIL_BINDING_VC_PROFILE,
                 "issuer_host": issuer_host,
-                "subject_host": "host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8",
+                "subject_host": "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP",
             }),
             credential_status: None,
             proof: None,
@@ -392,7 +392,7 @@ mod tests {
         let request = EmailBindingVcIssueRequest {
             holder_did: holder_did.clone(),
             email: "Alice@Example.com".into(),
-            subject_host: format!("host_{}", "33".repeat(32)),
+            subject_host: host.host_id().to_string(),
             expiration_date: Some("2035-01-01T00:00:00Z".into()),
             credential_status: Some(credential_status.clone()),
         };

@@ -42,6 +42,8 @@ export interface JsRequestHandlerEvent {
   anchorPayloadHash?: string
 }
 /** did-sdk Node/TypeScript 客户端。 */
+export declare function hostInitialized(hostHome: string, config?: JsConfigOverrides): Promise<boolean>
+
 export declare class DidSdk {
   constructor(overrides?: JsConfigOverrides | undefined | null)
   generateDidKey(): Promise<string>
@@ -151,13 +153,11 @@ export declare class HostRuntime {
   static openMain(hostHome: string, config?: JsConfigOverrides): Promise<HostRuntime>
   /** Stable Host identifier. */
   get hostId(): string
-  /** Current HostDID. */
-  get hostDid(): string
   /** Canonical Host home. */
   get hostHome(): string
   /** Whether this runtime is the Host main process handle. */
   get isMain(): boolean
-  /** Current HostRef (HostID, HostDID, current HostKeyBinding hash and generation). */
+  /** Current HostRef (HostID and current HostKeyBinding hash). */
   hostRef(): any
   /** Current Host metadata. */
   info(): any
@@ -171,8 +171,6 @@ export declare class HostRuntime {
   signCurrent(payload: Buffer): Buffer
   /** Sign a Host execution proof for a purpose and exact payload. */
   signExecution(purpose: string, payload: Buffer): any
-  /** Rotate the Host main process to a new HostKeyBinding generation. */
-  rotate(): Promise<any>
   /**
    * Issue a sensitive child-session payload that inherits this Host's current identity.
    * The payload contains a HostDID signing seed; transport it only over a protected
@@ -193,15 +191,6 @@ export declare class HostRuntime {
    */
   issuePrincipalHostBinding(issuerDid: string, claims: any, hostAcceptance: any, signer: (arg: string) => any): Promise<any>
   /**
-   * Verify an ActorContext against this live Host and a signed PrincipalHostBinding.
-   *
-   * The supplied binding's did:key authority proof is checked against `authorityDid`;
-   * authority lifecycle/registry policy and global Host currentness remain caller duties.
-   * `roleAuthorizer` receives `{principal, role, host, binding}` and returns a boolean or
-   * `{ approved }`.
-   */
-  verifyActorContext(actor: any, binding: any | undefined | null, authorityDid: string, roleAuthorizer: (arg: any) => any): Promise<any>
-  /**
    * Issue a ServiceIdentityBinding v1 as the authority Host.
    *
    * `signer` receives the canonical claims hex and returns the authority Sr25519
@@ -218,6 +207,4 @@ export declare class HostRuntime {
   completeHostLicenseGrant(grant: any): any
   /** Sign the first HostIdentityAnchor for this Host using supplied initial authority bindings. */
   signInitialHostIdentityAnchor(initialAuthorityHostBindings: Array<any>): any
-  /** Sign a HostIdentityAnchor update continuing from `previous_anchor_id`. */
-  signHostIdentityAnchorUpdate(previousAnchorId: string): any
 }

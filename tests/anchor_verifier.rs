@@ -122,7 +122,7 @@ const ADDRESS_DID: &str = "did:key:z6MkEmail";
 const EMAIL: &str = "alice@example.com";
 const KEY_AGREEMENT_PUBLIC_KEY: &str = "foWHoS3zKhJZPeXs5xtCqo157CAUMFqFKcMatb_uuhg";
 const OTHER_KEY_AGREEMENT_PUBLIC_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
-const SUBJECT_HOST: &str = "host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8";
+const SUBJECT_HOST: &str = "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP";
 const HOST_SEED: [u8; 32] = [0x71; 32];
 
 fn email_binding_context<'a>(
@@ -139,10 +139,8 @@ fn email_binding_context<'a>(
 
 fn sign_email_binding_host_evidence(record: &mut AnchorRecord) {
     let host_ref = HostRef {
-        host_id: format!("host_{}", "44".repeat(32)),
-        host_did: signer_did(&HOST_SEED),
+        host_id: signer_did(&HOST_SEED),
         host_key_binding_hash: format!("blake2b:{}", "55".repeat(32)),
-        generation: 1,
     };
     record.issuer_host = Some(host_ref.clone());
     let claims = AnchorHostEvidenceClaims::from_record(record).unwrap();
@@ -152,9 +150,7 @@ fn sign_email_binding_host_evidence(record: &mut AnchorRecord) {
         purpose: ANCHOR_EMAIL_BINDING_ISSUE_PURPOSE.into(),
         payload_hash: did_sdk::host::proof::payload_hash(&input),
         host_id: host_ref.host_id.clone(),
-        host_did: host_ref.host_did.clone(),
         host_key_binding_hash: host_ref.host_key_binding_hash.clone(),
-        generation: 1,
         issued_at: 1_700_000_000,
         nonce: "ab".repeat(32),
         signature: Vec::new(),
@@ -251,7 +247,7 @@ fn default_registry_only_has_the_available_default_claims_and_proof_v1() {
             ),
             AnchorClaimKey::new(
                 AnchorType::HostIdentityAnchor,
-                Some("host.identity-anchor/v1".into())
+                Some("host.identity-anchor/v2".into())
             ),
         ])
     );

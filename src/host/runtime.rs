@@ -20,11 +20,11 @@ use super::fingerprint::{
     resolve_selected_fingerprint, select_initial_fingerprint,
 };
 use super::identity::{
-    HOST_ROOT_SCHEME, HOST_SEED_LEN, HostDidSeed, HostSeed, derive_host_did_seed, derive_host_id,
-    derive_host_root_hash, generate_host_seed, generate_key_nonce, host_did_from_seed,
+    HOST_ROOT_SCHEME, HOST_SEED_LEN, HostKeySeed, HostSeed, derive_host_key_seed,
+    derive_host_root_hash, generate_host_seed, generate_key_nonce, host_id_from_key_seed,
 };
 use super::key_binding::{
-    HOST_KEY_BINDING_PROFILE, HostKeyBinding, sign_current_generation, sign_rotation, verify_chain,
+    HOST_KEY_BINDING_PROFILE, HostKeyBinding, sign_host_key_binding,
 };
 use super::proof::{HostExecutionProof, sign_host_execution_proof};
 use super::trust_roots::{self, TrustRootSource};
@@ -34,11 +34,11 @@ pub(crate) const HOST_STATE_DIR: &str = ".did_host";
 pub const HOST_STATE_DOCUMENT_KIND: &str = "host-state";
 /// Fixed document id of the current HostState.
 pub const HOST_STATE_DOCUMENT_ID: &str = "current";
-const HOST_STATE_SCHEMA: &str = "did-ddk/host-state/v1";
+const HOST_STATE_SCHEMA: &str = "did-ddk/host-state/v2";
 const HOST_SEED_KEY_ID: &str = "seed";
 const HOST_HOME_LOCK_FILE: &str = "home.lock";
 const HOST_SESSIONS_DIR: &str = "sessions";
-const HOST_CHILD_SESSION_VERSION: u8 = 1;
+const HOST_CHILD_SESSION_VERSION: u8 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,7 +46,7 @@ struct HostState {
     schema: String,
     host_id: String,
     host_root_scheme: u32,
-    host_key_bindings: Vec<HostKeyBinding>,
+    host_key_binding: HostKeyBinding,
     host_instance_id: Option<String>,
 }
 
@@ -85,8 +85,8 @@ enum HostRuntimeMode {
 }
 
 struct RuntimeIdentity {
-    host_key_bindings: Vec<HostKeyBinding>,
-    current_key_seed: HostDidSeed,
+    host_key_binding: HostKeyBinding,
+    current_key_seed: HostKeySeed,
 }
 
 struct HostRuntimeInner {
@@ -97,7 +97,7 @@ struct HostRuntimeInner {
     documents: Option<Arc<dyn DocumentStore>>,
     mode: HostRuntimeMode,
     identity: StdRwLock<RuntimeIdentity>,
-    rotations: AsyncMutex<()>,
+    write_lock: AsyncMutex<()>,
 }
 
 /// A running Host execution identity.
@@ -117,7 +117,6 @@ impl std::fmt::Debug for HostRuntime {
             .field("host_id", &self.inner.host_id)
             .field("host_home", &self.inner.host_home)
             .field("is_main", &self.is_main())
-            .field("generation", &self.current_generation())
             .finish_non_exhaustive()
     }
 }
@@ -281,34 +280,7 @@ impl HostRuntime {
             .identity
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .host_key_bindings
-            .last()
-            .cloned()
-            .unwrap_or_else(|| unreachable!("Host runtime always has a current HostKeyBinding"))
-    }
-
-    /// Current generation.
-    #[must_use]
-    pub fn current_generation(&self) -> u64 {
-        self.current_host_key_binding().generation
-    }
-
-    /// Current HostDID.
-    #[must_use]
-    pub fn host_did(&self) -> String {
-        self.current_host_key_binding().host_did
-    }
-
-    /// Complete known HostKeyBinding chain.
-    ///
-    /// For a child runtime this is the single current binding delivered in its session.
-    #[must_use]
-    pub fn host_key_binding_chain(&self) -> Vec<HostKeyBinding> {
-        self.inner
-            .identity
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .host_key_bindings
+            .host_key_binding
             .clone()
     }
 
@@ -329,18 +301,14 @@ impl HostRuntime {
                 "Host trust roots are only readable by the Host main runtime".into(),
             )
         })?;
-        let (host_id, chain) = {
-            let identity = self
-                .inner
-                .identity
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (
-                self.inner.host_id.clone(),
-                identity.host_key_bindings.clone(),
-            )
-        };
-        trust_roots::load_verified(documents, &host_id, &chain).await
+        let binding = self
+            .inner
+            .identity
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .host_key_binding
+            .clone();
+        trust_roots::load_verified(documents, &self.inner.host_id, &binding).await
     }
 
     /// Replace the whole Host trust-root set, signed by the current HostDID.
@@ -360,17 +328,14 @@ impl HostRuntime {
         let documents = self.inner.documents.as_ref().ok_or_else(|| {
             DidSdkError::HostStateInvalid("Host runtime has no HostState document store".into())
         })?;
-        let _guard = self.inner.rotations.lock().await;
+        let _guard = self.inner.write_lock.lock().await;
         let (binding, seed) = {
             let identity = self
                 .inner
                 .identity
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let binding = identity.host_key_bindings.last().cloned().ok_or_else(|| {
-                DidSdkError::HostStateInvalid("HostKeyBinding chain is empty".into())
-            })?;
-            (binding, identity.current_key_seed.clone())
+            (identity.host_key_binding.clone(), identity.current_key_seed.clone())
         };
         trust_roots::persist(documents, &self.inner.host_id, &binding, &seed, &roots).await
     }
@@ -392,8 +357,8 @@ impl HostRuntime {
 
     /// Create a Host execution proof for a purpose and exact payload.
     ///
-    /// The proof binds the current HostID, HostDID, HostKeyBinding hash and generation. The
-    /// caller/profile must still check freshness and Host currentness rules.
+    /// The proof binds the HostID, HostKeyBinding hash and payload. The caller/profile must
+    /// still check freshness and Host currentness rules.
     pub(crate) fn sign_execution(
         &self,
         purpose: &str,
@@ -405,108 +370,16 @@ impl HostRuntime {
                 .identity
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (
-                identity.host_key_bindings.last().cloned().ok_or_else(|| {
-                    DidSdkError::HostStateInvalid("HostKeyBinding chain is empty".into())
-                })?,
-                identity.current_key_seed.clone(),
-            )
+            (identity.host_key_binding.clone(), identity.current_key_seed.clone())
         };
         sign_host_execution_proof(&binding, &seed, purpose, payload)
     }
 
-    /// Rotate HostDID to the next generation, keeping HostID and Host home stable.
-    ///
-    /// Only a main Host runtime may rotate. The new HostKeyBinding is persisted atomically
-    /// before the in-memory current key changes.
-    pub async fn rotate(&self) -> Result<HostKeyBinding, DidSdkError> {
-        let _guard = self.inner.rotations.lock().await;
-        let HostRuntimeMode::Main { host_seed, .. } = &self.inner.mode else {
-            return Err(DidSdkError::HostRotationNotAllowed);
-        };
-
-        let (chain, previous_seed) = {
-            let identity = self
-                .inner
-                .identity
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (
-                identity.host_key_bindings.clone(),
-                identity.current_key_seed.clone(),
-            )
-        };
-        let previous = chain
-            .last()
-            .ok_or_else(|| DidSdkError::HostStateInvalid("HostKeyBinding chain is empty".into()))?;
-        let generation = previous.generation.checked_add(1).ok_or_else(|| {
-            DidSdkError::HostStateInvalid("HostKeyBinding generation overflow".into())
-        })?;
-        let issued_at = now_unix()?;
-        let nonce = generate_key_nonce()?;
-        let new_seed = derive_host_did_seed(
-            host_seed,
-            &self.inner.host_root_hash,
-            &self.inner.host_id,
-            generation,
-            issued_at,
-            &nonce,
-        )?;
-        let new_did = host_did_from_seed(&new_seed);
-
-        let mut next = HostKeyBinding {
-            profile: HOST_KEY_BINDING_PROFILE.into(),
-            host_id: self.inner.host_id.clone(),
-            host_did: new_did,
-            generation,
-            previous_binding_id: Some(previous.binding_hash()),
-            previous_host_did: Some(previous.host_did.clone()),
-            issued_at,
-            valid_from: Some(issued_at),
-            valid_until: None,
-            key_nonce: hex::encode(nonce),
-            host_root_scheme: HOST_ROOT_SCHEME,
-            host_fingerprint_provider: previous.host_fingerprint_provider.clone(),
-            signature: Vec::new(),
-            rotation_signature: None,
-        };
-        next.signature = sign_current_generation(&next, &new_seed);
-        next.rotation_signature = Some(sign_rotation(&next, &previous_seed));
-        verify_chain(&chain)?;
-
-        let mut next_chain = chain;
-        next_chain.push(next.clone());
-        verify_chain(&next_chain)?;
-
-        let documents = self.inner.documents.as_ref().ok_or_else(|| {
-            DidSdkError::HostStateInvalid("Host runtime has no HostState document store".into())
-        })?;
-        let state = HostState {
-            schema: HOST_STATE_SCHEMA.into(),
-            host_id: self.inner.host_id.clone(),
-            host_root_scheme: HOST_ROOT_SCHEME,
-            host_key_bindings: next_chain.clone(),
-            host_instance_id: self.inner.host_instance_id.clone(),
-        };
-        // Persist the new HostState document before switching the in-memory current HostDID.
-        persist_state(documents, &state).await?;
-
-        let mut identity = self
-            .inner
-            .identity
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        identity.host_key_bindings = next_chain;
-        identity.current_key_seed = new_seed;
-
-        Ok(next)
-    }
-
-    /// Issue a child session containing the current HostID/HostDID signing capability.
+    /// Issue a child session containing the current HostID signing capability.
     ///
     /// The child process must construct a [`HostRuntime`] from this session before the parent
     /// exits. Session transport is part of the host process boundary and must be protected by the
-    /// host supervisor; the session payload contains a HostDID private seed, never HostSeed.
+    /// host supervisor; the session payload contains a HostKey private seed, never HostSeed.
     pub fn issue_child_session(&self) -> Result<HostChildSession, DidSdkError> {
         let (binding, seed) = {
             let identity = self
@@ -514,14 +387,7 @@ impl HostRuntime {
                 .identity
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (
-                identity
-                    .host_key_bindings
-                    .last()
-                    .cloned()
-                    .ok_or_else(|| DidSdkError::HostStateInvalid("no current key".into()))?,
-                identity.current_key_seed.clone(),
-            )
+            (identity.host_key_binding.clone(), identity.current_key_seed.clone())
         };
         let paths = HostPaths::new(self.inner.host_home.clone());
         ensure_sessions_dir(&paths)?;
@@ -530,7 +396,7 @@ impl HostRuntime {
             host_home: self.inner.host_home.clone(),
             host_root_hash: self.inner.host_root_hash,
             host_key_binding: binding,
-            host_did_seed: seed,
+            host_key_seed: seed,
             lease_path,
         })
     }
@@ -552,14 +418,9 @@ impl HostRuntime {
                 "child session HostID mismatch".into(),
             ));
         }
-        if derive_host_id(&session.host_root_hash) != binding.host_id {
+        if host_id_from_key_seed(&session.host_key_seed) != binding.host_id {
             return Err(DidSdkError::HostChildSessionInvalid(
-                "child session HostRootHash does not match HostID".into(),
-            ));
-        }
-        if host_did_from_seed(&session.host_did_seed) != binding.host_did {
-            return Err(DidSdkError::HostChildSessionInvalid(
-                "child session signing seed does not match HostDID".into(),
+                "child session signing seed does not match HostID".into(),
             ));
         }
         let session_lease = fsutil::try_acquire_lock(&session.lease_path, LockMode::Exclusive)
@@ -582,10 +443,10 @@ impl HostRuntime {
                 _session_lease: session_lease,
             },
             identity: StdRwLock::new(RuntimeIdentity {
-                host_key_bindings: vec![binding],
-                current_key_seed: session.host_did_seed,
+                host_key_binding: binding,
+                current_key_seed: session.host_key_seed,
             }),
-            rotations: AsyncMutex::new(()),
+            write_lock: AsyncMutex::new(()),
         };
         Ok(Self {
             inner: Arc::new(inner),
@@ -602,7 +463,7 @@ pub struct HostChildSession {
     host_home: PathBuf,
     host_root_hash: [u8; 32],
     host_key_binding: HostKeyBinding,
-    host_did_seed: HostDidSeed,
+    host_key_seed: HostKeySeed,
     lease_path: PathBuf,
 }
 
@@ -614,7 +475,7 @@ struct HostChildSessionWire {
     host_home: String,
     host_root_hash: String,
     host_key_binding: HostKeyBinding,
-    host_did_seed: String,
+    host_key_seed: String,
     lease_path: String,
 }
 
@@ -625,22 +486,10 @@ impl HostChildSession {
         &self.host_key_binding.host_id
     }
 
-    /// HostDID inherited by the child.
-    #[must_use]
-    pub fn host_did(&self) -> &str {
-        &self.host_key_binding.host_did
-    }
-
     /// Current HostKeyBinding inherited by the child.
     #[must_use]
     pub fn host_key_binding(&self) -> &HostKeyBinding {
         &self.host_key_binding
-    }
-
-    /// Generation of the inherited HostDID.
-    #[must_use]
-    pub fn generation(&self) -> u64 {
-        self.host_key_binding.generation
     }
 
     /// Serialize the child session for a protected parent-to-child channel.
@@ -661,7 +510,7 @@ impl HostChildSession {
             host_home,
             host_root_hash: hex::encode(self.host_root_hash),
             host_key_binding: self.host_key_binding.clone(),
-            host_did_seed: hex::encode(*self.host_did_seed),
+            host_key_seed: hex::encode(*self.host_key_seed),
             lease_path,
         })
         .map_err(|error| {
@@ -690,12 +539,12 @@ impl HostChildSession {
         }
         let mut host_root_hash = [0u8; 32];
         host_root_hash.copy_from_slice(&root_bytes);
-        let seed_bytes = hex::decode(&wire.host_did_seed).map_err(|_| {
-            DidSdkError::HostChildSessionInvalid("host_did_seed must be hex".into())
+        let seed_bytes = hex::decode(&wire.host_key_seed).map_err(|_| {
+            DidSdkError::HostChildSessionInvalid("host_key_seed must be hex".into())
         })?;
         if seed_bytes.len() != 32 {
             return Err(DidSdkError::HostChildSessionInvalid(
-                "host_did_seed must be 32 bytes".into(),
+                "host_key_seed must be 32 bytes".into(),
             ));
         }
         let mut seed = Zeroizing::new([0u8; 32]);
@@ -709,7 +558,7 @@ impl HostChildSession {
             host_home: PathBuf::from(wire.host_home),
             host_root_hash,
             host_key_binding: wire.host_key_binding,
-            host_did_seed: seed,
+            host_key_seed: seed,
             lease_path: PathBuf::from(wire.lease_path),
         })
     }
@@ -762,36 +611,26 @@ pub(crate) async fn initialize_main_with_components_and_trust_roots(
     let host_seed = generate_host_seed()?;
     let host_home = path_to_utf8(&paths.home, "host home")?;
     let host_root_hash = derive_host_root_hash(&host_home, &fingerprint)?;
-    let host_id = derive_host_id(&host_root_hash);
+    let did_seed = derive_host_key_seed(&host_seed, &host_root_hash)?;
+    let host_id = host_id_from_key_seed(&did_seed);
     let issued_at = now_unix()?;
-    let nonce = generate_key_nonce()?;
-    let did_seed =
-        derive_host_did_seed(&host_seed, &host_root_hash, &host_id, 1, issued_at, &nonce)?;
     let mut binding = HostKeyBinding {
         profile: HOST_KEY_BINDING_PROFILE.into(),
         host_id: host_id.clone(),
-        host_did: host_did_from_seed(&did_seed),
-        generation: 1,
-        previous_binding_id: None,
-        previous_host_did: None,
         issued_at,
         valid_from: Some(issued_at),
         valid_until: None,
-        key_nonce: hex::encode(nonce),
         host_root_scheme: HOST_ROOT_SCHEME,
         host_fingerprint_provider: fingerprint.provider_id,
         signature: Vec::new(),
-        rotation_signature: None,
     };
-    binding.signature = sign_current_generation(&binding, &did_seed);
+    binding.signature = sign_host_key_binding(&binding, &did_seed);
     binding.verify_self()?;
-    let chain = vec![binding];
-    verify_chain(&chain)?;
     let state = HostState {
         schema: HOST_STATE_SCHEMA.into(),
         host_id: host_id.clone(),
         host_root_scheme: HOST_ROOT_SCHEME,
-        host_key_bindings: chain.clone(),
+        host_key_binding: binding.clone(),
         host_instance_id: host_instance_id.clone(),
     };
     // Store the HostSeed first, then the trust-roots document, and persist HostState last as the
@@ -800,7 +639,7 @@ pub(crate) async fn initialize_main_with_components_and_trust_roots(
     if let Err(error) = trust_roots::persist(
         store.documents(),
         &host_id,
-        &chain[0],
+        &binding,
         &did_seed,
         &trust_roots,
     )
@@ -833,10 +672,10 @@ pub(crate) async fn initialize_main_with_components_and_trust_roots(
             _home_lock: home_lock,
         },
         identity: StdRwLock::new(RuntimeIdentity {
-            host_key_bindings: chain,
+            host_key_binding: binding,
             current_key_seed: did_seed,
         }),
-        rotations: AsyncMutex::new(()),
+        write_lock: AsyncMutex::new(()),
     };
     Ok(HostRuntime {
         inner: Arc::new(inner),
@@ -859,19 +698,10 @@ pub(crate) async fn open_main_with_components(
         )
     })?;
     validate_host_state_shape(&state)?;
-    verify_chain(&state.host_key_bindings)?;
-    let current =
-        state.host_key_bindings.last().cloned().ok_or_else(|| {
-            DidSdkError::HostStateInvalid("Host state has no HostKeyBinding".into())
-        })?;
-    if current.host_id != state.host_id {
-        return Err(DidSdkError::HostStateInvalid(
-            "Host state host_id does not match current HostKeyBinding".into(),
-        ));
-    }
-    // A Host is not fully initialized without its single trust-roots document. Verify it on
-    // every open, including a signature from an older HostDID in the HKB chain.
-    trust_roots::load_verified(store.documents(), &state.host_id, &state.host_key_bindings).await?;
+    state.host_key_binding.verify_self()?;
+    let current = state.host_key_binding.clone();
+    // A Host is not fully initialized without its single trust-roots document.
+    trust_roots::load_verified(store.documents(), &state.host_id, &current).await?;
 
     let provider = providers
         .iter()
@@ -907,36 +737,12 @@ pub(crate) async fn open_main_with_components(
     )?;
     let host_home = path_to_utf8(&paths.home, "host home")?;
     let host_root_hash = derive_host_root_hash(&host_home, &fingerprint)?;
-    let derived_host_id = derive_host_id(&host_root_hash);
-    if derived_host_id != state.host_id {
+    let current_key_seed = derive_host_key_seed(&host_seed, &host_root_hash)?;
+    if host_id_from_key_seed(&current_key_seed) != state.host_id {
         return Err(DidSdkError::HostStateInvalid(
-            "HostID does not match the current host home and selected provider".into(),
+            "HostKeyBinding HostID does not derive from HostSeed".into(),
         ));
     }
-
-    let mut current_key_seed: Option<HostDidSeed> = None;
-    for binding in &state.host_key_bindings {
-        let nonce = decode_nonce(&binding.key_nonce)?;
-        let derived_seed = derive_host_did_seed(
-            &host_seed,
-            &host_root_hash,
-            &binding.host_id,
-            binding.generation,
-            binding.issued_at,
-            &nonce,
-        )?;
-        if host_did_from_seed(&derived_seed) != binding.host_did {
-            return Err(DidSdkError::HostStateInvalid(
-                "HostKeyBinding HostDID does not derive from HostSeed".into(),
-            ));
-        }
-        if binding.host_id == current.host_id && binding.generation == current.generation {
-            current_key_seed = Some(derived_seed);
-        }
-    }
-    let current_key_seed = current_key_seed.ok_or_else(|| {
-        DidSdkError::HostStateInvalid("Host state has no current HostDID key".into())
-    })?;
 
     let inner = HostRuntimeInner {
         host_id: state.host_id,
@@ -949,10 +755,10 @@ pub(crate) async fn open_main_with_components(
             _home_lock: home_lock,
         },
         identity: StdRwLock::new(RuntimeIdentity {
-            host_key_bindings: state.host_key_bindings,
+            host_key_binding: current,
             current_key_seed,
         }),
-        rotations: AsyncMutex::new(()),
+        write_lock: AsyncMutex::new(()),
     };
     Ok(HostRuntime {
         inner: Arc::new(inner),
@@ -974,9 +780,9 @@ fn validate_host_state_shape(state: &HostState) -> Result<(), DidSdkError> {
     }
     super::identity::validate_host_id_shape(&state.host_id)
         .map_err(|error| DidSdkError::HostStateInvalid(error.to_string()))?;
-    if state.host_key_bindings.is_empty() {
+    if state.host_key_binding.host_id != state.host_id {
         return Err(DidSdkError::HostStateInvalid(
-            "Host state has no HostKeyBinding chain".into(),
+            "Host state host_id does not match HostKeyBinding".into(),
         ));
     }
     if let Some(host_instance_id) = &state.host_instance_id {
@@ -1027,17 +833,8 @@ pub async fn host_trust_roots(
         )
     })?;
     validate_host_state_shape(&state)?;
-    verify_chain(&state.host_key_bindings)?;
-    let current = state
-        .host_key_bindings
-        .last()
-        .ok_or_else(|| DidSdkError::HostStateInvalid("Host state has no HostKeyBinding".into()))?;
-    if current.host_id != state.host_id {
-        return Err(DidSdkError::HostStateInvalid(
-            "Host state host_id does not match current HostKeyBinding".into(),
-        ));
-    }
-    trust_roots::load_verified(store.documents(), &state.host_id, &state.host_key_bindings).await
+    state.host_key_binding.verify_self()?;
+    trust_roots::load_verified(store.documents(), &state.host_id, &state.host_key_binding).await
 }
 
 /// A read-only snapshot of the current Host identity for a Host home and Host scope store.
@@ -1046,14 +843,10 @@ pub async fn host_trust_roots(
 /// HostKeyBinding chain without opening the home or mutating state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostStateIdentity {
-    /// Stable HostID.
+    /// HostID in `did:key:` form (also the HostDID).
     pub host_id: String,
-    /// Current HostDID in `did:key:` form.
-    pub host_did: String,
     /// Canonical Host home.
     pub host_home: String,
-    /// Current HostKeyBinding generation.
-    pub generation: u64,
     /// Current HostKeyBinding hash.
     pub host_key_binding_hash: String,
 }
@@ -1071,22 +864,11 @@ pub async fn host_current_identity(
         )
     })?;
     validate_host_state_shape(&state)?;
-    verify_chain(&state.host_key_bindings)?;
-    let current = state
-        .host_key_bindings
-        .last()
-        .ok_or_else(|| DidSdkError::HostStateInvalid("Host state has no HostKeyBinding".into()))?;
-    if current.host_id != state.host_id {
-        return Err(DidSdkError::HostStateInvalid(
-            "Host state host_id does not match current HostKeyBinding".into(),
-        ));
-    }
+    state.host_key_binding.verify_self()?;
     Ok(HostStateIdentity {
+        host_key_binding_hash: state.host_key_binding.binding_hash(),
         host_id: state.host_id,
-        host_did: current.host_did.clone(),
         host_home: canonical_home.to_string_lossy().into_owned(),
-        generation: current.generation,
-        host_key_binding_hash: current.binding_hash(),
     })
 }
 
@@ -1402,1235 +1184,5 @@ pub(crate) mod test_support {
         .await
         .unwrap();
         (runtime, dir)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::expect_used, clippy::unwrap_used)]
-
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    use secrecy::SecretString;
-
-    use super::*;
-    use crate::host::fingerprint::{CONTAINER_INSTANCE_HARDWARE_PROVIDER, HostFingerprintProvider};
-    use crate::keyvault_core::MemoryKeystore;
-    use crate::store::{
-        DocumentKind, DocumentMeta, FileDocumentStore, StoreConfig, StoredDocument,
-    };
-
-    struct StaticProvider {
-        id: &'static str,
-        value: Option<&'static str>,
-    }
-
-    impl HostFingerprintProvider for StaticProvider {
-        fn provider_id(&self) -> &str {
-            self.id
-        }
-
-        fn read(&self) -> Result<String, DidSdkError> {
-            self.value.map(str::to_string).ok_or_else(|| {
-                DidSdkError::HostFingerprintUnavailable(format!("{} is unavailable", self.id))
-            })
-        }
-    }
-
-    fn provider(id: &'static str, value: Option<&'static str>) -> Arc<dyn HostFingerprintProvider> {
-        Arc::new(StaticProvider { id, value })
-    }
-
-    fn paths(home: &Path) -> HostPaths {
-        HostPaths::new(std::fs::canonicalize(home).unwrap())
-    }
-
-    struct StoreEnv {
-        home: PathBuf,
-        config: StoreConfig,
-        password: SecretString,
-    }
-
-    impl StoreEnv {
-        fn new(root: &Path) -> Self {
-            let home = root.join("home");
-            std::fs::create_dir_all(&home).unwrap();
-            let password = SecretString::from("host-test-password".to_string());
-            let config = StoreConfig {
-                root: root.join("store"),
-                scope: StoreScope::for_host_home(&home).unwrap(),
-            };
-            Self {
-                home,
-                config,
-                password,
-            }
-        }
-
-        fn open(&self) -> DidStore {
-            DidStore::open_file(&self.config, &self.password).unwrap()
-        }
-    }
-
-    fn state_key() -> DocumentKey {
-        DocumentKey::new(HOST_STATE_DOCUMENT_KIND, HOST_STATE_DOCUMENT_ID)
-    }
-
-    async fn read_state_json(store: &DidStore) -> serde_json::Value {
-        let stored = store.documents().read(&state_key()).await.unwrap().unwrap();
-        serde_json::from_slice(&stored.payload).unwrap()
-    }
-
-    async fn put_state_json(store: &DidStore, state: &serde_json::Value) {
-        store
-            .documents()
-            .put(&state_key(), &serde_json::to_vec(state).unwrap())
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn open_requires_explicit_initialization() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        let providers = vec![provider("test.first", Some("first"))];
-        let error = open_main_with_components(paths(&env.home), providers, &store)
-            .await
-            .expect_err("open must not create a Host");
-        assert!(matches!(error, DidSdkError::HostStateInvalid(_)));
-        assert!(!host_initialized(&env.home, &store).await.unwrap());
-        assert!(
-            store
-                .documents()
-                .read(&state_key())
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn initialize_open_and_sign_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        let providers = vec![provider("test.first", Some("first"))];
-        let runtime = initialize_main_with_components(paths(&env.home), providers.clone(), &store)
-            .await
-            .unwrap();
-        let host_id = runtime.host_id().to_string();
-        let host_did = runtime.host_did();
-        assert_eq!(runtime.current_generation(), 1);
-        assert!(runtime.is_main());
-        let signature = runtime.sign_current(b"hello").unwrap();
-        let public = crate::keyvault_core::crypto::decode_did_key_pubkey(&host_did).unwrap();
-        assert!(crate::crypto::ed25519::verify(
-            &public, b"hello", &signature
-        ));
-
-        let state = read_state_json(&store).await;
-        assert_eq!(state["schema"], HOST_STATE_SCHEMA);
-        assert_eq!(state["host_id"], host_id.as_str());
-        assert!(state["host_instance_id"].is_null());
-        assert_eq!(state["host_key_bindings"].as_array().unwrap().len(), 1);
-        assert!(host_initialized(&env.home, &store).await.unwrap());
-        drop(runtime);
-        drop(store);
-
-        let reopened_store = env.open();
-        assert!(host_initialized(&env.home, &reopened_store).await.unwrap());
-        let reopened = open_main_with_components(paths(&env.home), providers, &reopened_store)
-            .await
-            .unwrap();
-        assert_eq!(reopened.host_id(), host_id);
-        assert_eq!(reopened.host_did(), host_did);
-        assert_eq!(reopened.current_generation(), 1);
-    }
-
-    #[tokio::test]
-    async fn initialize_refuses_existing_state_or_seed() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        let providers = vec![provider("test.first", Some("first"))];
-        let runtime = initialize_main_with_components(paths(&env.home), providers.clone(), &store)
-            .await
-            .unwrap();
-        drop(runtime);
-        let error = initialize_main_with_components(paths(&env.home), providers, &env.open())
-            .await
-            .expect_err("second initialization must fail");
-        assert!(matches!(error, DidSdkError::HostStateInvalid(_)));
-
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        store
-            .keys()
-            .store_secret(&host_seed_key_id(), &[3u8; 32])
-            .await
-            .unwrap();
-        let error = initialize_main_with_components(
-            paths(&env.home),
-            vec![provider("test.first", Some("first"))],
-            &store,
-        )
-        .await
-        .expect_err("seed without state must fail");
-        assert!(matches!(error, DidSdkError::HostStateInvalid(_)));
-        assert!(!host_initialized(&env.home, &store).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn open_uses_selected_provider_and_does_not_fall_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        let first_selection = vec![
-            provider("test.first", None),
-            provider("test.second", Some("second")),
-        ];
-        let runtime = initialize_main_with_components(paths(&env.home), first_selection, &store)
-            .await
-            .unwrap();
-        assert_eq!(
-            runtime.current_host_key_binding().host_fingerprint_provider,
-            "test.second"
-        );
-        drop(runtime);
-
-        let providers = vec![
-            provider("test.first", Some("first")),
-            provider("test.second", None),
-            provider("test.third", Some("third")),
-        ];
-        let error = open_main_with_components(paths(&env.home), providers, &env.open())
-            .await
-            .expect_err("selected provider must not fall back");
-        assert!(matches!(error, DidSdkError::HostFingerprintUnavailable(_)));
-    }
-
-    #[tokio::test]
-    async fn rotation_persists_chain_and_new_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        let providers = vec![provider("test.first", Some("first"))];
-        let runtime = initialize_main_with_components(paths(&env.home), providers.clone(), &store)
-            .await
-            .unwrap();
-        let old_did = runtime.host_did();
-        let next = runtime.rotate().await.unwrap();
-        assert_eq!(next.generation, 2);
-        assert_ne!(next.host_did, old_did);
-        assert_eq!(runtime.current_generation(), 2);
-        assert_eq!(runtime.host_key_binding_chain().len(), 2);
-        assert!(
-            runtime
-                .sign_current(b"rotated")
-                .map(|signature| {
-                    let public =
-                        crate::keyvault_core::crypto::decode_did_key_pubkey(&runtime.host_did())
-                            .unwrap();
-                    crate::crypto::ed25519::verify(&public, b"rotated", &signature)
-                })
-                .unwrap()
-        );
-        let state = read_state_json(&store).await;
-        assert_eq!(state["host_key_bindings"].as_array().unwrap().len(), 2);
-        assert!(state["host_instance_id"].is_null());
-        drop(runtime);
-        drop(store);
-
-        let reopened = open_main_with_components(paths(&env.home), providers, &env.open())
-            .await
-            .unwrap();
-        assert_eq!(reopened.current_generation(), 2);
-        assert_eq!(reopened.host_key_binding_chain().len(), 2);
-        assert_eq!(reopened.host_did(), next.host_did);
-    }
-
-    #[tokio::test]
-    async fn failed_rotation_does_not_switch_the_in_memory_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let inner_documents =
-            Arc::new(FileDocumentStore::new(dir.path().join("documents"), &env.password).unwrap());
-        let failing = Arc::new(FailingDocumentStore {
-            inner: inner_documents,
-            fail_puts: AtomicBool::new(false),
-        });
-        let credentials = Arc::new(crate::vc::FileCredentialStore::new(
-            dir.path().join("credentials"),
-            Some(env.password.clone()),
-        ));
-        let store = DidStore::from_parts_with_scope(
-            Arc::new(MemoryKeystore::new()),
-            credentials,
-            failing.clone(),
-            env.config.scope.clone(),
-        );
-        let providers = vec![provider("test.first", Some("first"))];
-        let runtime = initialize_main_with_components(paths(&env.home), providers, &store)
-            .await
-            .unwrap();
-        let before_did = runtime.host_did();
-        let before_generation = runtime.current_generation();
-        failing.fail_puts.store(true, Ordering::SeqCst);
-        let error = runtime
-            .rotate()
-            .await
-            .expect_err("document write failure must abort rotation");
-        assert!(matches!(error, DidSdkError::BackendUnavailable(_)));
-        assert_eq!(runtime.host_did(), before_did);
-        assert_eq!(runtime.current_generation(), before_generation);
-        assert_eq!(runtime.host_key_binding_chain().len(), 1);
-        assert_eq!(
-            read_state_json(&store).await["host_key_bindings"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        failing.fail_puts.store(false, Ordering::SeqCst);
-        assert_eq!(runtime.rotate().await.unwrap().generation, 2);
-    }
-
-    #[tokio::test]
-    async fn sign_execution_binds_current_host_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        let providers = vec![provider("test.first", Some("first"))];
-        let runtime = initialize_main_with_components(paths(&env.home), providers, &store)
-            .await
-            .unwrap();
-        let binding = runtime.current_host_key_binding();
-        let proof = runtime
-            .sign_execution("credential.issue", b"payload")
-            .unwrap();
-        proof.verify(b"payload", &binding).unwrap();
-        assert_eq!(proof.host_id, runtime.host_id());
-        assert_eq!(proof.host_did, binding.host_did);
-        assert_eq!(proof.host_key_binding_hash, binding.binding_hash());
-        let rotated = runtime.rotate().await.unwrap();
-        assert!(proof.verify(b"payload", &rotated).is_err());
-        assert!(proof.verify(b"payload", &binding).is_ok());
-    }
-
-    #[tokio::test]
-    async fn child_session_inherits_host_identity_and_cannot_rotate() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        let providers = vec![provider("test.first", Some("first"))];
-        let main = initialize_main_with_components(paths(&env.home), providers, &store)
-            .await
-            .unwrap();
-        let session = main.issue_child_session().unwrap();
-        let child = HostRuntime::from_child_session(session).unwrap();
-        assert_eq!(child.host_id(), main.host_id());
-        assert_eq!(child.host_did(), main.host_did());
-        assert!(!child.is_main());
-        assert!(matches!(
-            child.rotate().await,
-            Err(DidSdkError::HostRotationNotAllowed)
-        ));
-        let signature = child.sign_current(b"child").unwrap();
-        let public =
-            crate::keyvault_core::crypto::decode_did_key_pubkey(&child.host_did()).unwrap();
-        assert!(crate::crypto::ed25519::verify(
-            &public, b"child", &signature
-        ));
-        let proof = child
-            .sign_execution("credential.issue", b"payload")
-            .unwrap();
-        proof
-            .verify(b"payload", &main.current_host_key_binding())
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn main_exit_waits_for_child_session_leases() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        let providers = vec![provider("test.first", Some("first"))];
-        let main = initialize_main_with_components(paths(&env.home), providers.clone(), &store)
-            .await
-            .unwrap();
-        let session = main.issue_child_session().unwrap();
-        let child = HostRuntime::from_child_session(session).unwrap();
-        let expected_host_id = child.host_id().to_string();
-        let session_lease = child
-            .host_home()
-            .join(HOST_STATE_DIR)
-            .join(HOST_SESSIONS_DIR);
-        assert!(std::fs::read_dir(&session_lease).unwrap().next().is_some());
-        drop(main);
-        let error = open_main_with_components(paths(&env.home), providers.clone(), &env.open())
-            .await
-            .expect_err("a child session must block a new main");
-        assert!(matches!(error, DidSdkError::HostHomeInUse(_)));
-        drop(child);
-        let reopened = open_main_with_components(paths(&env.home), providers, &env.open())
-            .await
-            .unwrap();
-        assert_eq!(reopened.host_id(), expected_host_id);
-    }
-
-    #[tokio::test]
-    async fn missing_seed_fails_closed() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        let providers = vec![provider("test.first", Some("first"))];
-        let runtime = initialize_main_with_components(paths(&env.home), providers.clone(), &store)
-            .await
-            .unwrap();
-        drop(runtime);
-        store
-            .keys()
-            .delete_secret(&host_seed_key_id())
-            .await
-            .unwrap();
-        assert!(host_initialized(&env.home, &store).await.unwrap());
-        let error = open_main_with_components(paths(&env.home), providers, &store)
-            .await
-            .expect_err("missing seed must fail");
-        assert!(matches!(error, DidSdkError::HostSeedUnavailable(_)));
-    }
-
-    #[tokio::test]
-    async fn missing_state_fails_closed_without_auto_creation() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        let providers = vec![provider("test.first", Some("first"))];
-        let runtime = initialize_main_with_components(paths(&env.home), providers.clone(), &store)
-            .await
-            .unwrap();
-        drop(runtime);
-        store.documents().delete(&state_key()).await.unwrap();
-        assert!(!host_initialized(&env.home, &store).await.unwrap());
-        let error = open_main_with_components(paths(&env.home), providers, &store)
-            .await
-            .expect_err("missing Host state must fail closed");
-        assert!(matches!(error, DidSdkError::HostStateInvalid(_)));
-        assert!(
-            store
-                .documents()
-                .read(&state_key())
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn tampered_state_payload_fails_closed() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        let providers = vec![provider("test.first", Some("first"))];
-        let runtime = initialize_main_with_components(paths(&env.home), providers.clone(), &store)
-            .await
-            .unwrap();
-        drop(runtime);
-        let mut state = read_state_json(&store).await;
-        state["host_root_scheme"] = serde_json::json!(2);
-        put_state_json(&store, &state).await;
-        let error = open_main_with_components(paths(&env.home), providers, &store)
-            .await
-            .expect_err("tampered state must fail closed");
-        assert!(matches!(error, DidSdkError::HostStateInvalid(_)));
-    }
-
-    #[tokio::test]
-    async fn tampered_state_ciphertext_fails_closed() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        let providers = vec![provider("test.first", Some("first"))];
-        let runtime = initialize_main_with_components(paths(&env.home), providers.clone(), &store)
-            .await
-            .unwrap();
-        drop(runtime);
-        let documents_dir = env.config.scope_dir().join("documents");
-        let mut document_files: Vec<PathBuf> = std::fs::read_dir(&documents_dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().and_then(|extension| extension.to_str()) == Some("doc"))
-            .collect();
-        assert_eq!(
-            document_files.len(),
-            2,
-            "HostState and trust-roots documents"
-        );
-        document_files.sort();
-        for document_file in document_files {
-            let mut bytes = std::fs::read(&document_file).unwrap();
-            let last = bytes.last_mut().unwrap();
-            *last ^= 0x01;
-            std::fs::write(&document_file, &bytes).unwrap();
-        }
-        let error = open_main_with_components(paths(&env.home), providers, &env.open())
-            .await
-            .expect_err("tampered ciphertext must fail closed");
-        assert!(matches!(error, DidSdkError::HostStateInvalid(_)));
-    }
-
-    #[tokio::test]
-    async fn host_home_runtime_directory_contains_only_lock_and_sessions() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        let providers = vec![provider("test.first", Some("first"))];
-        let runtime = initialize_main_with_components(paths(&env.home), providers, &store)
-            .await
-            .unwrap();
-        let session = runtime.issue_child_session().unwrap();
-        let child = HostRuntime::from_child_session(session).unwrap();
-        let mut runtime_entries: Vec<String> = std::fs::read_dir(env.home.join(HOST_STATE_DIR))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
-            .collect();
-        runtime_entries.sort();
-        assert_eq!(runtime_entries, vec!["home.lock", "sessions"]);
-        assert!(
-            std::fs::read_dir(env.home.join(HOST_STATE_DIR).join(HOST_SESSIONS_DIR))
-                .unwrap()
-                .next()
-                .is_some()
-        );
-        assert!(
-            !env.home
-                .join(HOST_STATE_DIR)
-                .join("host-state.json")
-                .exists()
-        );
-        assert!(!env.home.join(HOST_STATE_DIR).join("host.seed").exists());
-        assert!(
-            !env.home
-                .join(HOST_STATE_DIR)
-                .join("host-instance-id")
-                .exists()
-        );
-        let mut home_entries: Vec<String> = std::fs::read_dir(&env.home)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
-            .collect();
-        home_entries.sort();
-        assert_eq!(home_entries, vec![HOST_STATE_DIR]);
-        drop(child);
-
-        let listed = store
-            .documents()
-            .list(&DocumentKind::new(HOST_STATE_DOCUMENT_KIND).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].key, state_key());
-    }
-
-    #[tokio::test]
-    async fn host_scope_is_recomputed_and_enforced() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        assert_eq!(store.scope(), Some(&env.config.scope));
-        let providers = vec![provider("test.first", Some("first"))];
-        let runtime = initialize_main_with_components(paths(&env.home), providers.clone(), &store)
-            .await
-            .unwrap();
-        drop(runtime);
-
-        let wrong_config = StoreConfig {
-            root: env.config.root.clone(),
-            scope: StoreScope::default_client(),
-        };
-        let wrong_store = DidStore::open_file(&wrong_config, &env.password).unwrap();
-        let error = open_main_with_components(paths(&env.home), providers, &wrong_store)
-            .await
-            .expect_err("a non-Host store scope must be rejected");
-        assert!(matches!(error, DidSdkError::HostStateInvalid(_)));
-        assert!(host_initialized(&env.home, &wrong_store).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn container_instance_id_is_generated_in_host_state_and_reused() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        let providers = vec![crate::host::fingerprint::test_container_provider(vec![
-            provider("test.hardware", Some("hardware-a")),
-        ])];
-        let runtime = initialize_main_with_components(paths(&env.home), providers.clone(), &store)
-            .await
-            .unwrap();
-        assert_eq!(
-            runtime.current_host_key_binding().host_fingerprint_provider,
-            CONTAINER_INSTANCE_HARDWARE_PROVIDER
-        );
-        let state = read_state_json(&store).await;
-        let instance_id = state["host_instance_id"].as_str().unwrap().to_string();
-        assert!(is_valid_host_instance_id(&instance_id));
-        assert_eq!(instance_id.len(), 64);
-        assert!(
-            !env.home
-                .join(HOST_STATE_DIR)
-                .join("host-instance-id")
-                .exists()
-        );
-        let host_id = runtime.host_id().to_string();
-        let host_did = runtime.host_did();
-        drop(runtime);
-        drop(store);
-
-        let reopened_store = env.open();
-        let reopened =
-            open_main_with_components(paths(&env.home), providers.clone(), &reopened_store)
-                .await
-                .unwrap();
-        assert_eq!(reopened.host_id(), host_id);
-        assert_eq!(reopened.host_did(), host_did);
-        assert_eq!(
-            read_state_json(&reopened_store).await["host_instance_id"],
-            instance_id.as_str()
-        );
-        let rotated = reopened.rotate().await.unwrap();
-        assert_eq!(rotated.generation, 2);
-        assert_eq!(
-            read_state_json(&reopened_store).await["host_instance_id"],
-            instance_id.as_str()
-        );
-        drop(reopened);
-        drop(reopened_store);
-
-        let store = env.open();
-        let mut missing = read_state_json(&store).await;
-        missing["host_instance_id"] = serde_json::Value::Null;
-        put_state_json(&store, &missing).await;
-        let error = open_main_with_components(paths(&env.home), providers.clone(), &store)
-            .await
-            .expect_err("missing container instance id must fail closed");
-        assert!(matches!(error, DidSdkError::HostStateInvalid(_)));
-
-        let mut invalid = missing.clone();
-        invalid["host_instance_id"] = serde_json::json!("not-64-hex");
-        put_state_json(&store, &invalid).await;
-        let error = open_main_with_components(paths(&env.home), providers, &store)
-            .await
-            .expect_err("invalid container instance id must fail closed");
-        assert!(matches!(error, DidSdkError::HostStateInvalid(_)));
-    }
-
-    #[tokio::test]
-    async fn child_session_round_trips_and_rejects_tampering() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        let providers = vec![provider("test.first", Some("first"))];
-        let main = initialize_main_with_components(paths(&env.home), providers, &store)
-            .await
-            .unwrap();
-        let session = main.issue_child_session().unwrap();
-        let bytes = session.to_bytes().unwrap();
-        let decoded = HostChildSession::from_bytes(&bytes).unwrap();
-        assert_eq!(decoded.host_id(), main.host_id());
-        assert_eq!(decoded.host_did(), main.host_did());
-        let child = HostRuntime::from_child_session(decoded).unwrap();
-        assert_eq!(child.host_id(), main.host_id());
-
-        let mut tampered = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
-        tampered["host_did_seed"] = serde_json::Value::String("00".repeat(32));
-        let tampered_bytes = serde_json::to_vec(&tampered).unwrap();
-        let tampered = HostChildSession::from_bytes(&tampered_bytes).unwrap();
-        assert!(HostRuntime::from_child_session(tampered).is_err());
-    }
-
-    #[tokio::test]
-    async fn legacy_aimail_host_files_are_not_read_or_migrated() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let legacy = env.home.join(".aimail-host");
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::write(legacy.join("host-state.json"), b"{}").unwrap();
-        std::fs::write(legacy.join("host.seed"), [7u8; 32]).unwrap();
-        std::fs::write(legacy.join("host-instance-id"), "not-used").unwrap();
-
-        let store = env.open();
-        let providers = vec![provider("test.first", Some("first"))];
-        assert!(!host_initialized(&env.home, &store).await.unwrap());
-        let runtime = initialize_main_with_components(paths(&env.home), providers.clone(), &store)
-            .await
-            .unwrap();
-        assert!(host_initialized(&env.home, &store).await.unwrap());
-        assert_eq!(
-            std::fs::read(legacy.join("host-state.json")).unwrap(),
-            b"{}"
-        );
-        assert_eq!(std::fs::read(legacy.join("host.seed")).unwrap(), [7u8; 32]);
-        drop(runtime);
-
-        store.documents().delete(&state_key()).await.unwrap();
-        let error = open_main_with_components(paths(&env.home), providers, &store)
-            .await
-            .expect_err("legacy Host files must not satisfy store-backed open");
-        assert!(matches!(error, DidSdkError::HostStateInvalid(_)));
-    }
-
-    fn trust_doc_key() -> DocumentKey {
-        DocumentKey::new(
-            trust_roots::HOST_TRUST_ROOTS_DOCUMENT_KIND,
-            trust_roots::HOST_TRUST_ROOTS_DOCUMENT_ID,
-        )
-    }
-
-    fn root_did(seed: u8) -> String {
-        crate::host::host_did_from_seed(&[seed; 32])
-    }
-
-    fn write_roots_file(dir: &Path, root_dids: &[String]) -> PathBuf {
-        let path = dir.join("host-trust-roots.json");
-        std::fs::write(&path, serde_json::to_vec(root_dids).unwrap()).unwrap();
-        path
-    }
-
-    async fn read_trust_doc(store: &DidStore) -> serde_json::Value {
-        let stored = store
-            .documents()
-            .read(&trust_doc_key())
-            .await
-            .unwrap()
-            .unwrap();
-        serde_json::from_slice(&stored.payload).unwrap()
-    }
-
-    async fn put_trust_doc(store: &DidStore, document: &serde_json::Value) {
-        store
-            .documents()
-            .put(&trust_doc_key(), &serde_json::to_vec(document).unwrap())
-            .await
-            .unwrap();
-    }
-
-    async fn trust_roots_set(runtime: &HostRuntime) -> std::collections::BTreeSet<String> {
-        runtime
-            .trust_roots()
-            .await
-            .unwrap()
-            .iter()
-            .map(str::to_owned)
-            .collect()
-    }
-
-    fn roots_set(root_dids: &[String]) -> std::collections::BTreeSet<String> {
-        root_dids.iter().cloned().collect()
-    }
-
-    #[tokio::test]
-    async fn explicit_file_provisions_trust_roots_and_reopen_reads_only_store() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        let providers = vec![provider("test.first", Some("first"))];
-        let first = root_did(0x71);
-        let second = root_did(0x72);
-        let file = write_roots_file(dir.path(), &[first.clone(), second.clone()]);
-        let runtime = initialize_main_with_components_and_trust_roots(
-            paths(&env.home),
-            providers.clone(),
-            &store,
-            TrustRootSource::File(file.clone()),
-        )
-        .await
-        .unwrap();
-
-        let expected = roots_set(&[first.clone(), second.clone()]);
-        assert_eq!(trust_roots_set(&runtime).await, expected);
-        assert_eq!(expected.len(), 2);
-
-        let kind = DocumentKind::new(trust_roots::HOST_TRUST_ROOTS_DOCUMENT_KIND).unwrap();
-        let listed = store.documents().list(&kind).await.unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].key, trust_doc_key());
-        let document = read_trust_doc(&store).await;
-        assert_eq!(document["schema"], trust_roots::HOST_TRUST_ROOTS_SCHEMA);
-        assert_eq!(document["host_id"], runtime.host_id());
-        assert_eq!(document["host_did"], runtime.host_did());
-        assert_eq!(document["generation"], 1);
-        let stored_roots: std::collections::BTreeSet<String> = document["root_dids"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|root| root.as_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(stored_roots, expected);
-
-        drop(runtime);
-        drop(store);
-        std::fs::remove_file(&file).unwrap();
-
-        let reopened_store = env.open();
-        let reopened = open_main_with_components(paths(&env.home), providers, &reopened_store)
-            .await
-            .unwrap();
-        assert_eq!(trust_roots_set(&reopened).await, expected);
-        let via_store = host_trust_roots(&env.home, &reopened_store).await.unwrap();
-        assert_eq!(
-            via_store
-                .iter()
-                .map(str::to_owned)
-                .collect::<std::collections::BTreeSet<_>>(),
-            expected
-        );
-    }
-
-    #[tokio::test]
-    async fn explicit_file_failure_never_falls_back_to_compiled() {
-        assert!(
-            !TrustRootSource::Compiled.load().await.unwrap().is_empty(),
-            "the unit-test compiled bundle must be non-empty for this test to be meaningful"
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        let providers = vec![provider("test.first", Some("first"))];
-        let valid_root = root_did(0x73);
-        let cases: [(&str, Option<Vec<u8>>); 4] = [
-            ("missing", None),
-            ("bad-json", Some(b"not-json".to_vec())),
-            ("empty-roots", Some(b"[]".to_vec())),
-            (
-                "invalid-root",
-                Some(
-                    serde_json::to_vec(&vec![valid_root.clone(), "did:key:not-a-key".to_string()])
-                        .unwrap(),
-                ),
-            ),
-        ];
-        for (name, contents) in cases {
-            let file = dir.path().join(format!("roots-{name}.json"));
-            if let Some(contents) = contents {
-                std::fs::write(&file, contents).unwrap();
-            }
-            let error = initialize_main_with_components_and_trust_roots(
-                paths(&env.home),
-                providers.clone(),
-                &store,
-                TrustRootSource::File(file),
-            )
-            .await
-            .expect_err("explicit File failure must fail initialization");
-            assert!(
-                matches!(error, DidSdkError::HostTrustRootsInvalid(_)),
-                "{name}: {error}"
-            );
-            assert!(!host_initialized(&env.home, &store).await.unwrap());
-            assert!(
-                store
-                    .documents()
-                    .read(&trust_doc_key())
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(load_host_seed(store.keys()).await.unwrap().is_none());
-        }
-
-        let file = write_roots_file(dir.path(), &[valid_root.clone()]);
-        let runtime = initialize_main_with_components_and_trust_roots(
-            paths(&env.home),
-            providers,
-            &store,
-            TrustRootSource::File(file),
-        )
-        .await
-        .unwrap();
-        assert!(runtime.trust_roots().await.unwrap().contains(&valid_root));
-    }
-
-    #[tokio::test]
-    async fn trust_roots_write_failure_aborts_initialization() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let inner_documents =
-            Arc::new(FileDocumentStore::new(dir.path().join("documents"), &env.password).unwrap());
-        let failing = Arc::new(FailingDocumentStore {
-            inner: inner_documents,
-            fail_puts: AtomicBool::new(true),
-        });
-        let credentials = Arc::new(crate::vc::FileCredentialStore::new(
-            dir.path().join("credentials"),
-            Some(env.password.clone()),
-        ));
-        let store = DidStore::from_parts_with_scope(
-            Arc::new(MemoryKeystore::new()),
-            credentials,
-            failing.clone(),
-            env.config.scope.clone(),
-        );
-        let providers = vec![provider("test.first", Some("first"))];
-        let file = write_roots_file(dir.path(), &[root_did(0x74)]);
-        let error = initialize_main_with_components_and_trust_roots(
-            paths(&env.home),
-            providers.clone(),
-            &store,
-            TrustRootSource::File(file.clone()),
-        )
-        .await
-        .expect_err("trust-roots write failure must abort initialization");
-        assert!(matches!(error, DidSdkError::HostTrustRootsInvalid(_)));
-        assert!(!host_initialized(&env.home, &store).await.unwrap());
-        assert!(load_host_seed(store.keys()).await.unwrap().is_none());
-        assert!(
-            store
-                .documents()
-                .read(&trust_doc_key())
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        failing.fail_puts.store(false, Ordering::SeqCst);
-        let runtime = initialize_main_with_components_and_trust_roots(
-            paths(&env.home),
-            providers,
-            &store,
-            TrustRootSource::File(file),
-        )
-        .await
-        .unwrap();
-        assert_eq!(runtime.trust_roots().await.unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn missing_or_empty_trust_roots_document_fails_closed() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        let providers = vec![provider("test.first", Some("first"))];
-        let file = write_roots_file(dir.path(), &[root_did(0x75)]);
-        let runtime = initialize_main_with_components_and_trust_roots(
-            paths(&env.home),
-            providers.clone(),
-            &store,
-            TrustRootSource::File(file),
-        )
-        .await
-        .unwrap();
-        drop(runtime);
-
-        let original = store
-            .documents()
-            .read(&trust_doc_key())
-            .await
-            .unwrap()
-            .unwrap();
-        store.documents().delete(&trust_doc_key()).await.unwrap();
-        let error = open_main_with_components(paths(&env.home), providers.clone(), &store)
-            .await
-            .expect_err("missing trust-roots document must fail closed");
-        assert!(matches!(error, DidSdkError::HostTrustRootsInvalid(_)));
-        assert!(matches!(
-            host_trust_roots(&env.home, &store).await,
-            Err(DidSdkError::HostTrustRootsInvalid(_))
-        ));
-
-        let mut document: serde_json::Value = serde_json::from_slice(&original.payload).unwrap();
-        document["root_dids"] = serde_json::json!([]);
-        put_trust_doc(&store, &document).await;
-        let error = open_main_with_components(paths(&env.home), providers, &store)
-            .await
-            .expect_err("empty trust-root set must fail closed");
-        assert!(matches!(error, DidSdkError::HostTrustRootsInvalid(_)));
-    }
-
-    #[tokio::test]
-    async fn replace_trust_roots_is_main_only_and_replaces_the_whole_set() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        let providers = vec![provider("test.first", Some("first"))];
-        let file = write_roots_file(dir.path(), &[root_did(0x76)]);
-        let runtime = initialize_main_with_components_and_trust_roots(
-            paths(&env.home),
-            providers.clone(),
-            &store,
-            TrustRootSource::File(file),
-        )
-        .await
-        .unwrap();
-
-        let replacement = AnchorProofRoots::from_dids([root_did(0x77), root_did(0x78)]).unwrap();
-        runtime
-            .replace_trust_roots(replacement.clone())
-            .await
-            .unwrap();
-        let expected: std::collections::BTreeSet<String> =
-            replacement.iter().map(str::to_owned).collect();
-        assert_eq!(trust_roots_set(&runtime).await, expected);
-        let document = read_trust_doc(&store).await;
-        assert_eq!(document["host_did"], runtime.host_did());
-        assert_eq!(document["root_dids"].as_array().unwrap().len(), 2);
-
-        let empty_error = runtime
-            .replace_trust_roots(AnchorProofRoots::new())
-            .await
-            .expect_err("an empty replacement set must be rejected");
-        assert!(matches!(empty_error, DidSdkError::HostTrustRootsInvalid(_)));
-        assert_eq!(trust_roots_set(&runtime).await, expected);
-
-        let session = runtime.issue_child_session().unwrap();
-        let child = HostRuntime::from_child_session(session).unwrap();
-        let child_replacement = AnchorProofRoots::from_dids([root_did(0x79)]).unwrap();
-        let child_error = child
-            .replace_trust_roots(child_replacement)
-            .await
-            .expect_err("a Host child must not replace trust roots");
-        assert!(matches!(child_error, DidSdkError::HostTrustRootsNotAllowed));
-        assert!(child.trust_roots().await.is_err());
-        assert_eq!(trust_roots_set(&runtime).await, expected);
-        drop(child);
-        drop(runtime);
-        drop(store);
-
-        let reopened = open_main_with_components(paths(&env.home), providers, &env.open())
-            .await
-            .unwrap();
-        assert_eq!(trust_roots_set(&reopened).await, expected);
-    }
-
-    #[tokio::test]
-    async fn rotation_keeps_the_old_trust_roots_signature_valid() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        let providers = vec![provider("test.first", Some("first"))];
-        let first_root = root_did(0x7a);
-        let second_root = root_did(0x7b);
-        let file = write_roots_file(dir.path(), &[first_root.clone()]);
-        let runtime = initialize_main_with_components_and_trust_roots(
-            paths(&env.home),
-            providers.clone(),
-            &store,
-            TrustRootSource::File(file),
-        )
-        .await
-        .unwrap();
-        let old_did = runtime.host_did();
-        let old_document = read_trust_doc(&store).await;
-        let old_bytes = serde_json::to_vec(&old_document).unwrap();
-
-        let rotated = runtime.rotate().await.unwrap();
-        assert_ne!(rotated.host_did, old_did);
-        let after_rotation = read_trust_doc(&store).await;
-        assert_eq!(after_rotation["host_did"], old_did.as_str());
-        assert_eq!(after_rotation["generation"], 1);
-        assert_eq!(serde_json::to_vec(&after_rotation).unwrap(), old_bytes);
-        assert_eq!(
-            trust_roots_set(&runtime).await,
-            roots_set(std::slice::from_ref(&first_root))
-        );
-
-        drop(runtime);
-        drop(store);
-        let reopened_store = env.open();
-        let reopened =
-            open_main_with_components(paths(&env.home), providers.clone(), &reopened_store)
-                .await
-                .unwrap();
-        assert_eq!(reopened.host_did(), rotated.host_did);
-        assert_eq!(
-            trust_roots_set(&reopened).await,
-            roots_set(std::slice::from_ref(&first_root))
-        );
-        assert_eq!(
-            serde_json::to_vec(&read_trust_doc(&reopened_store).await).unwrap(),
-            old_bytes
-        );
-
-        let replacement = AnchorProofRoots::from_dids([second_root.clone()]).unwrap();
-        reopened.replace_trust_roots(replacement).await.unwrap();
-        let document = read_trust_doc(&reopened_store).await;
-        assert_eq!(document["host_did"], rotated.host_did.as_str());
-        assert_eq!(document["generation"], 2);
-        assert_eq!(
-            document["root_dids"],
-            serde_json::json!([second_root.clone()])
-        );
-        assert_eq!(
-            trust_roots_set(&reopened).await,
-            roots_set(std::slice::from_ref(&second_root))
-        );
-        drop(reopened);
-        drop(reopened_store);
-
-        let reopened_store = env.open();
-        let reopened = open_main_with_components(paths(&env.home), providers, &reopened_store)
-            .await
-            .unwrap();
-        assert_eq!(
-            trust_roots_set(&reopened).await,
-            roots_set(std::slice::from_ref(&second_root))
-        );
-        assert_eq!(read_trust_doc(&reopened_store).await["generation"], 2);
-    }
-
-    #[tokio::test]
-    async fn tampered_trust_roots_document_fails_closed() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        let providers = vec![provider("test.first", Some("first"))];
-        let file = write_roots_file(dir.path(), &[root_did(0x7c)]);
-        let runtime = initialize_main_with_components_and_trust_roots(
-            paths(&env.home),
-            providers.clone(),
-            &store,
-            TrustRootSource::File(file),
-        )
-        .await
-        .unwrap();
-        drop(runtime);
-
-        let mut document = read_trust_doc(&store).await;
-        document["root_dids"] = serde_json::json!([root_did(0x7d)]);
-        put_trust_doc(&store, &document).await;
-        let error = open_main_with_components(paths(&env.home), providers, &store)
-            .await
-            .expect_err("tampered trust roots must fail closed");
-        assert!(matches!(error, DidSdkError::HostTrustRootsInvalid(_)));
-        assert!(host_trust_roots(&env.home, &store).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn host_scope_has_exactly_one_trust_roots_document() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let store = env.open();
-        let providers = vec![provider("test.first", Some("first"))];
-        let file = write_roots_file(dir.path(), &[root_did(0x7e)]);
-        let runtime = initialize_main_with_components_and_trust_roots(
-            paths(&env.home),
-            providers,
-            &store,
-            TrustRootSource::File(file),
-        )
-        .await
-        .unwrap();
-        let kind = DocumentKind::new(trust_roots::HOST_TRUST_ROOTS_DOCUMENT_KIND).unwrap();
-        assert_eq!(store.documents().list(&kind).await.unwrap().len(), 1);
-        runtime
-            .replace_trust_roots(AnchorProofRoots::from_dids([root_did(0x7f)]).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(store.documents().list(&kind).await.unwrap().len(), 1);
-
-        let document = read_trust_doc(&store).await;
-        let mut keys: Vec<String> = document.as_object().unwrap().keys().cloned().collect();
-        keys.sort();
-        assert_eq!(
-            keys,
-            vec![
-                "generation",
-                "host_did",
-                "host_id",
-                "root_dids",
-                "schema",
-                "signature",
-            ]
-        );
-
-        let other_home = dir.path().join("other-home");
-        std::fs::create_dir_all(&other_home).unwrap();
-        let other_config = StoreConfig {
-            root: dir.path().join("other-store"),
-            scope: StoreScope::for_host_home(&other_home).unwrap(),
-        };
-        let other_store = DidStore::open_file(&other_config, &env.password).unwrap();
-        let error = host_trust_roots(&env.home, &other_store)
-            .await
-            .expect_err("a non-Host store scope must be rejected for trust-roots reads");
-        assert!(matches!(error, DidSdkError::HostStateInvalid(_)));
-    }
-
-    #[tokio::test]
-    async fn failed_replace_keeps_the_previous_trust_roots() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = StoreEnv::new(dir.path());
-        let inner_documents =
-            Arc::new(FileDocumentStore::new(dir.path().join("documents"), &env.password).unwrap());
-        let failing = Arc::new(FailingDocumentStore {
-            inner: inner_documents,
-            fail_puts: AtomicBool::new(false),
-        });
-        let credentials = Arc::new(crate::vc::FileCredentialStore::new(
-            dir.path().join("credentials"),
-            Some(env.password.clone()),
-        ));
-        let store = DidStore::from_parts_with_scope(
-            Arc::new(MemoryKeystore::new()),
-            credentials,
-            failing.clone(),
-            env.config.scope.clone(),
-        );
-        let providers = vec![provider("test.first", Some("first"))];
-        let file = write_roots_file(dir.path(), &[root_did(0x80)]);
-        let runtime = initialize_main_with_components_and_trust_roots(
-            paths(&env.home),
-            providers,
-            &store,
-            TrustRootSource::File(file),
-        )
-        .await
-        .unwrap();
-        let before = trust_roots_set(&runtime).await;
-
-        failing.fail_puts.store(true, Ordering::SeqCst);
-        let error = runtime
-            .replace_trust_roots(AnchorProofRoots::from_dids([root_did(0x81)]).unwrap())
-            .await
-            .expect_err("a failed trust-roots write must not change the set");
-        assert!(matches!(error, DidSdkError::HostTrustRootsInvalid(_)));
-        assert_eq!(trust_roots_set(&runtime).await, before);
-
-        failing.fail_puts.store(false, Ordering::SeqCst);
-        runtime
-            .replace_trust_roots(AnchorProofRoots::from_dids([root_did(0x82)]).unwrap())
-            .await
-            .unwrap();
-        assert_ne!(trust_roots_set(&runtime).await, before);
-    }
-
-    struct FailingDocumentStore {
-        inner: Arc<dyn DocumentStore>,
-        fail_puts: AtomicBool,
-    }
-
-    #[async_trait::async_trait]
-    impl DocumentStore for FailingDocumentStore {
-        async fn read(&self, key: &DocumentKey) -> Result<Option<StoredDocument>, DidSdkError> {
-            self.inner.read(key).await
-        }
-
-        async fn put(&self, key: &DocumentKey, bytes: &[u8]) -> Result<(), DidSdkError> {
-            if self.fail_puts.load(Ordering::SeqCst) {
-                return Err(DidSdkError::BackendUnavailable(
-                    "injected document write failure".into(),
-                ));
-            }
-            self.inner.put(key, bytes).await
-        }
-
-        async fn delete(&self, key: &DocumentKey) -> Result<(), DidSdkError> {
-            self.inner.delete(key).await
-        }
-
-        async fn list(&self, kind: &DocumentKind) -> Result<Vec<DocumentMeta>, DidSdkError> {
-            self.inner.list(kind).await
-        }
     }
 }

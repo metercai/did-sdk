@@ -17,9 +17,9 @@ list.
 
 | Core profile | Exact profile string | Representation | Subject | Issuer authority | subjectHost |
 |---|---|---|---|---|---|
-| HostKeyBinding | `host.key-binding/v1` | Provider VC | Host | Host self | Required |
-| PrincipalHostBinding | `host.principal-binding/v1` | Provider VC | HostedPrincipal | Principal authority | BoundByHostBinding |
-| HostIdentityAnchor | `host.identity-anchor/v1` | Anchor claim | Host | Host self | Required |
+| HostKeyBinding | `host.key-binding/v2` | Provider VC | Host | Host self | Required |
+| PrincipalHostBinding | `host.principal-binding/v2` | Provider VC | HostedPrincipal | Principal authority | BoundByHostBinding |
+| HostIdentityAnchor | `host.identity-anchor/v2` | Anchor claim | Host | Host self | Required |
 | ServiceIdentityBinding | `credential.service-identity-binding/v1` | Provider VC | Service | ChainOwner authority | AnyActiveHostBinding |
 | EmailBindingVC | `credential.email-binding-vc/v1` | W3C VC | Address | Gateway Service | BoundByHostBinding |
 | EmailBinding | `anchor.email-binding/v2` | Anchor claim | Address | Gateway Service | BoundByHostBinding |

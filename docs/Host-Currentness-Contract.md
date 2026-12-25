@@ -24,11 +24,11 @@ pin. Principal initial trust (authority HostBinding / initial HKB) is a later im
 
 ## Wire types
 
-Provider profile: `host.identity-status/v1`.
+Provider profile: `host.identity-status/v2`.
 
 ```json
 {
-  "profile": "host.identity-status/v1",
+  "profile": "host.identity-status/v2",
   "host_id": "host_...",
   "host_did": "did:key:...",
   "host_key_binding_hash": "blake2b:...",

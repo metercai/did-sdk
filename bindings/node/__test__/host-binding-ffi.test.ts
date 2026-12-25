@@ -53,7 +53,7 @@ describe("authority-side PrincipalHostBinding FFI", () => {
       seedSigner
     );
 
-    expect(binding.profile).toBe("host.principal-binding/v1");
+    expect(binding.profile).toBe("host.principal-binding/v2");
     expect(binding.claims.issuer).toBe(AUTHORITY_DID);
     expect(binding.claims.host_id).toBe(bound.hostId);
     expect(binding.claims.issuer_host).toEqual(authority.hostRef());

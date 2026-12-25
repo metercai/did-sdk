@@ -321,7 +321,7 @@ mod tests {
     const EMAIL: &str = "alice@example.com";
     const KEY_AGREEMENT_PUBLIC_KEY: &str = "foWHoS3zKhJZPeXs5xtCqo157CAUMFqFKcMatb_uuhg";
     const SUBJECT_HOST: &str =
-        "host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8";
+        "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP";
 
     fn record(
         profile: &str,

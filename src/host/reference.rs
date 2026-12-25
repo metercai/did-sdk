@@ -8,18 +8,14 @@ use super::identity::validate_host_id_shape;
 use super::key_binding::HostKeyBinding;
 use super::proof::HostExecutionProof;
 
-/// A reference to one Host key-binding generation.
+/// A compact reference to a Host and its single HostKeyBinding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostRef {
-    /// Stable HostID.
+    /// HostID = the Host's Ed25519 did:key.
     pub host_id: String,
-    /// HostDID for this generation.
-    pub host_did: String,
-    /// HostKeyBinding hash for this generation.
+    /// HostKeyBinding hash.
     pub host_key_binding_hash: String,
-    /// HostKeyBinding generation.
-    pub generation: u64,
 }
 
 impl HostRef {
@@ -28,9 +24,7 @@ impl HostRef {
     pub fn from_binding(binding: &HostKeyBinding) -> Self {
         Self {
             host_id: binding.host_id.clone(),
-            host_did: binding.host_did.clone(),
             host_key_binding_hash: binding.binding_hash(),
-            generation: binding.generation,
         }
     }
 
@@ -39,23 +33,14 @@ impl HostRef {
     pub fn from_proof(proof: &HostExecutionProof) -> Self {
         Self {
             host_id: proof.host_id.clone(),
-            host_did: proof.host_did.clone(),
             host_key_binding_hash: proof.host_key_binding_hash.clone(),
-            generation: proof.generation,
         }
     }
 
     /// Validate HostRef field shapes.
     pub fn validate(&self) -> Result<(), DidSdkError> {
         validate_host_id_shape(&self.host_id)?;
-        crate::keyvault_core::crypto::decode_did_key_pubkey(&self.host_did)
-            .map_err(|error| DidSdkError::InvalidArgument(format!("invalid host_did: {error}")))?;
         crate::validate_blake2b_hash_field("host_key_binding_hash", &self.host_key_binding_hash)?;
-        if self.generation == 0 {
-            return Err(DidSdkError::InvalidArgument(
-                "HostRef generation must be greater than zero".into(),
-            ));
-        }
         Ok(())
     }
 
@@ -81,14 +66,12 @@ mod tests {
     #[test]
     fn validation_rejects_bad_shapes() {
         let valid = HostRef {
-            host_id: crate::host::identity::derive_host_id(&[0x44; 32]),
-            host_did: crate::host::identity::host_did_from_seed(&[0x22; 32]),
+            host_id: crate::host::identity::host_id_from_key_seed(&[0x22; 32]),
             host_key_binding_hash: format!("blake2b:{}", "11".repeat(32)),
-            generation: 1,
         };
         valid.validate().expect("valid HostRef");
         let mut invalid = valid;
-        invalid.generation = 0;
+        invalid.host_id = "host_legacy".into();
         assert!(invalid.validate().is_err());
     }
 }

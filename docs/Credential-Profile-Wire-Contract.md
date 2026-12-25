@@ -36,9 +36,9 @@ one.
 
 | Profile ID (exact) | Semantic kind | Category / format | Subject | Issuer authority | subjectHost | In CORE now |
 |---|---|---|---|---|---|---|
-| `host.key-binding/v1` | HostKeyBinding | VC / ProviderVc | Host | HostSelf | Required | yes |
-| `host.principal-binding/v1` | PrincipalHostBinding | VC / ProviderVc | HostedPrincipal | PrincipalAuthority | BoundByHostBinding | yes |
-| `host.identity-anchor/v1` | HostIdentityAnchor | Anchor / AnchorClaim | Host | HostSelf | Required | yes |
+| `host.key-binding/v2` | HostKeyBinding | VC / ProviderVc | Host | HostSelf | Required | yes |
+| `host.principal-binding/v2` | PrincipalHostBinding | VC / ProviderVc | HostedPrincipal | PrincipalAuthority | BoundByHostBinding | yes |
+| `host.identity-anchor/v2` | HostIdentityAnchor | Anchor / AnchorClaim | Host | HostSelf | Required | yes |
 | `anchor.email-binding/v2` | EmailBinding | Anchor / AnchorClaim | Address | GatewayService | BoundByHostBinding | yes |
 | `anchor.domain-control/v1` | DomainControl | Anchor / AnchorClaim | Resource | GatewayService | Forbidden | yes |
 | `credential.email-binding-vc/v1` | EmailBindingVc | VC / W3cVc | Address | GatewayService | BoundByHostBinding | yes |
@@ -61,7 +61,7 @@ signature, or a hostless assertion is not this profile and is rejected.
    signed claims. The stable HostID is the identity; the HostDID/generation/hash are the execution
    key evidence.
 2. **Host execution proof** — a `HostExecutionProof` produced by that issuer Host with:
-   - `profile` = `host.execution-proof/v1`;
+   - `profile` = `host.execution-proof/v2`;
    - `purpose` = the profile's issue purpose: the profile ID with its `/vN` suffix removed,
      followed by `.issue` (for example `credential.service-identity-binding/v1` becomes
      `credential.service-identity-binding.issue`);
@@ -85,7 +85,7 @@ stale Host proof.
 
 The new Provider-format VCs (`credential.host-license/v1`,
 `credential.service-identity-binding/v1` and `credential.authority-delegation/v2`) use this
-envelope. The already frozen `host.key-binding/v1` and `host.principal-binding/v1` keep their
+envelope. The already frozen `host.key-binding/v2` and `host.principal-binding/v2` keep their
 implemented v1 wire forms; they are not rewritten by this document.
 
 ```json

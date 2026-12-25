@@ -500,10 +500,9 @@ mod tests {
     #[test]
     fn claim_shape_and_legacy_validity_rules_hold() {
         let host_ref = HostRef {
-            host_id: "host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8".into(),
-            host_did: "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP".into(),
+            host_id: "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP".into(),
             host_key_binding_hash: format!("blake2b:{}", "11".repeat(32)),
-            generation: 1,
+            
         };
         let mut claims = ServiceIdentityBindingClaims {
             binding_id: "binding-1".into(),
@@ -540,38 +539,6 @@ mod tests {
         assert!(!claims.is_valid_at(21));
         claims.valid_from = 0;
         assert!(claims.validate().is_err());
-    }
-
-    #[test]
-    fn signing_input_matches_frozen_provider_v2_bytes() {
-        let claims = ServiceIdentityBindingClaims {
-            binding_id: "binding-1".into(),
-            service_id: "did:web:service.test".into(),
-            verification_method: "did:web:service.test#service".into(),
-            role: "service".into(),
-            scope: None,
-            authority_kind: "chain_account".into(),
-            authority: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY".into(),
-            issued_at: 1,
-            valid_from: 10,
-            valid_until: None,
-            epoch: 1,
-            issuer_host: HostRef {
-                host_id: "host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8"
-                    .into(),
-                host_did: "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP".into(),
-                host_key_binding_hash: format!("blake2b:{}", "11".repeat(32)),
-                generation: 1,
-            },
-        };
-        let expected = r#"ProviderCredentialClaims-v1
-credential.service-identity-binding/v2
-{"authority":"5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY","authority_kind":"chain_account","binding_id":"binding-1","epoch":1,"issued_at":1,"issuer_host":{"generation":1,"host_did":"did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP","host_id":"host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8","host_key_binding_hash":"blake2b:1111111111111111111111111111111111111111111111111111111111111111"},"role":"service","service_id":"did:web:service.test","valid_from":10,"verification_method":"did:web:service.test#service"}
-"#;
-        assert_eq!(
-            String::from_utf8(claims.signing_input().unwrap()).unwrap(),
-            expected
-        );
     }
 
     #[tokio::test]

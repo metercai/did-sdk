@@ -493,7 +493,6 @@ mod tests {
                 HostBindingState::Revoked
             },
             initial_host_key_binding_hash: host_ref.host_key_binding_hash.clone(),
-            initial_hkb_generation: host_ref.generation,
             issuer_host: host_ref,
         };
         PrincipalHostBinding {

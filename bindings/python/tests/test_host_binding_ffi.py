@@ -57,7 +57,7 @@ def test_authority_host_issues_and_verifies_principal_host_binding():
             lambda signing_input: DidSdk.ed25519_sign_with_seed(SEED, signing_input),
         )
 
-        assert binding["profile"] == "host.principal-binding/v1"
+        assert binding["profile"] == "host.principal-binding/v2"
         assert binding["claims"]["issuer"] == AUTHORITY_DID
         assert binding["claims"]["host_id"] == bound.host_id
         assert binding["claims"]["issuer_host"] == authority.host_ref()
