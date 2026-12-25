@@ -1186,3 +1186,73 @@ pub(crate) mod test_support {
         (runtime, dir)
     }
 }
+
+#[cfg(test)]
+mod v8_lifecycle_tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+    use crate::anchor_verifier::AnchorProofRoots;
+
+    #[tokio::test]
+    async fn host_id_is_the_did_key_and_binding_is_single_v2() {
+        let (runtime, _dir) = test_support::initialize_test_main().await;
+        let host_id = runtime.host_id().to_string();
+        assert!(host_id.starts_with("did:key:z6Mk"));
+        let binding = runtime.current_host_key_binding();
+        assert_eq!(binding.host_id, host_id);
+        assert_eq!(binding.profile, HOST_KEY_BINDING_PROFILE);
+        binding.verify_self().expect("self-signed v2 binding");
+        assert!(binding.signing_input().starts_with(b"HostKeyBinding-v2\n"));
+        let json = serde_json::to_value(&binding).unwrap();
+        assert!(json.get("generation").is_none());
+        assert!(json.get("host_did").is_none());
+        assert!(json.get("previous_binding_id").is_none());
+
+        let proof = runtime
+            .sign_execution("test.v8", b"payload")
+            .expect("sign execution proof");
+        assert_eq!(proof.host_id, host_id);
+        assert_eq!(proof.host_key_binding_hash, binding.binding_hash());
+        proof.verify_payload(b"payload").expect("proof payload verifies");
+        let proof_json = serde_json::to_value(&proof).unwrap();
+        assert!(proof_json.get("generation").is_none());
+        assert!(proof_json.get("host_did").is_none());
+    }
+
+    #[tokio::test]
+    async fn hostkey_replacement_changes_hostid_and_old_binding_does_not_match() {
+        let (first, _a) = test_support::initialize_test_main().await;
+        let (second, _b) = test_support::initialize_test_main().await;
+        assert_ne!(first.host_id(), second.host_id());
+        assert_ne!(
+            first.current_host_key_binding().binding_hash(),
+            second.current_host_key_binding().binding_hash()
+        );
+        let old_proof = first
+            .sign_execution("test.v8", b"payload")
+            .expect("old proof");
+        assert_eq!(old_proof.host_id, first.host_id());
+        assert_ne!(old_proof.host_id, second.host_id());
+        assert!(old_proof.verify_payload(b"payload").is_ok());
+        assert!(second
+            .context()
+            .sign_initial_host_identity_anchor(Vec::new())
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn trust_roots_can_be_replaced_by_the_host_key() {
+        let (runtime, _dir) = test_support::initialize_test_main().await;
+        let before = runtime.trust_roots().await.expect("initial roots");
+        assert!(!before.is_empty());
+        let replacement = AnchorProofRoots::from_dids([host_id_from_key_seed(&[0x77; 32])])
+            .expect("valid replacement root");
+        runtime
+            .replace_trust_roots(replacement.clone())
+            .await
+            .expect("replace trust roots");
+        assert_eq!(runtime.trust_roots().await.expect("new roots"), replacement);
+        assert_ne!(runtime.trust_roots().await.expect("new roots"), before);
+    }
+}
