@@ -1,5 +1,11 @@
 # HostIdentityAnchor Contract (did-sdk)
 
+> **v8 correction (2026-12-25).** HostID is now the Host's Ed25519 `did:key` (HostID = HostDID).
+> HostKeyBinding is a single self-signed record; generation, rotation, previous-binding chains,
+> HostExecutionProof/HostRef/currentness generation pins and update HIA flows are removed.
+> For current wire shapes see the v8 remediation plan and `docs/Host-Identity-Contract.md`;
+> where this historical contract conflicts with v8, v8 wins.
+
 Status: did-sdk type and client/chain-owner verification contract for the HostIdentityAnchor
 evidence body. The did-sdk verification primitives and the chain-owner registration/currentness
 endpoint now implement the initial-authority, continuity and G8 currentness flow, and chain-sdk

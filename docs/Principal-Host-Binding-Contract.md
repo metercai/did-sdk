@@ -1,5 +1,11 @@
 # PrincipalHostBinding Contract (did-sdk)
 
+> **v8 correction (2026-12-25).** HostID is now the Host's Ed25519 `did:key` (HostID = HostDID).
+> HostKeyBinding is a single self-signed record; generation, rotation, previous-binding chains,
+> HostExecutionProof/HostRef/currentness generation pins and update HIA flows are removed.
+> For current wire shapes see the v8 remediation plan and `docs/Host-Identity-Contract.md`;
+> where this historical contract conflicts with v8, v8 wins.
+
 Status: implementation contract for the PrincipalHostBinding profile.
 Related design: `plans/2026-12-22-host-centric-credential-model-design.md` §4.1.
 Related contracts: `impl/did-sdk/docs/Host-Identity-Contract.md`,
