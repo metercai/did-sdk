@@ -43,7 +43,7 @@ one.
 | `anchor.domain-control/v1` | DomainControl | Anchor / AnchorClaim | Resource | GatewayService | Forbidden | yes |
 | `credential.email-binding-vc/v1` | EmailBindingVc | VC / W3cVc | Address | GatewayService | BoundByHostBinding | yes |
 | `credential.host-license/v1` | HostLicense | VC / ProviderVc | Host | AdvancedService | Required | yes |
-| `credential.service-identity-binding/v1` | ServiceIdentityBinding | VC / ProviderVc | Service | ChainOwnerAuthority | AnyActiveHostBinding | yes |
+| `credential.service-identity-binding/v2` | ServiceIdentityBinding | VC / ProviderVc | Service | ChainOwnerAuthority | AnyActiveHostBinding | yes |
 | `credential.authority-delegation/v2` | AuthorityDelegation | VC / ProviderVc | HostedPrincipal | ChainOwnerGovernance | AnyActiveHostBinding | yes |
 
 The namespaces are part of the frozen IDs: `host.*` for the already-implemented Host profiles,
@@ -63,7 +63,7 @@ signature, or a hostless assertion is not this profile and is rejected.
 2. **Host execution proof** — a `HostExecutionProof` produced by that issuer Host with:
    - `profile` = `host.execution-proof/v2`;
    - `purpose` = the profile's issue purpose: the profile ID with its `/vN` suffix removed,
-     followed by `.issue` (for example `credential.service-identity-binding/v1` becomes
+     followed by `.issue` (for example `credential.service-identity-binding/v2` becomes
      `credential.service-identity-binding.issue`);
    - `payload_hash` = `blake2b:` + BLAKE2b-256 of the exact profile signing input specified in
      §3 or the corresponding W3C/anchor section;
@@ -84,7 +84,7 @@ stale Host proof.
 ## 3. Common Provider VC envelope
 
 The new Provider-format VCs (`credential.host-license/v1`,
-`credential.service-identity-binding/v1` and `credential.authority-delegation/v2`) use this
+`credential.service-identity-binding/v2` and `credential.authority-delegation/v2`) use this
 envelope. The already frozen `host.key-binding/v2` and `host.principal-binding/v2` keep their
 implemented v1 wire forms; they are not rewritten by this document.
 
@@ -129,7 +129,7 @@ proof; only the registered proof scheme and the signed claims may be consulted.
 
 ### 3.1 ServiceIdentityBinding v1 (implemented)
 
-Profile: `credential.service-identity-binding/v1`. Purpose:
+Profile: `credential.service-identity-binding/v2`. Purpose:
 `credential.service-identity-binding.issue`. Authority proof scheme:
 `chain-account-sr25519-v1`, with `data = { "signer": "<SS58>", "signature": "<lowercase hex>" }`.
 The signer MUST equal `claims.authority`.
