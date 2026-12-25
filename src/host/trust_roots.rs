@@ -62,16 +62,28 @@ impl TrustRootSource {
     }
 }
 
+/// Chain-owner AnchorProof roots compiled into release builds.
+///
+/// RELEASE ENGINEERING: populate this list before a production release. An empty list fails
+/// initialization closed. These roots are only the first-provisioning input for the Host's
+/// signed `host-trust-roots` document; after provisioning, the document is the only source.
+const CHAIN_OWNER_PRODUCTION_ROOT_DIDS: &[&str] = &[];
+
+/// Public chain-owner fixture root, compiled only for tests or the explicit development feature.
+#[cfg(any(test, feature = "development-chain-owner-roots"))]
+const CHAIN_OWNER_DEVELOPMENT_ROOT_DID: &str =
+    "did:key:z6MktULudTtAsAhRegYPiZ6631RV3viv12qd4GQF8z1xB22S";
+
 #[cfg(any(test, feature = "development-chain-owner-roots"))]
 fn compiled_root_dids() -> Vec<&'static str> {
-    let mut root_dids = crate::trust::CHAIN_OWNER_PRODUCTION_ROOT_DIDS.to_vec();
-    root_dids.push(crate::trust::CHAIN_OWNER_DEVELOPMENT_ROOT_DID);
+    let mut root_dids = CHAIN_OWNER_PRODUCTION_ROOT_DIDS.to_vec();
+    root_dids.push(CHAIN_OWNER_DEVELOPMENT_ROOT_DID);
     root_dids
 }
 
 #[cfg(not(any(test, feature = "development-chain-owner-roots")))]
 fn compiled_root_dids() -> Vec<&'static str> {
-    crate::trust::CHAIN_OWNER_PRODUCTION_ROOT_DIDS.to_vec()
+    CHAIN_OWNER_PRODUCTION_ROOT_DIDS.to_vec()
 }
 
 async fn load_roots_file(path: &Path) -> Result<AnchorProofRoots, DidSdkError> {

@@ -80,35 +80,6 @@ class HostRuntime:
         self, previous_anchor_id: str
     ) -> Dict[str, Any]: ...
 
-class TrustAnchorStore:
-    def __init__(self) -> None: ...
-    def insert_signer(self, source_id: str, signer_did: str) -> None: ...
-    def remove_signer(self, source_id: str, signer_did: str) -> bool: ...
-    def signers(self, source_id: str) -> Optional[List[str]]: ...
-    def verify_attested_anchor(
-        self,
-        source_id: str,
-        attested: Dict[str, Any],
-        expected_anchor_id: str,
-        expected_nonce: str,
-    ) -> Dict[str, Any]: ...
-    def verify_attested_anchor_with_signer(
-        self,
-        source_id: str,
-        expected_signer: str,
-        attested: Dict[str, Any],
-        expected_anchor_id: str,
-        expected_nonce: str,
-    ) -> Dict[str, Any]: ...
-    def verify_attested_vc_anchor(
-        self,
-        source_id: str,
-        attested: Dict[str, Any],
-        vc: Dict[str, Any],
-        expected_nonce: str,
-        now: int,
-    ) -> Dict[str, Any]: ...
-
 RequestHandlerDecision = Union[bool, Dict[str, Any]]
 RequestHandlerCallback = Callable[[Dict[str, Any]], RequestHandlerDecision]
 
@@ -251,29 +222,10 @@ class DidSdk:
         vc_hash: str, delegate_did: str, delegate_operator: str, timestamp: int
     ) -> bytes: ...
     @staticmethod
-    def verify_attested_anchor(
-        attested: Dict[str, Any],
-        expected_anchor_id: str,
-        expected_nonce: str,
-        expected_signer: str,
-    ) -> Dict[str, Any]: ...
-    @staticmethod
     def verify_anchor_active(anchor: Dict[str, Any], now: int) -> None: ...
     @staticmethod
     def verify_vc_anchor_binding(
         vc: Dict[str, Any], anchor: Dict[str, Any]
-    ) -> None: ...
-    @staticmethod
-    def verify_attested_vc_anchor(
-        attested: Dict[str, Any],
-        vc: Dict[str, Any],
-        expected_nonce: str,
-        expected_signer: str,
-        now: int,
-    ) -> Dict[str, Any]: ...
-    @staticmethod
-    def verify_hosted_anchor_claim(
-        anchor: Dict[str, Any], context: Dict[str, Any]
     ) -> None: ...
     @staticmethod
     def verify_service_identity_binding(binding: Dict[str, Any]) -> None: ...

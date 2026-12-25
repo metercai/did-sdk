@@ -230,8 +230,9 @@ pub(crate) fn verify_host_evidence_only(
 ///
 /// The caller must already verify the chain-owner G8 envelope and lifecycle. Issuer authority
 /// role/currentness, Host-key currentness and Address HostBinding currentness remain the
-/// caller/profile verifier responsibilities.
-pub fn verify_hosted_anchor_claim(
+/// caller/profile verifier responsibilities. This is the internal claim helper used by the
+/// registered core claim verifiers; it is not a product evidence entry point.
+pub(crate) fn verify_hosted_anchor_claim(
     record: &AnchorRecord,
     context: &AnchorClaimContext<'_>,
 ) -> Result<(), HostedAnchorClaimError> {
@@ -503,7 +504,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn type_claim_verifier_enforces_profile_host_evidence() {
+    async fn hosted_claim_verifier_enforces_profile_host_evidence() {
         let (runtime, _dir) = initialize_test_main().await;
         let host = runtime.context();
         let context = email_context();
@@ -513,13 +514,13 @@ mod tests {
             ANCHOR_EMAIL_BINDING_ISSUE_PURPOSE,
             &host,
         );
-        crate::anchor_claim::verify_anchor_type_claim(&valid, &context).unwrap();
+        verify_hosted_anchor_claim(&valid, &context).unwrap();
 
         let mut missing_proof = valid;
         missing_proof.issuer_host_proof = None;
-        assert!(matches!(
-            crate::anchor_claim::verify_anchor_type_claim(&missing_proof, &context),
-            Err(crate::anchor_claim::AnchorClaimError::HostEvidence(_))
-        ));
+        assert_eq!(
+            verify_hosted_anchor_claim(&missing_proof, &context).unwrap_err(),
+            HostedAnchorClaimError::HostProofMissing
+        );
     }
 }

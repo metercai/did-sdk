@@ -94,11 +94,8 @@ export declare class DidSdk {
   static operatorRotationV1Bytes(participantId: number, newOperator: string, timestamp: bigint): Buffer
   static controllerDidRotationV1Bytes(participantId: number, newControllerDid: string, timestamp: bigint): Buffer
   static delegationAuthorizationV1Bytes(vcHash: string, delegateDid: string, delegateOperator: string, timestamp: bigint): Buffer
-  static verifyAttestedAnchor(attested: any, expectedAnchorId: string, expectedNonce: string, expectedSigner: string): any
   static verifyAnchorActive(anchor: any, now: bigint): void
   static verifyVcAnchorBinding(vc: any, anchor: any): void
-  static verifyAttestedVcAnchor(attested: any, vc: any, expectedNonce: string, expectedSigner: string, now: bigint): any
-  static verifyHostedAnchorClaim(anchor: any, context: any): void
   static verifyServiceIdentityBinding(binding: any): void
   /**
    * Verify a HostLicense v1's own proofs (authority, Host, embedded issuer chain).
@@ -223,21 +220,4 @@ export declare class HostRuntime {
   signInitialHostIdentityAnchor(initialAuthorityHostBindings: Array<any>): any
   /** Sign a HostIdentityAnchor update continuing from `previous_anchor_id`. */
   signHostIdentityAnchorUpdate(previousAnchorId: string): any
-}
-/** Caller-configured source-bound set of trusted G8 attestation signers. */
-export declare class TrustAnchorStore {
-  /** Create an empty store. No production roots are built in. */
-  constructor()
-  /** Add a trusted Ed25519 did:key signer for a source. */
-  insertSigner(sourceId: string, signerDid: string): void
-  /** Remove a trusted signer for a source. */
-  removeSigner(sourceId: string, signerDid: string): boolean
-  /** Current trusted signer DIDs for a source. */
-  signers(sourceId: string): Array<string> | null
-  /** Verify an attested anchor by trying every trusted signer of the source. */
-  verifyAttestedAnchor(sourceId: string, attested: any, expectedAnchorId: string, expectedNonce: string): any
-  /** Verify an attested anchor against one explicit trusted signer of the source. */
-  verifyAttestedAnchorWithSigner(sourceId: string, expectedSigner: string, attested: any, expectedAnchorId: string, expectedNonce: string): any
-  /** Verify an attested VC-bound anchor by trying every trusted signer of the source. */
-  verifyAttestedVcAnchor(sourceId: string, attested: any, vc: any, expectedNonce: string, now: bigint): any
 }

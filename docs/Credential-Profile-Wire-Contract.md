@@ -381,14 +381,12 @@ serialize as `null`; all fields are committed). It excludes chain-owner record m
 
 The EmailBinding v2 and DomainControl v1 type-level preimages and payload hash are above. The
 record subject must match the claim context (Email for the Address profile, Domain for
-DomainControl); the Address profile requires a valid `subject_host`, DomainControl forbids it. `verify_hosted_anchor_claim` verifies the profile, subject rules, Host proof and type-level
-claim; the caller first verifies G8 and then issuer authority, Host-key currentness and the
-subject Address's active PrincipalHostBinding. The historical `verify_anchor_type_claim` remains
-for hostless legacy records; when `record.profile` is present it automatically runs the same Host
-evidence checks and fails closed. New current acceptance MUST still use
-`verify_hosted_anchor_claim`.
-Chain-owner/Gateway must adopt the new `AnchorRecord` fields before they can produce current
-profile records.
+DomainControl); the Address profile requires a valid `subject_host`, DomainControl forbids it.
+Current acceptance goes through `AnchorVerifier` with the Host's signed
+`AnchorProofRoots`: the registered claim verifier enforces the profile, subject rules, Host
+proof and type-level claim; the caller then verifies issuer authority, Host-key currentness and
+the subject Address's active PrincipalHostBinding. The former public direct claim-helper entry
+points are removed and remain private claim helpers only.
 
 ## 5. Extension rule
 

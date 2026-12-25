@@ -5,7 +5,6 @@
 const native = require("./index.js");
 const NativeDidSdk = native.DidSdk;
 const NativeHostRuntime = native.HostRuntime;
-const NativeTrustAnchorStore = native.TrustAnchorStore;
 
 const CONFIG_OVERRIDE_KEYS = new Set([
   "storeRoot",
@@ -262,17 +261,8 @@ Object.defineProperty(NativeHostRuntime.prototype, "constructor", {
   enumerable: false,
 });
 
-for (const name of Object.getOwnPropertyNames(NativeTrustAnchorStore.prototype)) {
-  if (name === "constructor") continue;
-  const descriptor = Object.getOwnPropertyDescriptor(NativeTrustAnchorStore.prototype, name);
-  if (descriptor && typeof descriptor.value === "function") {
-    NativeTrustAnchorStore.prototype[name] = wrap(descriptor.value);
-  }
-}
-
 module.exports = {
   ...native,
   DidSdk,
   HostRuntime,
-  TrustAnchorStore: NativeTrustAnchorStore,
 };

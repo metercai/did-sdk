@@ -4,16 +4,18 @@ Status: did-sdk type and client/chain-owner verification contract for the HostId
 evidence body. The did-sdk verification primitives and the chain-owner registration/currentness
 endpoint now implement the initial-authority, continuity and G8 currentness flow, and chain-sdk
 exposes the write/currentness proxy methods. The Gateway exposes authenticated write and public
-currentness proxy endpoints. Built-in chain-owner trust domains with preloaded-root verifiers are
-implemented (`ChainOwner-Trust-Bundle.md`). The Gateway process now loads its own Host main/home
+currentness proxy endpoints. AnchorProof verification and Host currentness use the
+`AnchorProofRoots` from the Host's signed `host-trust-roots` document
+(`Host-Identity-Contract.md`). The Gateway process now loads its own Host main/home
 and Address authority, and issues/stores Address PrincipalHostBindings with lifecycle revocation;
 the chain-owner service also loads its own Host main/home and issues/stores Service
 PrincipalHostBindings as its service-registry authority. The Gateway can enroll its own Host as
 its Service through chain-owner Service HostBindings and register its initial HostIdentityAnchor.
 The chain-owner service now also issues and records root-governed Participant HostBindings on the
 development/test A/S1 path and validates them as initial HostIdentityAnchor authority. Production
-root injection, universal Host context enforcement, type-level Anchor claim integration and
-broader authority currentness enforcement remain later implementation phases.
+release provisioning of the compiled trust-roots bootstrap bundle, universal Host context
+enforcement, type-level Anchor claim integration and broader authority currentness enforcement
+remain later implementation phases.
 
 Related design: `plans/2026-12-22-host-centric-credential-model-design.md` §3.7 / §6.3.
 Related contracts: `Host-Identity-Contract.md`, `Host-Currentness-Contract.md`,
@@ -115,8 +117,9 @@ also checked by the caller/authority policy.
 
 ## Not yet implemented here
 
-- Production root injection for the built-in chain-owner trust domains (the preloaded trust-domain
-  API is implemented; see `ChainOwner-Trust-Bundle.md`).
+- Production release provisioning of the compiled Host trust-roots bootstrap bundle (the signed
+  `host-trust-roots` document and its bootstrap/replace API are implemented; see
+  `Host-Identity-Contract.md`).
 - Universal HostContext enforcement across all credential/Anchor APIs (HostIdentityAnchor,
   PrincipalHostBinding and HostBinding issuance already accept/use the context).
 

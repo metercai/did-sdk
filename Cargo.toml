@@ -26,7 +26,7 @@ default = []
 # Explicitly opt-in test/development injection of Host fingerprint providers and HostSeed stores.
 # Production Hosts use the platform provider chain and protected default storage.
 test-host-provider = []
-# Compile the public chain-owner fixture root into the built-in development trust domain.
+# Compile the public chain-owner fixture root into the compiled Host trust-roots bootstrap bundle.
 # Production builds must not enable this feature; production roots are release-injected separately.
 development-chain-owner-roots = []
 

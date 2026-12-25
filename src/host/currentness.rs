@@ -7,7 +7,7 @@ use std::sync::Mutex as StdMutex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::anchor::TrustAnchorStore;
+use crate::anchor_verifier::AnchorProofRoots;
 use crate::crypto::ed25519;
 use crate::host::identity::validate_host_id_shape;
 use crate::host::key_binding::HostKeyBinding;
@@ -157,14 +157,9 @@ pub enum HostCurrentnessError {
     /// Unsupported proof version.
     #[error("unsupported HostIdentityStatus proof version: {0}")]
     UnsupportedVersion(u8),
-    /// No trusted chain-owner signer exists for the selected source.
-    #[error("no trusted currentness signer for source: {0}")]
-    NoTrustedSigner(String),
-    /// Proof signer is not in the selected trusted signer set.
-    #[error("currentness signer {signer} is not trusted for source {source_id}")]
+    /// Proof signer is not in the trusted root set.
+    #[error("currentness signer {signer} is not a trusted root")]
     UntrustedSigner {
-        /// Selected trust source.
-        source_id: String,
         /// Signer DID presented in the proof.
         signer: String,
     },
@@ -359,8 +354,7 @@ pub fn verify_host_identity_status_proof(
     attested: &AttestedHostIdentityStatus,
     expected_nonce: &str,
     expected_host_id: &str,
-    source_id: &str,
-    trust: &TrustAnchorStore,
+    roots: &AnchorProofRoots,
 ) -> Result<HostIdentityStatus, HostCurrentnessError> {
     let proof = &attested.proof;
     if proof.version != HOST_IDENTITY_STATUS_PROOF_VERSION {
@@ -369,12 +363,8 @@ pub fn verify_host_identity_status_proof(
     if proof.nonce != expected_nonce {
         return Err(HostCurrentnessError::NonceMismatch);
     }
-    let signers = trust
-        .signers(source_id)
-        .ok_or_else(|| HostCurrentnessError::NoTrustedSigner(source_id.to_string()))?;
-    if !signers.contains(&proof.signer) {
+    if !roots.contains(&proof.signer) {
         return Err(HostCurrentnessError::UntrustedSigner {
-            source_id: source_id.to_string(),
             signer: proof.signer.clone(),
         });
     }
@@ -425,18 +415,12 @@ pub fn verify_current_active_host_identity(
     attested: &AttestedHostIdentityStatus,
     expected_nonce: &str,
     expected_host_id: &str,
-    source_id: &str,
-    trust: &TrustAnchorStore,
+    roots: &AnchorProofRoots,
     now: u64,
     pins: &dyn HostGenerationPinStore,
 ) -> Result<HostIdentityStatus, HostCurrentnessError> {
-    let status = verify_host_identity_status_proof(
-        attested,
-        expected_nonce,
-        expected_host_id,
-        source_id,
-        trust,
-    )?;
+    let status =
+        verify_host_identity_status_proof(attested, expected_nonce, expected_host_id, roots)?;
     pins.observe_generation(&status.host_id, status.generation)?;
     if status.status != HostIdentityStatusKind::Active {
         return Err(HostCurrentnessError::Inactive(status.status));
@@ -486,8 +470,7 @@ pub fn verify_current_host_execution(
     attested_status: &AttestedHostIdentityStatus,
     expected_nonce: &str,
     expected_host_id: &str,
-    source_id: &str,
-    trust: &TrustAnchorStore,
+    roots: &AnchorProofRoots,
     now: u64,
     pins: &dyn HostGenerationPinStore,
     proof: &HostExecutionProof,
@@ -497,8 +480,7 @@ pub fn verify_current_host_execution(
         attested_status,
         expected_nonce,
         expected_host_id,
-        source_id,
-        trust,
+        roots,
         now,
         pins,
     )?;
@@ -516,7 +498,6 @@ mod tests {
     use crate::host::proof::sign_host_execution_proof;
     use crate::keyvault_core::crypto::encode_did_key;
 
-    const SOURCE: &str = "chain-owner.test";
     const NONCE: &str = "nonce-1";
     const SIGNER_SEED: [u8; 32] = [0x31; 32];
 
@@ -602,24 +583,19 @@ mod tests {
         }
     }
 
-    fn trust() -> TrustAnchorStore {
+    fn roots() -> AnchorProofRoots {
         let (signer, _) = signer();
-        let mut trust = TrustAnchorStore::new();
-        trust.insert_signer(SOURCE, &signer).unwrap();
-        trust
+        let mut roots = AnchorProofRoots::new();
+        roots.insert(&signer).unwrap();
+        roots
     }
 
     #[test]
     fn valid_status_proof_verifies() {
         let status = status(1, HostIdentityStatusKind::Active, None);
-        let verified = verify_host_identity_status_proof(
-            &attested(&status),
-            NONCE,
-            &host_id(),
-            SOURCE,
-            &trust(),
-        )
-        .expect("valid status proof");
+        let verified =
+            verify_host_identity_status_proof(&attested(&status), NONCE, &host_id(), &roots())
+                .expect("valid status proof");
         assert_eq!(verified, status);
     }
 
@@ -628,8 +604,8 @@ mod tests {
         let status = status(1, HostIdentityStatusKind::Active, None);
         let other_seed = [0x32; 32];
         let other_signer = encode_did_key(&ed25519::public_key_from_seed(&other_seed));
-        let mut trust = trust();
-        trust.insert_signer(SOURCE, &other_signer).unwrap();
+        let mut roots = roots();
+        roots.insert(&other_signer).unwrap();
         let mut proof = attested(&status);
         let status_json = proof.status_json.clone();
         proof.proof.signer = other_signer;
@@ -637,7 +613,7 @@ mod tests {
             &other_seed,
             &host_identity_status_v1(NONCE, 1_700_000_000, &status_json),
         ));
-        verify_host_identity_status_proof(&proof, NONCE, &host_id(), SOURCE, &trust)
+        verify_host_identity_status_proof(&proof, NONCE, &host_id(), &roots)
             .expect("second root is trusted");
     }
 
@@ -646,7 +622,7 @@ mod tests {
         let status = status(1, HostIdentityStatusKind::Active, None);
         let valid = attested(&status);
         assert!(matches!(
-            verify_host_identity_status_proof(&valid, "other", &host_id(), SOURCE, &trust()),
+            verify_host_identity_status_proof(&valid, "other", &host_id(), &roots()),
             Err(HostCurrentnessError::NonceMismatch)
         ));
         let mut tampered = valid.clone();
@@ -654,12 +630,12 @@ mod tests {
             .status_json
             .replace("anchor-current", "anchor-other");
         assert!(matches!(
-            verify_host_identity_status_proof(&tampered, NONCE, &host_id(), SOURCE, &trust()),
+            verify_host_identity_status_proof(&tampered, NONCE, &host_id(), &roots()),
             Err(HostCurrentnessError::InvalidProof(_))
         ));
         let other_host_id = crate::host::identity::derive_host_id(&[0x55; 32]);
         assert!(matches!(
-            verify_host_identity_status_proof(&valid, NONCE, &other_host_id, SOURCE, &trust()),
+            verify_host_identity_status_proof(&valid, NONCE, &other_host_id, &roots()),
             Err(HostCurrentnessError::HostIdMismatch { .. })
         ));
     }
@@ -672,8 +648,7 @@ mod tests {
             &attested(&active),
             NONCE,
             &host_id(),
-            SOURCE,
-            &trust(),
+            &roots(),
             150,
             &pins,
         )
@@ -683,8 +658,7 @@ mod tests {
                 &attested(&active),
                 NONCE,
                 &host_id(),
-                SOURCE,
-                &trust(),
+                &roots(),
                 200,
                 &pins,
             ),
@@ -692,15 +666,7 @@ mod tests {
         ));
         let revoked = attested(&status(3, HostIdentityStatusKind::Revoked, None));
         assert!(matches!(
-            verify_current_active_host_identity(
-                &revoked,
-                NONCE,
-                &host_id(),
-                SOURCE,
-                &trust(),
-                150,
-                &pins,
-            ),
+            verify_current_active_host_identity(&revoked, NONCE, &host_id(), &roots(), 150, &pins,),
             Err(HostCurrentnessError::Inactive(
                 HostIdentityStatusKind::Revoked
             ))
@@ -712,15 +678,7 @@ mod tests {
         let pins = MemoryHostGenerationPinStore::new();
         let revoked = attested(&status(5, HostIdentityStatusKind::Revoked, None));
         assert!(matches!(
-            verify_current_active_host_identity(
-                &revoked,
-                NONCE,
-                &host_id(),
-                SOURCE,
-                &trust(),
-                150,
-                &pins,
-            ),
+            verify_current_active_host_identity(&revoked, NONCE, &host_id(), &roots(), 150, &pins,),
             Err(HostCurrentnessError::Inactive(
                 HostIdentityStatusKind::Revoked
             ))
@@ -731,8 +689,7 @@ mod tests {
                 &older_active,
                 NONCE,
                 &host_id(),
-                SOURCE,
-                &trust(),
+                &roots(),
                 150,
                 &pins,
             ),
@@ -770,8 +727,7 @@ mod tests {
             &attested(&status),
             NONCE,
             &binding.host_id,
-            SOURCE,
-            &trust(),
+            &roots(),
             150,
             &pins,
             &proof,

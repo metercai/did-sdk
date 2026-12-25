@@ -7,9 +7,10 @@ Related Host contract: `impl/did-sdk/docs/Host-Identity-Contract.md`.
 chain-owner now exposes `GET /hosts/{host_id}/identity-status?nonce=...` and signs a fresh
 `AttestedHostIdentityStatus` with the G8 signer under the `HostIdentityStatus-v1` domain.
 chain-sdk exposes the proxy read/write methods and the Gateway exposes currentness and write
-proxy endpoints. did-sdk now provides built-in chain-owner trust domains with preloaded-root
-verifiers (`ChainOwner-Trust-Bundle.md`); production roots must be release-injected. Client
-persistence/default wiring remains an integration item.
+proxy endpoints. did-sdk verifies currentness against the `AnchorProofRoots` read from the
+Host's signed `host-trust-roots` document (`Host-Identity-Contract.md`); no source id or
+process-provided root string is accepted. Client persistence/default wiring remains an
+integration item.
 
 ## Goal
 
@@ -67,23 +68,18 @@ HostIdentityStatus-v1
 ```
 
 - The signature is Ed25519 by the chain-owner G8 signer (`did:key`).
-- `source_id` selects a trust source in `did_sdk::anchor::TrustAnchorStore`; any configured
-  signer for that source is accepted (any-of). The preloaded domain API is defined in
-  `ChainOwner-Trust-Bundle.md`; production roots are release-injected, and the primitive itself
-  uses only local trust.
+- The signer must be in the `AnchorProofRoots` set read from the Host's signed
+  `host-trust-roots` document; any root is accepted (any-of). Empty or untrusted roots fail
+  closed. There is no `source_id` selector or source-bound trust store.
 - `/health` or a proxy-provided signer value is never used as a trust root.
 
 ## Verification API
 
-- Production clients use `PreloadedChainOwnerTrust` from a built-in
-  `ChainOwnerTrustDomain` (`ChainOwner-Trust-Bundle.md`); its methods verify currentness without
-  accepting an arbitrary runtime trust store. The low-level functions below remain available for
-  tests and service adapters.
-- `verify_host_identity_status_proof(attested, expected_nonce, expected_host_id, source_id, trust)`
+- `verify_host_identity_status_proof(attested, expected_nonce, expected_host_id, roots)`
   - validates proof version, nonce, trusted signer, signature, exact JSON parse, status field
     shapes and HostID;
   - returns the verified `HostIdentityStatus` without requiring it to be active.
-- `verify_current_active_host_identity(..., now, pins)`
+- `verify_current_active_host_identity(..., roots, now, pins)`
   - performs the above verification;
   - atomically observes the Host generation in `HostGenerationPinStore` (see below);
   - requires `status == active` and `valid_until == None || now < valid_until`;
@@ -91,9 +87,12 @@ HostIdentityStatus-v1
 - `verify_host_execution_against_status(proof, payload, status, now)`
   - requires an already-authenticated, active/unexpired status;
   - verifies the Host execution proof payload/signature and compares its `HostRef` with the status.
-- `verify_current_host_execution(..., proof, payload)` combines currentness proof verification,
-  pin update, active check and Host execution proof verification in one client-side call.
+- `verify_current_host_execution(..., roots, now, pins, proof, payload)` combines currentness
+  proof verification, pin update, active check and Host execution proof verification in one
+  client-side call.
   Initial authority/HostBinding trust and role authorization remain caller responsibilities.
+- `HostCurrentnessError::UntrustedSigner { signer }` reports a signer outside the root set;
+  there is no trusted-source id or separate no-signer error.
 - `HostIdentityStatus::matches_binding(&HostKeyBinding)` compares HostID, HostDID,
   `host_key_binding_hash` and generation; callers use it to bind a currentness result to a Host
   execution proof or credential.

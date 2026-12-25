@@ -25,44 +25,6 @@ use did_sdk::{
 
 type Sdk = did_sdk::DidSdk;
 
-#[derive(Debug, serde::Deserialize)]
-#[serde(tag = "kind", deny_unknown_fields)]
-enum AnchorClaimContextInput {
-    EmailBinding {
-        did: String,
-        email: String,
-        #[serde(alias = "keyAgreementPublicKey")]
-        key_agreement_public_key: String,
-    },
-    DomainControl {
-        domain: String,
-        txt_records: Vec<String>,
-    },
-}
-
-impl AnchorClaimContextInput {
-    fn as_claim_context(&self) -> did_sdk::anchor_claim::AnchorClaimContext<'_> {
-        match self {
-            Self::EmailBinding {
-                did,
-                email,
-                key_agreement_public_key,
-            } => did_sdk::anchor_claim::AnchorClaimContext::EmailBinding {
-                did,
-                email,
-                key_agreement_public_key,
-            },
-            Self::DomainControl {
-                domain,
-                txt_records,
-            } => did_sdk::anchor_claim::AnchorClaimContext::DomainControl {
-                domain,
-                txt_records,
-            },
-        }
-    }
-}
-
 fn invalid_argument(error: impl std::fmt::Display) -> napi::Error {
     napi::Error::from_reason(format!("InvalidArgument: {error}"))
 }
@@ -329,8 +291,7 @@ fn to_napi_err(error: CoreError) -> napi::Error {
         CoreError::InvalidKeyFormat(_) => "InvalidKeyFormat",
         CoreError::DecryptionFailed => "DecryptionFailed",
         CoreError::KeystoreLocked => "KeystoreLocked",
-        CoreError::KeyNotFound(_)
-        | CoreError::VcNotFound(_) => "NotFound",
+        CoreError::KeyNotFound(_) | CoreError::VcNotFound(_) => "NotFound",
         CoreError::DisclosureHashMismatch(_) => "DisclosureHashMismatch",
         CoreError::DisclosureDuplicate(_) => "DisclosureDuplicate",
         CoreError::DisclosureAmbiguous(_) => "DisclosureAmbiguous",
@@ -924,24 +885,6 @@ impl DidSdk {
         ))
     }
 
-    #[napi(js_name = "verifyAttestedAnchor")]
-    pub fn verify_attested_anchor(
-        attested: serde_json::Value,
-        expected_anchor_id: String,
-        expected_nonce: String,
-        expected_signer: String,
-    ) -> napi::Result<serde_json::Value> {
-        let attested: did_sdk::AttestedAnchor = parse_json(attested)?;
-        let record = did_sdk::verify_attested_anchor(
-            &attested,
-            &expected_anchor_id,
-            &expected_nonce,
-            &expected_signer,
-        )
-        .map_err(invalid_argument)?;
-        to_json(&record)
-    }
-
     #[napi(js_name = "verifyAnchorActive")]
     pub fn verify_anchor_active(anchor: serde_json::Value, now: BigInt) -> napi::Result<()> {
         let anchor: did_sdk::AnchorRecord = parse_json(anchor)?;
@@ -957,39 +900,6 @@ impl DidSdk {
         let vc: VerifiableCredential = parse_json(vc)?;
         let anchor: did_sdk::AnchorRecord = parse_json(anchor)?;
         did_sdk::verify_vc_anchor_binding(&vc, &anchor).map_err(invalid_argument)
-    }
-
-    #[napi(js_name = "verifyAttestedVcAnchor")]
-    pub fn verify_attested_vc_anchor(
-        attested: serde_json::Value,
-        vc: serde_json::Value,
-        expected_nonce: String,
-        expected_signer: String,
-        now: BigInt,
-    ) -> napi::Result<serde_json::Value> {
-        let attested: did_sdk::AttestedAnchor = parse_json(attested)?;
-        let vc: VerifiableCredential = parse_json(vc)?;
-        let now = bigint_to_u64(&now, "now")?;
-        let record = did_sdk::verify_attested_vc_anchor(
-            &attested,
-            &vc,
-            &expected_nonce,
-            &expected_signer,
-            now,
-        )
-        .map_err(invalid_argument)?;
-        to_json(&record)
-    }
-
-    #[napi(js_name = "verifyHostedAnchorClaim")]
-    pub fn verify_hosted_anchor_claim(
-        anchor: serde_json::Value,
-        context: serde_json::Value,
-    ) -> napi::Result<()> {
-        let anchor: did_sdk::AnchorRecord = parse_json(anchor)?;
-        let context: AnchorClaimContextInput = parse_json(context)?;
-        did_sdk::verify_hosted_anchor_claim(&anchor, &context.as_claim_context())
-            .map_err(invalid_argument)
     }
 
     #[napi(js_name = "verifyServiceIdentityBinding")]
@@ -1592,111 +1502,5 @@ impl HostRuntime {
             .sign_host_identity_anchor_update(previous_anchor_id)
             .map_err(invalid_argument)?;
         to_json(&anchor)
-    }
-}
-
-/// Caller-configured source-bound set of trusted G8 attestation signers.
-#[napi]
-pub struct TrustAnchorStore {
-    inner: did_sdk::TrustAnchorStore,
-}
-
-#[napi]
-impl TrustAnchorStore {
-    /// Create an empty store. No production roots are built in.
-    #[napi(constructor)]
-    pub fn new() -> Self {
-        Self {
-            inner: did_sdk::TrustAnchorStore::new(),
-        }
-    }
-
-    /// Add a trusted Ed25519 did:key signer for a source.
-    #[napi]
-    pub fn insert_signer(&mut self, source_id: String, signer_did: String) -> napi::Result<()> {
-        self.inner
-            .insert_signer(&source_id, &signer_did)
-            .map_err(invalid_argument)
-    }
-
-    /// Remove a trusted signer for a source.
-    #[napi]
-    pub fn remove_signer(&mut self, source_id: String, signer_did: String) -> bool {
-        self.inner.remove_signer(&source_id, &signer_did)
-    }
-
-    /// Current trusted signer DIDs for a source.
-    #[napi]
-    pub fn signers(&self, source_id: String) -> Option<Vec<String>> {
-        self.inner
-            .signers(&source_id)
-            .map(|signers| signers.iter().cloned().collect())
-    }
-
-    /// Verify an attested anchor by trying every trusted signer of the source.
-    #[napi]
-    pub fn verify_attested_anchor(
-        &self,
-        source_id: String,
-        attested: serde_json::Value,
-        expected_anchor_id: String,
-        expected_nonce: String,
-    ) -> napi::Result<serde_json::Value> {
-        let attested: did_sdk::AttestedAnchor = parse_json(attested)?;
-        let record = self
-            .inner
-            .verify_attested_anchor(&source_id, &attested, &expected_anchor_id, &expected_nonce)
-            .map_err(invalid_argument)?;
-        to_json(&record)
-    }
-
-    /// Verify an attested anchor against one explicit trusted signer of the source.
-    #[napi]
-    pub fn verify_attested_anchor_with_signer(
-        &self,
-        source_id: String,
-        expected_signer: String,
-        attested: serde_json::Value,
-        expected_anchor_id: String,
-        expected_nonce: String,
-    ) -> napi::Result<serde_json::Value> {
-        let attested: did_sdk::AttestedAnchor = parse_json(attested)?;
-        let record = self
-            .inner
-            .verify_attested_anchor_with_signer(
-                &source_id,
-                &expected_signer,
-                &attested,
-                &expected_anchor_id,
-                &expected_nonce,
-            )
-            .map_err(invalid_argument)?;
-        to_json(&record)
-    }
-
-    /// Verify an attested VC-bound anchor by trying every trusted signer of the source.
-    #[napi]
-    pub fn verify_attested_vc_anchor(
-        &self,
-        source_id: String,
-        attested: serde_json::Value,
-        vc: serde_json::Value,
-        expected_nonce: String,
-        now: BigInt,
-    ) -> napi::Result<serde_json::Value> {
-        let attested: did_sdk::AttestedAnchor = parse_json(attested)?;
-        let vc: VerifiableCredential = parse_json(vc)?;
-        let now = bigint_to_u64(&now, "now")?;
-        let record = self
-            .inner
-            .verify_attested_vc_anchor(&source_id, &attested, &vc, &expected_nonce, now)
-            .map_err(invalid_argument)?;
-        to_json(&record)
-    }
-}
-
-impl Default for TrustAnchorStore {
-    fn default() -> Self {
-        Self::new()
     }
 }

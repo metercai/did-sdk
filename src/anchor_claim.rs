@@ -271,23 +271,11 @@ fn verify_email_binding_public_payload(
     Ok(())
 }
 
-/// Verify the type-level claim for one Anchor record.
+/// Verify the type-level claim for one already proof-verified Anchor record.
 ///
-/// The caller must have already verified the record's G8 envelope and lifecycle. This function
-/// checks the record type, rebuilds the type-specific payload hash, and (for DomainControl)
-/// checks the supplied DNS TXT evidence. When `record.profile` is present, it also enforces the
-/// exact registered host-grounded profile, issuer Host proof, subjectHost rule and record subject.
-pub fn verify_anchor_type_claim(
-    record: &AnchorRecord,
-    context: &AnchorClaimContext<'_>,
-) -> Result<(), AnchorClaimError> {
-    if record.profile.is_some() {
-        crate::anchor_host::verify_host_evidence_only(record, context)
-            .map_err(|error| AnchorClaimError::HostEvidence(error.to_string()))?;
-    }
-    verify_anchor_type_claim_only(record, context)
-}
-
+/// Registered [`AnchorClaimVerifier`](crate::AnchorClaimVerifier) implementations call this after
+/// their profile checks and Host evidence validation. It rebuilds the type-specific payload hash
+/// and, for DomainControl, checks the caller-supplied DNS TXT evidence.
 pub(crate) fn verify_anchor_type_claim_only(
     record: &AnchorRecord,
     context: &AnchorClaimContext<'_>,
@@ -665,21 +653,21 @@ mod tests {
         let record = email_record();
         let did = "did:key:z6MkAlice";
         let email = "alice@test.local";
-        verify_anchor_type_claim(
+        verify_anchor_type_claim_only(
             &record,
             &email_context(did, email, KEY_AGREEMENT_PUBLIC_KEY),
         )
         .expect("valid email claim");
 
         assert!(matches!(
-            verify_anchor_type_claim(
+            verify_anchor_type_claim_only(
                 &record,
                 &email_context("did:key:z6MkBob", email, KEY_AGREEMENT_PUBLIC_KEY),
             ),
             Err(AnchorClaimError::PayloadHashMismatch { .. })
         ));
         assert!(matches!(
-            verify_anchor_type_claim(
+            verify_anchor_type_claim_only(
                 &record,
                 &email_context(did, email, OTHER_KEY_AGREEMENT_PUBLIC_KEY),
             ),
@@ -691,7 +679,7 @@ mod tests {
         let mut legacy_record = record.clone();
         legacy_record.payload_hash = payload_hash(legacy_preimage);
         assert!(matches!(
-            verify_anchor_type_claim(
+            verify_anchor_type_claim_only(
                 &legacy_record,
                 &email_context(did, email, KEY_AGREEMENT_PUBLIC_KEY),
             ),
@@ -711,14 +699,14 @@ mod tests {
         let mut missing = record.clone();
         missing.public_payload = None;
         assert!(matches!(
-            verify_anchor_type_claim(&missing, &context),
+            verify_anchor_type_claim_only(&missing, &context),
             Err(AnchorClaimError::InvalidEmailBindingPublicPayload(_))
         ));
 
         let mut missing_key = record.clone();
         missing_key.public_payload = Some(serde_json::json!({"did": "did:key:z6MkAlice"}));
         assert!(matches!(
-            verify_anchor_type_claim(&missing_key, &context),
+            verify_anchor_type_claim_only(&missing_key, &context),
             Err(AnchorClaimError::InvalidEmailBindingPublicPayload(_))
         ));
 
@@ -728,7 +716,7 @@ mod tests {
             "keyAgreementPublicKey": OTHER_KEY_AGREEMENT_PUBLIC_KEY,
         }));
         assert!(matches!(
-            verify_anchor_type_claim(&wrong_key, &context),
+            verify_anchor_type_claim_only(&wrong_key, &context),
             Err(AnchorClaimError::InvalidEmailBindingPublicPayload(_))
         ));
 
@@ -738,7 +726,7 @@ mod tests {
             "keyAgreementPublicKey": KEY_AGREEMENT_PUBLIC_KEY,
         }));
         assert!(matches!(
-            verify_anchor_type_claim(&wrong_did, &context),
+            verify_anchor_type_claim_only(&wrong_did, &context),
             Err(AnchorClaimError::InvalidEmailBindingPublicPayload(_))
         ));
 
@@ -748,7 +736,7 @@ mod tests {
             "keyAgreementPublicKey": 7,
         }));
         assert!(matches!(
-            verify_anchor_type_claim(&non_string_key, &context),
+            verify_anchor_type_claim_only(&non_string_key, &context),
             Err(AnchorClaimError::InvalidEmailBindingPublicPayload(_))
         ));
 
@@ -756,7 +744,7 @@ mod tests {
         extra_field.public_payload.as_mut().unwrap()["email"] =
             serde_json::Value::String("alice@test.local".into());
         assert!(matches!(
-            verify_anchor_type_claim(&extra_field, &context),
+            verify_anchor_type_claim_only(&extra_field, &context),
             Err(AnchorClaimError::InvalidEmailBindingPublicPayload(_))
         ));
     }
@@ -766,7 +754,7 @@ mod tests {
         let preimage = domain_control_preimage("example.com", ISSUER).unwrap();
         let record = record(AnchorType::DomainControl, &payload_hash(&preimage));
         let txt = vec![domain_control_txt_value(&record.anchor_id)];
-        verify_anchor_type_claim(
+        verify_anchor_type_claim_only(
             &record,
             &AnchorClaimContext::DomainControl {
                 domain: "example.com",
@@ -775,7 +763,7 @@ mod tests {
         )
         .expect("valid domain control claim");
         assert!(matches!(
-            verify_anchor_type_claim(
+            verify_anchor_type_claim_only(
                 &record,
                 &AnchorClaimContext::DomainControl {
                     domain: "example.com",
@@ -786,7 +774,7 @@ mod tests {
         ));
         let wrong = vec!["ev-anchor=chain:other".to_string()];
         assert!(matches!(
-            verify_anchor_type_claim(
+            verify_anchor_type_claim_only(
                 &record,
                 &AnchorClaimContext::DomainControl {
                     domain: "example.com",
@@ -800,7 +788,7 @@ mod tests {
     #[test]
     fn type_mismatch_is_rejected() {
         let record = email_record();
-        let error = verify_anchor_type_claim(
+        let error = verify_anchor_type_claim_only(
             &record,
             &AnchorClaimContext::DomainControl {
                 domain: "example.com",
@@ -846,7 +834,7 @@ mod tests {
             issuer_host_proof: None,
             subject_host: None,
         };
-        verify_anchor_type_claim(&record, &AnchorClaimContext::IssuedVc { vc: &vc })
+        verify_anchor_type_claim_only(&record, &AnchorClaimContext::IssuedVc { vc: &vc })
             .expect("valid IssuedVc claim");
     }
 

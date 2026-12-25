@@ -19,7 +19,6 @@ from ._did_sdk import (
     KeystoreLockedError,
     NotFoundError,
     SdAlgUnsupportedError,
-    TrustAnchorStore,
     UserRejectedError,
     __version__,
 )
@@ -40,7 +39,6 @@ __all__ = [
     "KeystoreLockedError",
     "NotFoundError",
     "SdAlgUnsupportedError",
-    "TrustAnchorStore",
     "UserRejectedError",
     "__version__",
 ]

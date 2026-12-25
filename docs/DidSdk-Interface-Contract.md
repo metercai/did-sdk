@@ -265,16 +265,33 @@ impl DidSdk {
 }
 ```
 
-**Anchor evidence verification.** The base exposes a pure verification layer for host-supplied
+**Anchor evidence verification.** The base exposes the two-stage verifier for host-supplied
 anchor evidence:
 
 ```rust
-pub fn verify_attested_anchor(
-    attested: &AttestedAnchor,
-    expected_anchor_id: &str,
-    expected_nonce: &str,
-    expected_signer: &str,
-) -> Result<AnchorRecord, AnchorVerificationError>;
+pub struct AnchorProofRoots { /* any-of did:key AnchorProof signer roots */ }
+pub struct AnchorEvidence {
+    pub anchor_json: String,
+    pub proof: AnchorProof,
+}
+pub struct Expectation {
+    pub anchor_id: String,
+    pub nonce: String,
+}
+
+pub trait AnchorProofVerifier: Send + Sync { /* version, verify(evidence, expectation, roots) */ }
+pub struct AnchorProofV1Verifier;
+pub struct AnchorVerifier { /* proof registry + claim registry + AnchorProofRoots */ }
+impl AnchorVerifier {
+    pub fn new(roots: AnchorProofRoots) -> Self;
+    pub fn verify(
+        &self,
+        evidence: &AnchorEvidence,
+        expectation: &Expectation,
+        ctx: &AnchorClaimContext<'_>,
+        now: u64,
+    ) -> Result<VerifiedAnchor, AnchorError>;
+}
 
 pub fn verify_anchor_active(
     anchor: &AnchorRecord,
@@ -285,52 +302,17 @@ pub fn verify_vc_anchor_binding(
     vc: &VerifiableCredential,
     anchor: &AnchorRecord,
 ) -> Result<(), AnchorVerificationError>;
-
-pub fn verify_attested_vc_anchor(
-    attested: &AttestedAnchor,
-    vc: &VerifiableCredential,
-    expected_nonce: &str,
-    expected_signer: &str,
-    now: u64,
-) -> Result<AnchorRecord, AnchorVerificationError>;
-
-pub struct TrustAnchorStore { /* source_id -> trusted signer DIDs */ }
-
-impl TrustAnchorStore {
-    pub fn insert_signer(
-        &mut self,
-        source_id: &str,
-        signer_did: &str,
-    ) -> Result<(), AnchorVerificationError>;
-    pub fn remove_signer(&mut self, source_id: &str, signer_did: &str) -> bool;
-    pub fn signers(&self, source_id: &str) -> Option<&BTreeSet<String>>;
-    pub fn verify_attested_anchor(
-        &self,
-        source_id: &str,
-        attested: &AttestedAnchor,
-        expected_anchor_id: &str,
-        expected_nonce: &str,
-    ) -> Result<AnchorRecord, AnchorVerificationError>;
-    pub fn verify_attested_anchor_with_signer(
-        &self,
-        source_id: &str,
-        expected_signer: &str,
-        attested: &AttestedAnchor,
-        expected_anchor_id: &str,
-        expected_nonce: &str,
-    ) -> Result<AnchorRecord, AnchorVerificationError>;
-    pub fn verify_attested_vc_anchor(
-        &self,
-        source_id: &str,
-        attested: &AttestedAnchor,
-        vc: &VerifiableCredential,
-        expected_nonce: &str,
-        now: u64,
-    ) -> Result<AnchorRecord, AnchorVerificationError>;
-}
 ```
 
-None of these functions performs I/O. `verify_vc` and `verify_vp` do not implicitly invoke them.
+`AnchorProofRoots` is the any-of set of Ed25519 `did:key` AnchorProof signer roots read from the
+Host's signed `host-trust-roots` document (`HostRuntime::trust_roots` /
+`HostContext::trust_roots`). Empty or invalid roots fail closed; roots are never selected from
+proof data or a network response. The default claim registry accepts only EmailBinding anchor v2,
+DomainControl v1 and HostIdentityAnchor v1; `IssuedVc` requires explicit
+`IssuedVcClaimVerifier` registration. Unknown proof versions, unknown claim keys and removed or
+unknown AnchorType wire kinds fail closed. `verify_anchor_active` and `verify_vc_anchor_binding`
+remain explicit post-proof helpers. None of these functions performs I/O; `verify_vc` and
+`verify_vp` do not implicitly invoke them.
 
 Contract notes:
 
@@ -411,16 +393,15 @@ compatibility shims for the following surfaces:
 | `CredentialIssuer` | Host issuer for host-profile VCs: `issuer_did()`, `verification_method()` (default `<issuer>#key-1`), `sign_credential(signing_input)`. |
 | `CredentialAnchorProvider` | Host anchor policy for host-profile VCs: side-effect-free `anchor_intent()` returns `AnchorIntent`, and `create_anchor(intent, payload_hash)` returns the anchor id after confirmation. |
 | `AnchorIntent` | Host-defined anchor metadata: `anchor_type: Value`, `valid_until`, optional `subject`, `public_payload`, `service_id`, `idempotency_key`. Opaque to did-sdk. |
-| `AnchorType` | `EmailBinding`, `DomainControl`, `HostIdentityAnchor`, `DidDocument`, `Warrant`, `Delegation`, `OrgMembership`, `IssuedVc`, `GatewayAccess`, `Custom(String)`; JSON `{"kind":"..."}` or `{"kind":"Custom","name":"..."}`. |
-| `AnchorProfileClass` | `AnchorType::profile_class()` returns `Core` (`EmailBinding`, `DomainControl`, `HostIdentityAnchor`), `Extension` (`IssuedVc`), or `Removed` (`DidDocument`, `Warrant`, `Delegation`, `OrgMembership`, `GatewayAccess`, `Custom`). Removed types remain decodable for historical records but are not issuable or default-acceptable. |
+| `AnchorType` | `EmailBinding`, `DomainControl`, `IssuedVc`, `HostIdentityAnchor`; JSON `{"kind":"..."}`. Removed legacy kinds and unknown kinds fail to decode. |
+| `AnchorProfileClass` | `AnchorType::profile_class()` returns `Core` (`EmailBinding`, `DomainControl`, `HostIdentityAnchor`) or `Extension` (`IssuedVc`); `Removed` is reserved for retired catalog kinds, none of which remain in the enum. Extensions require explicit opt-in and are not default-acceptable. |
 | `AnchorSubject` | `Email(String)`, `Domain(String)` or `Host(String)`; JSON `{"kind":"Email|Domain|Host","value":"..."}`; Host value is a HostID. |
 | `AnchorProof` | `version`, `nonce`, `attested_at`, `signer`, `signature`. |
 | `AttestedAnchor` | `anchor_json` (exact signed UTF-8 anchor JSON) and `proof: AnchorProof`. |
 | `AnchorRecord` | `anchor_id`, `anchor_type`, `submitter_id`, `issuer_did`, `delegated_by_did`, `payload_hash`, `revoked`, `created_at`, `valid_until`, optional `subject`, `public_payload`, `service_id`, and optional host-grounded profile evidence `profile`, `issuer_host`, `issuer_host_proof`, `subject_host`. |
-| `TrustAnchorStore` | Source-bound map of trusted attestation signer `did:key` values; multiple signers per source; low-level store remains caller-populated for tests/adapters. |
-| `ChainOwnerTrustDomain` | Built-in immutable chain-owner G8 trust domain (source id + root did:keys); production and development constants; no public constructor. |
-| `PreloadedChainOwnerTrust` | Trusted verifier built from a built-in domain; Anchor/VC-anchor/currentness verification wrappers use only those compiled roots. |
-| `AnchorVerificationError` | Stable error enum for proof, nonce, signer, anchor-id, lifecycle, VC-binding, credential and trust-store failures. |
+| `AnchorProofRoots` | Any-of set of validated Ed25519 `did:key` AnchorProof signer roots, read from the Host's signed `host-trust-roots` document. No source id or threshold; empty roots fail closed. |
+| `AnchorVerifier` | Two-stage verifier over the supplied `AnchorProofRoots`: default registry has AnchorProof v1 plus EmailBinding v2, DomainControl v1 and HostIdentityAnchor v1 claim verifiers; `IssuedVc` is explicit opt-in. |
+| `AnchorVerificationError` | Lifecycle and VC-binding error enum: anchor-id mismatch, revoked, expired, type/issuer mismatch, missing anchor id, payload hash mismatch and credential hashing. Proof failures are `AnchorProofError` and claim failures are `AnchorClaimError`. |
 | `ProfileRegistry` | Static owner-approved core profile catalog. `ProfileRegistry::CORE.profiles()`, `lookup(profile)`, `for_kind(kind)`, `matches(profile, kind)`. Only profiles with implemented host-aware wire forms are registered. |
 | `PLANNED_CORE_PROFILES` | Currently empty; future frozen metadata for a core profile not yet implemented would reserve the exact ID/version and policy without acceptance by `ProfileRegistry::CORE`. |
 | `CredentialProfile` | Registered profile descriptor: exact `profile` string, `kind`, `credential_kind`, `format`, `subject`, `issuer_authority`, `subject_host`. |
@@ -434,7 +415,7 @@ compatibility shims for the following surfaces:
 | `HostLicenseGrant` / grant helpers | Transferable `credential.host-license-grant/v1` carrier (claims + platform authority proof, not a verifier-accepted credential). `author_host_license_grant` signs the platform side; `complete_host_license_grant` verifies the grant and adds the licensed Host proof. Python/Node expose the same grant author/complete functions and proof-only HostLicense verification. |
 | `EmailBindingVC` profile helpers | `attach_email_binding_vc_host_proof`, `verify_email_binding_vc_host_evidence`, `EmailBindingVcError`: W3C EmailBindingVC host evidence and separate `host_proof`; the generic VC verifier enforces it. |
 | `AnchorHostEvidenceClaims` | Immutable issuer-Host-signed Anchor claims: `anchor_type`, `issuer_did`, `payload_hash`, `subject`, `subject_host`, `service_id`, `delegated_by_did`, `public_payload`, `issuer_host`; `signing_input(profile)` uses `AnchorHostEvidence-v1`. |
-| `verify_hosted_anchor_claim` / `HostedAnchorClaimError` | Verifies the three host-grounded Anchor profiles: exact profile registration, subjectHost rules, Host proof, record subject and type-level claim. G8, issuer authority and currentness remain caller steps. |
+| `HostedAnchorClaimError` | Error type for the internal host-grounded claim helpers: exact profile registration, subjectHost rules, Host proof, record subject and type-level claim. Current acceptance goes through `AnchorVerifier`; issuer authority and currentness remain caller steps. |
 | `ProviderCredentialError` | Stable error enum for Provider-format credential shape, proof and signing failures. |
 | `ActorContext` | Action context: `principal: PrincipalRef`, optional `role: RoleRef`, `host: HostRef`, optional `principal_host_binding: PrincipalHostBindingRef`; shape validation plus the `verify` helper with supplied authority/role callbacks. |
 | `PrincipalRef` | Stable Principal reference: `kind`, `id`; Host principals use `host`, HostedPrincipals use address/service/participant or an authority-defined kind. |
@@ -460,7 +441,7 @@ compatibility shims for the following surfaces:
 | KeyVault access | `InvalidPassword`, `InvalidKeyFormat`, `DecryptionFailed`, `KeystoreLocked` |
 | VC / DID | `VcNotFound`, `UnsupportedDidMethod`, `DidResolutionFailed`, `VcVerificationFailed` |
 | Selective disclosure | `DisclosureHashMismatch`, `DisclosureDuplicate`, `DisclosureAmbiguous`, `DisclosureMissing`, `SdAlgUnsupported` |
-| Anchor evidence | `AnchorVerificationError` (`UnsupportedVersion`, `NonceMismatch`, `SignerMismatch`, `UntrustedSigner`, `InvalidProof`, `InvalidAnchorJson`, `AnchorIdMismatch`, `AnchorRevoked`, `AnchorExpired`, `AnchorTypeMismatch`, `IssuerMismatch`, `CredentialAnchorMissing`, `PayloadHashMismatch`, `InvalidTrustAnchor`, `NoTrustedSigner`, `InvalidCredential`) |
+| Anchor evidence | `AnchorProofError` (proof stage), `AnchorClaimError` (claim stage), `AnchorVerificationError` (`AnchorIdMismatch`, `AnchorRevoked`, `AnchorExpired`, `AnchorTypeMismatch`, `IssuerMismatch`, `CredentialAnchorMissing`, `PayloadHashMismatch`, `InvalidCredential`) |
 | Input / availability | `BackendUnavailable`, `InvalidArgument`, `Unsupported`, `ConfigError` |
 | Self Identity | `SelfIdentityNotFound`, `SelfIdentityRevoked`, `SelfIdentityBindingUnavailable`, `SelfIdentityBindingInvalid`, `SelfIdentityStateConflict` |
 
@@ -1487,28 +1468,12 @@ applies the explicit anchor verification in §6.3 separately to the verified res
 
 ### 6.3 Anchor evidence verification
 
-The anchor verification layer is pure and host-fed. It is exported from `did_sdk` and
-`did_sdk::anchor`.
-
-**`verify_attested_anchor`.** Given an `AttestedAnchor`, the expected anchor id, the expected
-nonce and an explicitly selected attestation signer, it:
-
-1. requires proof version 1;
-2. requires the proof nonce to equal the expected nonce;
-3. requires the proof signer to equal the selected `did:key`;
-4. parses `anchor_json` as `AnchorRecord`;
-5. requires the record's `anchor_id` to equal the expected anchor id;
-6. verifies the Ed25519 signature over:
-
-   ```text
-   AnchorProof-v1\n{nonce}\n{attested_at}\n{anchor_json}
-   ```
-
-   where `{anchor_json}` is the exact signed JSON text.
-
-The signed JSON is not re-serialized before verification. Malformed JSON, unsupported version,
-nonce/signer/anchor-id mismatch, invalid trust anchor and signature failure return
-`AnchorVerificationError`; the function performs no I/O.
+The anchor verification layer is pure and host-fed. `AnchorVerifier` runs one fixed order:
+proof → lifecycle → claim. The proof stage selects an `AnchorProofVerifier` by proof version; the
+default registry contains only `AnchorProofV1Verifier`, which checks version, nonce, signer
+membership in `AnchorProofRoots`, the exact signed `anchor_json` under
+`AnchorProof-v1\n{nonce}\n{attested_at}\n{anchor_json}`, and the expected anchor id. The signed
+JSON is never re-serialized. Failures are `AnchorProofError`.
 
 **`verify_anchor_active`.** Rejects a revoked anchor and an anchor whose non-zero `valid_until`
 is at or before the supplied `now`; `valid_until == 0` is permanent.
@@ -1517,65 +1482,46 @@ is at or before the supplied `now`; `valid_until == 0` is permanent.
 `anchor_id` equals the anchor id, checks that the anchor issuer equals the VC issuer, recomputes
 `anchor_payload_hash(vc)`, and compares it with the signed anchor payload hash.
 
-**`verify_attested_vc_anchor`.** Composes proof verification, lifecycle check and VC binding for
-an `AttestedAnchor` and VC at a caller-supplied Unix time. It does not verify the VC proof,
-issuer-participant authorization, service authorization or `credentialStatus`.
-
 **Host-grounded core Anchor profiles.** The EmailBinding anchor v2 and DomainControl profiles
 (`anchor.email-binding/v2`, `anchor.domain-control/v1`) carry `profile`, `issuer_host`,
 `issuer_host_proof` and (for the Address profile) `subject_host` in `AnchorRecord`.
 `AnchorHostEvidenceClaims::signing_input(profile)` defines the Host proof input
-(`AnchorHostEvidence-v1`) over the immutable claim evidence. `verify_hosted_anchor_claim`
-verifies the exact registered profile, subjectHost rule, record subject, Host proof and the
-type-level claim. EmailBinding v2 additionally requires
+(`AnchorHostEvidence-v1`) over the immutable claim evidence. Registered claim verifiers check
+the exact registered profile, subjectHost rule, record subject, Host proof and the type-level
+claim. EmailBinding v2 additionally requires
 `record.public_payload == {"did", "keyAgreementPublicKey"}` and includes the key in the
 `EmailBinding-v2` preimage/payload hash; EmailBinding v1 and `KeyEncryption` are not accepted.
 The default `AnchorVerifier` claim registry registers EmailBinding v2, DomainControl v1 and
-HostIdentityAnchor v1. The caller first verifies G8 with `verify_attested_anchor`, then verifies
-issuer authority, Host-key currentness and Address HostBinding currentness. Existing hostless
-legacy records are verified by `verify_anchor_type_claim`; current acceptance must use
-`verify_hosted_anchor_claim` and must not downgrade to the legacy function. For profile-bearing
-records, `verify_anchor_type_claim` also automatically enforces the profile Host evidence and
-fails closed, so the legacy path cannot bypass it.
+HostIdentityAnchor v1; `IssuedVc` is an extension accepted only after explicit
+`IssuedVcClaimVerifier` registration. Unknown proof versions and claim keys fail closed. The
+caller then verifies issuer authority, Host-key currentness and Address HostBinding currentness.
+The former public direct-evidence entry points are removed; their replacements inside the
+registered verifiers are private claim helpers.
 
 Callers must verify VC proof and any issuer/service policy separately. A successful anchor
 verification means only that the host-supplied anchor evidence is authentic and bound to the VC;
 it is not by itself a complete VC acceptance decision.
 
-### 6.4 Trust anchor store
+### 6.4 AnchorProof trust roots
 
-`TrustAnchorStore` provides source-bound, multi-root trust configuration:
+`AnchorProofRoots` is the only AnchorProof trust input: an any-of set of validated Ed25519
+`did:key` signer roots with no source id and no threshold. Insertion and deserialization validate
+each root; an empty or untrusted set fails verification closed.
 
-- the map key is a host-defined `source_id`; the host selects the source from local trusted
-  configuration, never from untrusted evidence;
-- each source may contain multiple Ed25519 `did:key` attestation signers, allowing rotation and
-  multiple accepted signers;
-- signer insertion validates the Ed25519 `did:key` and rejects an empty source id;
-- an unknown source, an empty store and an untrusted signer fail closed;
-- `signers()` exposes the trusted signer set for a source;
-- `verify_attested_anchor` accepts any trusted signer for the selected source;
-- `verify_attested_anchor_with_signer` additionally pins one signer for the selected source,
-  enabling explicit root selection;
-- `verify_attested_vc_anchor` performs proof, lifecycle and VC-binding checks for a source.
+Product clients read the set from the Host's signed `host-trust-roots` document with
+`HostRuntime::trust_roots()` or `HostContext::trust_roots()` (see `Host-Identity-Contract.md`).
+The Host main first-provisions the document from an explicit `TrustRootSource::File(path)` or,
+when no File is specified, the compile-time bundle; after that only the stored document is read
+and `HostRuntime::replace_trust_roots` (Host main only) replaces the whole signed set. HostDID
+rotation does not re-sign it. The compiled bundle is release-engineering input; the public
+fixture root is compiled only for tests or the explicit `development-chain-owner-roots` feature.
+See `ChainOwner-Trust-Bundle.md`.
 
-The low-level store is populated by the trusted host or deployment for tests and service
-adapters. Product clients use the built-in `ChainOwnerTrustDomain` preload API:
-
-- `CHAIN_OWNER_PRODUCTION_TRUST_DOMAIN` (`chain-owner.production`) reads
-  `CHAIN_OWNER_PRODUCTION_ROOT_DIDS`, which release engineering must populate; an empty list
-  fails closed.
-- `CHAIN_OWNER_DEVELOPMENT_TRUST_DOMAIN` (`chain-owner.development`) has no roots unless the
-  public fixture root is compiled under `cfg(test)` or the explicit
-  `development-chain-owner-roots` Cargo feature. Production builds must not enable that feature.
-- `built_in_chain_owner_trust_domain(source_id)` resolves only compiled built-in domains; there is
-  no arbitrary root constructor on the preloaded path.
-- `PreloadedChainOwnerTrust` verifies G8 Anchor/VC-anchor/currentness proofs against the compiled
-  roots with any-of semantics. See `ChainOwner-Trust-Bundle.md`.
-
-A source is a host-defined trust-domain label; the store does not discover it from network
-responses. The current profile verifies the G8/`AnchorProof-v1` attestation scheme;
-different trust proof schemes (for example future distributed-ledger proofs) require a separate
-verifier behind the same anchor-record/VC-binding boundary.
+Host currentness uses the same `AnchorProofRoots` set, without a source id; its signer check
+fails with `HostCurrentnessError::UntrustedSigner { signer }`. The removed source-bound trust
+store and built-in trust-domain APIs have no replacement: there is no runtime string root or
+source selector. Different proof schemes (for example future distributed-ledger proofs) require
+a separate `AnchorProofVerifier` behind the same anchor-record/VC-binding boundary.
 
 ### 6.5 Host context and HostBinding issuance
 
@@ -1622,8 +1568,8 @@ profiles. It currently registers all ten core profiles:
 
 Profiles are registered by exact on-wire profile/version string. `lookup`, `for_kind` and
 `matches` reject unregistered, wrong-version and wrong-kind profile strings. HostKeyBinding,
-PrincipalHostBinding, HostIdentityAnchor, ServiceIdentityBinding, EmailBindingVC and
-`verify_hosted_anchor_claim` now check their profile through this registry. The IDs/versions and
+PrincipalHostBinding, HostIdentityAnchor, ServiceIdentityBinding, EmailBindingVC and the
+registered `AnchorVerifier` claim verifiers check their profile through this registry. The IDs/versions and
 metadata of all ten core
 profiles are frozen in
 `Credential-Profile-Wire-Contract.md`; all ten core profiles are registered and all extension
@@ -1875,9 +1821,10 @@ exposed by either binding:
   `set_credential_status_resolver` and `check_credential_status`. Bindings expose self-asserted,
   selective and verification APIs, but host-profile issuance and host status resolution are
   Rust-only.
-- prebuilt production trust domains and issuer/authority policy. Bindings expose stateless
-  signer-pinned verification helpers and a caller-configured `TrustAnchorStore` (multiple signers
-  per source, any-of verification); no production roots are built into the bindings.
+- AnchorProof/claim verification, trust roots and issuer/authority policy. The bindings expose
+  explicit lifecycle and VC-binding helpers (`verifyAnchorActive` /
+  `verify_vc_anchor_binding`) but not `AnchorVerifier` or Host trust roots; these remain
+  Rust-only and no production roots are built into the bindings.
 - host `CredentialStore` injection. Bindings use the built-in local file credential store; only
   the Rust API exposes store injection.
 
@@ -1926,27 +1873,15 @@ verification is exposed through `HostRuntime.verifyActorContext` /
 `DidSdk.principalHostBindingHash` / `principal_host_binding_hash` returns the immutable binding
 hash used by the ActorContext reference.
 
-Anchor verification is available as signer-pinned helpers:
+Anchor lifecycle and VC-binding helpers remain available in the bindings:
 
-- Node `DidSdk.verifyAttestedAnchor`, `verifyAnchorActive`, `verifyVcAnchorBinding`,
-  `verifyAttestedVcAnchor`, `verifyHostedAnchorClaim`;
-- Python `DidSdk.verify_attested_anchor`, `verify_anchor_active`, `verify_vc_anchor_binding`,
-  `verify_attested_vc_anchor`, `verify_hosted_anchor_claim`.
+- Node `DidSdk.verifyAnchorActive`, `verifyVcAnchorBinding`;
+- Python `DidSdk.verify_anchor_active`, `verify_vc_anchor_binding`.
 
-They accept anchor/attestation/VC JSON and, for `verifyHostedAnchorClaim`, a context object:
-`{"kind":"EmailBinding","did":"...","email":"...","key_agreement_public_key":"..."}`
-(`keyAgreementPublicKey` is also accepted as the key field name) or
-`{"kind":"DomainControl","domain":"...","txt_records":[...]}`. Verification failure throws
-`InvalidArgument` (Node error code `InvalidArgument`; Python `InvalidArgumentError`). These helpers
-do not manage trust roots, issuer authority/currentness or lifecycle receipts on behalf of the
-caller; the caller supplies the expected signer and checks currentness.
-
-Both bindings also expose `TrustAnchorStore` (`new TrustAnchorStore()` /
-`TrustAnchorStore()`): `insertSigner`/`insert_signer`, `removeSigner`/`remove_signer`,
-`signers`, `verifyAttestedAnchor`/`verify_attested_anchor`,
-`verifyAttestedAnchorWithSigner`/`verify_attested_anchor_with_signer` and
-`verifyAttestedVcAnchor`/`verify_attested_vc_anchor`. Sources and signers are caller-configured;
-the bindings build in no production roots and still do not perform issuer/lifecycle policy.
+They accept anchor/VC JSON and throw `InvalidArgument` on failure (Node error code
+`InvalidArgument`; Python `InvalidArgumentError`). These helpers do not verify AnchorProofs,
+manage trust roots or check issuer authority/currentness; `AnchorVerifier` and Host trust roots
+remain Rust-only.
 
 ServiceIdentityBinding provider credentials are verifiable through Node
 `DidSdk.verifyServiceIdentityBinding` / `isServiceIdentityBindingActive` and Python
@@ -2054,8 +1989,8 @@ local FileCredentialStore are supported single-host local-file components under 
 | Entropy | CSPRNG failure is an error; VC IDs, salts, nonces, passwords and keys never fall back to predictable values. |
 | No hidden network | Built-in DID resolution, VC verification and VP verification perform no network or chain access. |
 | No chain client | The SDK fetches no anchors, submits no extrinsics, hosts no endpoint and provides no chain or network service; it may verify host-supplied anchor evidence. Key namespaces are host-selected. |
-| Anchor evidence | An `AttestedAnchor` is accepted only after proof, nonce, signer, anchor-id and anchored-JSON verification; lifecycle and VC binding are separate explicit checks; no network fetch or implicit execution is involved. |
-| Anchor trust roots | Production clients use the compiled built-in chain-owner trust domains; production roots are release-injected, test roots require `cfg(test)`/the explicit development feature, and neither the proof nor a network response can select its own trusted root. The low-level source-bound `TrustAnchorStore` remains for tests/service adapters. |
+| Anchor evidence | A host-supplied `AnchorEvidence` is accepted only after `AnchorVerifier`'s fixed proof → lifecycle → claim sequence against the supplied roots; unknown versions/claims fail closed; no network fetch or implicit execution is involved. |
+| Anchor trust roots | `AnchorProofRoots` is the any-of `did:key` set read from the Host's signed `host-trust-roots` document; empty or invalid roots fail closed, and neither proof data nor a network response can select roots. The compiled bundle is first-provisioning input only; production roots are release-injected, test roots require `cfg(test)` or the explicit development feature. |
 | VC confidentiality | VC and disclosures are held in the same `DVCS` encryption envelope. |
 | SD proof binding | `vp_sd_v1` covers the holder, challenge, domain, disclosures hash and every VC hash. |
 | Delegation binding | `DelegationAuthorization-v1` covers `vc_hash`, `delegate_did`, `delegate_operator` and `timestamp`. |

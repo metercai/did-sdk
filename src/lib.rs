@@ -17,7 +17,6 @@ pub mod provider;
 pub mod sd;
 pub mod server_request;
 pub mod store;
-pub mod trust;
 pub mod types;
 
 mod core;
@@ -35,13 +34,12 @@ use crate::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault};
 
 pub use anchor::{
     AnchorProfileClass, AnchorProof, AnchorRecord, AnchorSubject, AnchorType,
-    AnchorVerificationError, AttestedAnchor, TrustAnchorStore, verify_anchor_active,
-    verify_attested_anchor, verify_attested_vc_anchor, verify_vc_anchor_binding,
+    AnchorVerificationError, AttestedAnchor, verify_anchor_active, verify_vc_anchor_binding,
 };
 pub use anchor_claim::{AnchorClaimContext, AnchorClaimError, decode_key_agreement_public_key};
 pub use anchor_host::{
     ANCHOR_DOMAIN_CONTROL_ISSUE_PURPOSE, ANCHOR_EMAIL_BINDING_ISSUE_PURPOSE,
-    AnchorHostEvidenceClaims, HostedAnchorClaimError, verify_hosted_anchor_claim,
+    AnchorHostEvidenceClaims, HostedAnchorClaimError,
 };
 pub use anchor_verifier::{
     ANCHOR_PROOF_V1_DOMAIN, ANCHOR_PROOF_V1_VERSION, AnchorClaim, AnchorClaimKey,
@@ -98,11 +96,6 @@ pub use server_request::{
 pub use store::{
     DidStore, DocumentKey, DocumentKind, DocumentMeta, DocumentStore, FileDocumentStore,
     StoreConfig, StoreScope, StoredDocument,
-};
-pub use trust::{
-    CHAIN_OWNER_BUILT_IN_TRUST_DOMAINS, CHAIN_OWNER_DEVELOPMENT_TRUST_DOMAIN,
-    CHAIN_OWNER_PRODUCTION_ROOT_DIDS, CHAIN_OWNER_PRODUCTION_TRUST_DOMAIN, ChainOwnerTrustDomain,
-    PreloadedChainOwnerTrust, built_in_chain_owner_trust_domain,
 };
 pub use types::*;
 pub use vc::{

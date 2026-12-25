@@ -361,7 +361,9 @@ mod tests {
 
     use super::*;
     use crate::anchor::{AnchorRecord, AnchorSubject, AnchorType};
-    use crate::anchor_claim::{AnchorClaimContext, AnchorClaimError, verify_anchor_type_claim};
+    use crate::anchor_claim::{
+        AnchorClaimContext, AnchorClaimError, verify_anchor_type_claim_only,
+    };
     use crate::host::identity::{HOST_ROOT_SCHEME, derive_host_id, host_did_from_seed};
     use crate::host::key_binding::{
         HOST_KEY_BINDING_PROFILE, sign_current_generation, sign_rotation,
@@ -673,7 +675,7 @@ mod tests {
     fn host_identity_anchor_claim_routes_through_anchor_claim() {
         let (anchor, _, _) = initial_anchor(&[0x31; 32], &[0x32; 32], [0x42; 32], [0x41; 32]);
         let record = anchor_record(&anchor);
-        verify_anchor_type_claim(
+        verify_anchor_type_claim_only(
             &record,
             &AnchorClaimContext::HostIdentityAnchor {
                 previous_anchor_id: None,
@@ -685,7 +687,7 @@ mod tests {
         let mut missing_payload = record.clone();
         missing_payload.public_payload = None;
         assert!(matches!(
-            verify_anchor_type_claim(
+            verify_anchor_type_claim_only(
                 &missing_payload,
                 &AnchorClaimContext::HostIdentityAnchor {
                     previous_anchor_id: None,
@@ -698,7 +700,7 @@ mod tests {
         let mut wrong_issuer = record.clone();
         wrong_issuer.issuer_did = "did:key:wrong".into();
         assert!(matches!(
-            verify_anchor_type_claim(
+            verify_anchor_type_claim_only(
                 &wrong_issuer,
                 &AnchorClaimContext::HostIdentityAnchor {
                     previous_anchor_id: None,
@@ -711,7 +713,7 @@ mod tests {
         let mut wrong_subject = record.clone();
         wrong_subject.subject = Some(AnchorSubject::Host("host_wrong".into()));
         assert!(matches!(
-            verify_anchor_type_claim(
+            verify_anchor_type_claim_only(
                 &wrong_subject,
                 &AnchorClaimContext::HostIdentityAnchor {
                     previous_anchor_id: None,
@@ -724,7 +726,7 @@ mod tests {
         let mut wrong_hash = record;
         wrong_hash.payload_hash = format!("blake2b:{}", "0".repeat(64));
         assert!(matches!(
-            verify_anchor_type_claim(
+            verify_anchor_type_claim_only(
                 &wrong_hash,
                 &AnchorClaimContext::HostIdentityAnchor {
                     previous_anchor_id: None,
@@ -761,7 +763,7 @@ mod tests {
         let record = anchor_record(&update);
 
         assert!(matches!(
-            verify_anchor_type_claim(
+            verify_anchor_type_claim_only(
                 &record,
                 &AnchorClaimContext::HostIdentityAnchor {
                     previous_anchor_id: None,
@@ -770,7 +772,7 @@ mod tests {
             ),
             Err(AnchorClaimError::InvalidHostIdentityAnchor(_))
         ));
-        verify_anchor_type_claim(
+        verify_anchor_type_claim_only(
             &record,
             &AnchorClaimContext::HostIdentityAnchor {
                 previous_anchor_id: Some("anchor-1"),
@@ -779,7 +781,7 @@ mod tests {
         )
         .expect("valid HostIdentityAnchor update claim");
         assert!(matches!(
-            verify_anchor_type_claim(
+            verify_anchor_type_claim_only(
                 &record,
                 &AnchorClaimContext::HostIdentityAnchor {
                     previous_anchor_id: Some("anchor-other"),

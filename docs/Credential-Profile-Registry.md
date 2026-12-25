@@ -56,11 +56,9 @@ not imply implementation; only registry entries are accepted.
 `HostIdentityAnchorClaim::validate_shape` path, and the ServiceIdentityBinding proof verifier
 resolve the expected profile through `ProfileRegistry::CORE.matches` instead of an independent
 string comparison. The generic `verify_vc` path also enforces the EmailBindingVC profile's Host
-evidence, and rejects the old hostless EmailBindingVC shape. `verify_hosted_anchor_claim` resolves
-the three host-grounded Anchor profiles through the registry; legacy `verify_anchor_type_claim`
-remains for historical hostless records. Because
-`anchor_claim::verify_anchor_type_claim` reaches
-`HostIdentityAnchor` claim validation, the HostIdentityAnchor generic route now depends on the
+evidence, and rejects the old hostless EmailBindingVC shape. The registered `AnchorVerifier`
+claim verifiers resolve the three host-grounded Anchor profiles through the registry. Because
+the HostIdentityAnchor claim route reaches the same registry validation, it depends on the
 registry registration as well. `AuthorityDelegation::validate_shape` resolves the v2 profile
 through the registry; its B-upgrade participant/HostBinding currentness is supplied through
 `AuthorityDelegationVerificationContext`. `HostLicense::validate_shape` resolves the
@@ -77,8 +75,9 @@ fail with the existing unsupported-profile errors.
   active PrincipalHostBinding and mode currentness inputs.
 - Adopt HostLicense v1 + its SIB/AD issuer chain in Advanced; the did-sdk profile is implemented
   but issuance/consumption integration is still pending.
-- Chain-owner/Gateway must adopt the new `AnchorRecord` host fields and call
-  `verify_hosted_anchor_claim` before they can produce/consume current host-grounded Anchors.
+- Chain-owner/Gateway callers must supply the new `AnchorRecord` host fields and use
+  `AnchorVerifier` with the Host's signed `AnchorProofRoots` to produce/consume current
+  host-grounded Anchors.
 - Define the explicit extension-profile registration/acceptance path.
 - General Credential/Anchor/VC/Profile/Proof envelope and issuer/verifier dispatch; the current
   registry is a core-profile catalog plus kind/membership check, not a generic credential engine.

@@ -49,8 +49,9 @@ fn to_pyerr(error: CoreError) -> PyErr {
         CoreError::ConfirmationUnavailable => {
             ConfirmationUnavailableError::new_err("ConfirmationUnavailable")
         }
-        CoreError::KeyNotFound(message)
-        | CoreError::VcNotFound(message) => NotFoundError::new_err(message),
+        CoreError::KeyNotFound(message) | CoreError::VcNotFound(message) => {
+            NotFoundError::new_err(message)
+        }
         CoreError::InvalidArgument(message)
         | CoreError::UnsupportedDidMethod(message)
         | CoreError::DidResolutionFailed(message) => InvalidArgumentError::new_err(message),
@@ -84,44 +85,6 @@ fn invalid_argument(error: impl std::fmt::Display) -> PyErr {
 
 fn parse_py_object<T: DeserializeOwned>(value: &Bound<'_, PyAny>) -> PyResult<T> {
     from_py_object(value).map_err(|error| InvalidArgumentError::new_err(error.to_string()))
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(tag = "kind", deny_unknown_fields)]
-enum AnchorClaimContextInput {
-    EmailBinding {
-        did: String,
-        email: String,
-        #[serde(alias = "keyAgreementPublicKey")]
-        key_agreement_public_key: String,
-    },
-    DomainControl {
-        domain: String,
-        txt_records: Vec<String>,
-    },
-}
-
-impl AnchorClaimContextInput {
-    fn as_claim_context(&self) -> did_sdk::anchor_claim::AnchorClaimContext<'_> {
-        match self {
-            Self::EmailBinding {
-                did,
-                email,
-                key_agreement_public_key,
-            } => did_sdk::anchor_claim::AnchorClaimContext::EmailBinding {
-                did,
-                email,
-                key_agreement_public_key,
-            },
-            Self::DomainControl {
-                domain,
-                txt_records,
-            } => did_sdk::anchor_claim::AnchorClaimContext::DomainControl {
-                domain,
-                txt_records,
-            },
-        }
-    }
 }
 
 fn bytes(py: Python<'_>, data: Vec<u8>) -> Py<PyBytes> {
@@ -883,25 +846,6 @@ impl DidSdk {
     }
 
     #[staticmethod]
-    fn verify_attested_anchor(
-        py: Python<'_>,
-        attested: &Bound<'_, PyAny>,
-        expected_anchor_id: &str,
-        expected_nonce: &str,
-        expected_signer: &str,
-    ) -> PyResult<Py<PyAny>> {
-        let attested: did_sdk::AttestedAnchor = parse_py_object(attested)?;
-        let record = did_sdk::verify_attested_anchor(
-            &attested,
-            expected_anchor_id,
-            expected_nonce,
-            expected_signer,
-        )
-        .map_err(invalid_argument)?;
-        to_py_object(py, &record)
-    }
-
-    #[staticmethod]
     fn verify_anchor_active(anchor: &Bound<'_, PyAny>, now: u64) -> PyResult<()> {
         let anchor: did_sdk::AnchorRecord = parse_py_object(anchor)?;
         did_sdk::verify_anchor_active(&anchor, now).map_err(invalid_argument)
@@ -912,39 +856,6 @@ impl DidSdk {
         let vc: VerifiableCredential = parse_py_object(vc)?;
         let anchor: did_sdk::AnchorRecord = parse_py_object(anchor)?;
         did_sdk::verify_vc_anchor_binding(&vc, &anchor).map_err(invalid_argument)
-    }
-
-    #[staticmethod]
-    fn verify_attested_vc_anchor(
-        py: Python<'_>,
-        attested: &Bound<'_, PyAny>,
-        vc: &Bound<'_, PyAny>,
-        expected_nonce: &str,
-        expected_signer: &str,
-        now: u64,
-    ) -> PyResult<Py<PyAny>> {
-        let attested: did_sdk::AttestedAnchor = parse_py_object(attested)?;
-        let vc: VerifiableCredential = parse_py_object(vc)?;
-        let record = did_sdk::verify_attested_vc_anchor(
-            &attested,
-            &vc,
-            expected_nonce,
-            expected_signer,
-            now,
-        )
-        .map_err(invalid_argument)?;
-        to_py_object(py, &record)
-    }
-
-    #[staticmethod]
-    fn verify_hosted_anchor_claim(
-        anchor: &Bound<'_, PyAny>,
-        context: &Bound<'_, PyAny>,
-    ) -> PyResult<()> {
-        let anchor: did_sdk::AnchorRecord = parse_py_object(anchor)?;
-        let context: AnchorClaimContextInput = parse_py_object(context)?;
-        did_sdk::verify_hosted_anchor_claim(&anchor, &context.as_claim_context())
-            .map_err(invalid_argument)
     }
 
     #[staticmethod]
@@ -1170,7 +1081,6 @@ impl DidSdk {
 fn _did_sdk(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<DidSdk>()?;
     module.add_class::<HostRuntime>()?;
-    module.add_class::<TrustAnchorStore>()?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     module.add("DidSdkError", py.get_type::<DidSdkError>())?;
     module.add("UserRejectedError", py.get_type::<UserRejectedError>())?;
@@ -1700,101 +1610,5 @@ impl HostRuntime {
             .sign_host_identity_anchor_update(previous_anchor_id)
             .map_err(invalid_argument)?;
         to_py_object(py, &anchor)
-    }
-}
-
-/// Caller-configured source-bound set of trusted G8 attestation signers.
-#[pyclass]
-pub struct TrustAnchorStore {
-    inner: did_sdk::TrustAnchorStore,
-}
-
-#[pymethods]
-impl TrustAnchorStore {
-    /// Create an empty store. No production roots are built in.
-    #[new]
-    fn new() -> Self {
-        Self {
-            inner: did_sdk::TrustAnchorStore::new(),
-        }
-    }
-
-    /// Add a trusted Ed25519 did:key signer for a source.
-    fn insert_signer(&mut self, source_id: &str, signer_did: &str) -> PyResult<()> {
-        self.inner
-            .insert_signer(source_id, signer_did)
-            .map_err(invalid_argument)
-    }
-
-    /// Remove a trusted signer for a source.
-    fn remove_signer(&mut self, source_id: &str, signer_did: &str) -> bool {
-        self.inner.remove_signer(source_id, signer_did)
-    }
-
-    /// Current trusted signer DIDs for a source.
-    fn signers(&self, source_id: &str) -> Option<Vec<String>> {
-        self.inner
-            .signers(source_id)
-            .map(|signers| signers.iter().cloned().collect())
-    }
-
-    /// Verify an attested anchor by trying every trusted signer of the source.
-    fn verify_attested_anchor(
-        &self,
-        py: Python<'_>,
-        source_id: &str,
-        attested: &Bound<'_, PyAny>,
-        expected_anchor_id: &str,
-        expected_nonce: &str,
-    ) -> PyResult<Py<PyAny>> {
-        let attested: did_sdk::AttestedAnchor = parse_py_object(attested)?;
-        let record = self
-            .inner
-            .verify_attested_anchor(source_id, &attested, expected_anchor_id, expected_nonce)
-            .map_err(invalid_argument)?;
-        to_py_object(py, &record)
-    }
-
-    /// Verify an attested anchor against one explicit trusted signer of the source.
-    fn verify_attested_anchor_with_signer(
-        &self,
-        py: Python<'_>,
-        source_id: &str,
-        expected_signer: &str,
-        attested: &Bound<'_, PyAny>,
-        expected_anchor_id: &str,
-        expected_nonce: &str,
-    ) -> PyResult<Py<PyAny>> {
-        let attested: did_sdk::AttestedAnchor = parse_py_object(attested)?;
-        let record = self
-            .inner
-            .verify_attested_anchor_with_signer(
-                source_id,
-                expected_signer,
-                &attested,
-                expected_anchor_id,
-                expected_nonce,
-            )
-            .map_err(invalid_argument)?;
-        to_py_object(py, &record)
-    }
-
-    /// Verify an attested VC-bound anchor by trying every trusted signer of the source.
-    fn verify_attested_vc_anchor(
-        &self,
-        py: Python<'_>,
-        source_id: &str,
-        attested: &Bound<'_, PyAny>,
-        vc: &Bound<'_, PyAny>,
-        expected_nonce: &str,
-        now: u64,
-    ) -> PyResult<Py<PyAny>> {
-        let attested: did_sdk::AttestedAnchor = parse_py_object(attested)?;
-        let vc: VerifiableCredential = parse_py_object(vc)?;
-        let record = self
-            .inner
-            .verify_attested_vc_anchor(source_id, &attested, &vc, expected_nonce, now)
-            .map_err(invalid_argument)?;
-        to_py_object(py, &record)
     }
 }

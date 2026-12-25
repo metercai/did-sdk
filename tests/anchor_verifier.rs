@@ -421,7 +421,7 @@ fn revoked_and_expired_anchors_fail_after_the_proof_check() {
 
     // Lifecycle also runs before claim lookup: an unknown claim key does not hide revocation.
     let default_verifier = AnchorVerifier::new(roots(&SIGNER_SEED));
-    let unknown_claim = plain_record(AnchorType::DidDocument, None);
+    let unknown_claim = plain_record(AnchorType::EmailBinding, Some("anchor.email-binding/v1"));
     let mut revoked_unknown = unknown_claim.clone();
     revoked_unknown.revoked = true;
     let revoked_unknown_evidence = evidence(&revoked_unknown, &SIGNER_SEED);
@@ -640,13 +640,14 @@ fn default_registry_rejects_unknown_legacy_key_encryption_and_removed_claims() {
             AnchorType::EmailBinding,
             Some("anchor.email-binding/v1".to_string()),
         ),
+        (AnchorType::EmailBinding, None),
+        (AnchorType::DomainControl, None),
+        (
+            AnchorType::DomainControl,
+            Some("anchor.domain-control/v1 ".to_string()),
+        ),
+        (AnchorType::HostIdentityAnchor, None),
         (AnchorType::IssuedVc, None),
-        (AnchorType::DidDocument, None),
-        (AnchorType::Warrant, None),
-        (AnchorType::Delegation, None),
-        (AnchorType::OrgMembership, None),
-        (AnchorType::GatewayAccess, None),
-        (AnchorType::Custom("Any".into()), None),
     ];
 
     for (anchor_type, profile) in cases {
