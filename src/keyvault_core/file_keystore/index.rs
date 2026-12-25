@@ -243,7 +243,6 @@ pub(crate) fn validate_local_id(
         }
         KeyNamespace::ParticipantDid
         | KeyNamespace::ClientDid
-        | KeyNamespace::HostDid
         | KeyNamespace::ServiceDid
         | KeyNamespace::IssuerDid
         | KeyNamespace::Attestation => {
@@ -299,7 +298,6 @@ fn key_files_exist(index_path: &Path) -> Result<bool, KeyVaultError> {
         KeyNamespace::ChainAccount,
         KeyNamespace::ParticipantDid,
         KeyNamespace::ClientDid,
-        KeyNamespace::HostDid,
         KeyNamespace::ServiceDid,
         KeyNamespace::IssuerDid,
         KeyNamespace::Attestation,
