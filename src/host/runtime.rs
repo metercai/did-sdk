@@ -1040,6 +1040,56 @@ pub async fn host_trust_roots(
     trust_roots::load_verified(store.documents(), &state.host_id, &state.host_key_bindings).await
 }
 
+/// A read-only snapshot of the current Host identity for a Host home and Host scope store.
+///
+/// This is safe while another process owns the Host main lock: it validates the Host state and
+/// HostKeyBinding chain without opening the home or mutating state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostStateIdentity {
+    /// Stable HostID.
+    pub host_id: String,
+    /// Current HostDID in `did:key:` form.
+    pub host_did: String,
+    /// Canonical Host home.
+    pub host_home: String,
+    /// Current HostKeyBinding generation.
+    pub generation: u64,
+    /// Current HostKeyBinding hash.
+    pub host_key_binding_hash: String,
+}
+
+/// Read and validate the current Host identity without acquiring the Host main lock.
+pub async fn host_current_identity(
+    host_home: impl AsRef<Path>,
+    store: &DidStore,
+) -> Result<HostStateIdentity, DidSdkError> {
+    let canonical_home = canonicalize_host_home(host_home.as_ref())?;
+    validate_host_store_scope(&canonical_home, store)?;
+    let state = load_host_state(store.documents()).await?.ok_or_else(|| {
+        DidSdkError::HostStateInvalid(
+            "Host state is missing; Host initialization requires explicit bootstrap".into(),
+        )
+    })?;
+    validate_host_state_shape(&state)?;
+    verify_chain(&state.host_key_bindings)?;
+    let current = state
+        .host_key_bindings
+        .last()
+        .ok_or_else(|| DidSdkError::HostStateInvalid("Host state has no HostKeyBinding".into()))?;
+    if current.host_id != state.host_id {
+        return Err(DidSdkError::HostStateInvalid(
+            "Host state host_id does not match current HostKeyBinding".into(),
+        ));
+    }
+    Ok(HostStateIdentity {
+        host_id: state.host_id,
+        host_did: current.host_did.clone(),
+        host_home: canonical_home.to_string_lossy().into_owned(),
+        generation: current.generation,
+        host_key_binding_hash: current.binding_hash(),
+    })
+}
+
 fn validate_host_store_scope(host_home: &Path, store: &DidStore) -> Result<(), DidSdkError> {
     let expected = StoreScope::for_host_home(host_home)?;
     match store.scope() {

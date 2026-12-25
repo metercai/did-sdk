@@ -46,7 +46,7 @@ pub use proof::{HOST_EXECUTION_PROOF_PROFILE, HostExecutionProof};
 pub use reference::HostRef;
 pub use runtime::{
     HOST_STATE_DOCUMENT_ID, HOST_STATE_DOCUMENT_KIND, HostChildSession, HostRuntime,
-    host_initialized, host_trust_roots,
+    HostStateIdentity, host_current_identity, host_initialized, host_trust_roots,
 };
 pub use trust_roots::{
     HOST_TRUST_ROOTS_DOCUMENT_ID, HOST_TRUST_ROOTS_DOCUMENT_KIND, HOST_TRUST_ROOTS_SCHEMA,
