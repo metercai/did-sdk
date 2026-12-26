@@ -68,7 +68,7 @@ camelCase 字段（`signerDid`、`payloadSummary`、`messageDigest`、`messageLe
 有效拒绝对应 `UserRejected`，未安装处理器对应 `ConfirmationUnavailable`。回调异常和非法返回值
 不是用户拒绝：Node 报 `SigningFailed`（操作失败关闭且不会终止进程，回调必须同步执行），Python
 抛出通用 `DidSdkError`。
-完整字段与错误规则见[契约](docs/DidSdk-Interface-Contract.md#25-user-request-handler)。
+完整字段与错误规则见[契约](docs/DidSdk-Interface-Contract.md#request-handler)。
 
 ## Rust API 概览
 
@@ -131,4 +131,4 @@ VC 签发与加密存储、选择性披露与 VP 校验。说明见
 ## 文档
 
 - [DidSdk Interface Contract](docs/DidSdk-Interface-Contract.md)
-- [Selective Disclosure Interoperability](docs/DidSdk-Interface-Contract.md#19-selective-disclosure-interoperability)
+- [Selective Disclosure Interoperability](docs/DidSdk-Interface-Contract.md#selective-disclosure)

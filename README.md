@@ -81,7 +81,7 @@ Callbacks return `true`/`false` or `{approved, reason?}`. A valid denial is `Use
 missing handler is `ConfirmationUnavailable`. Callback exceptions and malformed returns are not
 user denials: Node reports `SigningFailed` (the operation fails closed without aborting the
 process, and callbacks must be synchronous), while Python raises the generic `DidSdkError`. See the
-[contract](docs/DidSdk-Interface-Contract.md#25-user-request-handler) for every field and error
+[contract](docs/DidSdk-Interface-Contract.md#request-handler) for every field and error
 rule.
 
 ## Rust API overview
@@ -160,4 +160,4 @@ Each release publishes all three languages for the same four targets:
 ## Documentation
 
 - [DidSdk Interface Contract](docs/DidSdk-Interface-Contract.md)
-- [Selective Disclosure Interoperability](docs/DidSdk-Interface-Contract.md#19-selective-disclosure-interoperability)
+- [Selective Disclosure Interoperability](docs/DidSdk-Interface-Contract.md#selective-disclosure)
