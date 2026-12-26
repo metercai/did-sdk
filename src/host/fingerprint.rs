@@ -854,6 +854,7 @@ fn format_uuid_from_bytes(bytes: &[u8]) -> Result<String, DidSdkError> {
 
 /// Test-only constructor for a container provider with injected host-hardware providers.
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn test_container_provider(
     hardware_providers: Vec<Arc<dyn HostFingerprintProvider>>,
 ) -> Arc<dyn HostFingerprintProvider> {

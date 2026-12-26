@@ -244,6 +244,7 @@ impl HostContext {
     }
 }
 
+#[allow(dead_code)]
 fn validate_line_field(field: &'static str, value: &str) -> Result<(), HostIdentityAnchorError> {
     if value.is_empty() || value.contains(['\r', '\n']) {
         return Err(HostIdentityAnchorError::InvalidField {

@@ -21,7 +21,7 @@ use super::fingerprint::{
 };
 use super::identity::{
     HOST_ROOT_SCHEME, HOST_SEED_LEN, HostKeySeed, HostSeed, derive_host_key_seed,
-    derive_host_root_hash, generate_host_seed, generate_key_nonce, host_id_from_key_seed,
+    derive_host_root_hash, generate_host_seed, host_id_from_key_seed,
 };
 use super::key_binding::{HOST_KEY_BINDING_PROFILE, HostKeyBinding, sign_host_key_binding};
 use super::proof::{HostExecutionProof, sign_host_execution_proof};
@@ -74,6 +74,7 @@ impl HostPaths {
 /// signing capability and a shared session lease; it cannot replace the HostKey or write host state.
 enum HostRuntimeMode {
     Main {
+        #[allow(dead_code)] // kept for the lifetime of the HostSeed-derived signing key
         host_seed: HostSeed,
         _home_lock: FileLock,
     },
@@ -91,6 +92,7 @@ struct HostRuntimeInner {
     host_id: String,
     host_home: PathBuf,
     host_root_hash: [u8; 32],
+    #[allow(dead_code)]
     host_instance_id: Option<String>,
     documents: Option<Arc<dyn DocumentStore>>,
     mode: HostRuntimeMode,
@@ -1183,6 +1185,7 @@ fn now_unix() -> Result<u64, DidSdkError> {
         .map_err(|error| DidSdkError::BackendUnavailable(format!("system clock error: {error}")))
 }
 
+#[allow(dead_code)]
 fn decode_nonce(value: &str) -> Result<[u8; 32], DidSdkError> {
     let bytes = hex::decode(value)
         .map_err(|_| DidSdkError::HostStateInvalid("HostKeyBinding key_nonce is not hex".into()))?;

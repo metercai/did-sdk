@@ -144,6 +144,7 @@ impl StoreScope {
     }
 
     /// The fixed default scope used by a single-client did-sdk store.
+    #[allow(clippy::expect_used)] // the default label is a non-empty constant
     #[must_use]
     pub fn default_client() -> Self {
         Self::for_label(DEFAULT_CLIENT_SCOPE_LABEL)
@@ -587,6 +588,8 @@ impl DocumentStore for FileDocumentStore {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
     use super::*;
     use secrecy::SecretString;
 

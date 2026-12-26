@@ -9,7 +9,7 @@ use thiserror::Error;
 
 use crate::VerifiableCredential;
 use crate::anchor::{AnchorRecord, AnchorSubject, AnchorType};
-use crate::host::{HostIdentityAnchor, HostKeyBinding};
+use crate::host::HostIdentityAnchor;
 
 /// Error returned by type-level Anchor claim construction or verification.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

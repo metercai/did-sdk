@@ -1,5 +1,11 @@
 //! did:peer:1 document persistence through the unified store.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::field_reassign_with_default
+)]
+
 use std::sync::Arc;
 
 use did_sdk::{DidSdk, DidStore, PeerNumalgo, StoreConfig, StoreScope};
