@@ -1,5 +1,7 @@
 # DidSdk Interface Contract
 
+**English** · [简体中文](DidSdk-Interface-Contract.zh-CN.md)
+
 `did-sdk` 0.7.0 (v8) · Normative · 2026-12-26 · the single did-sdk interface contract.
 
 `did-sdk` is a client-side trust engine for DID, VC-wallet, selective-disclosure and Anchor
@@ -560,10 +562,10 @@ One implementation per language exists: Rust, Python and Node. Node's public ent
 `wrapper.js`; the native entry is not a supported public surface. Bindings expose the DID/VC/
 wallet/SD/verification/authorization operations, structured confirmation callbacks and a subset
 of HostRuntime described in §3.2. The following are Rust-only: host key, resolver and credential
-store injection, `AnchorVerifier` and claim registration, host-profile credential issuance,
-`CredentialStatusResolver`, HostKeyAgreement/delivery APIs and HostContext methods not surfaced
-by the HostRuntime bindings. Node errors carry a stable `err.code`; Python exposes named
-`DidSdkError` subclasses. `ConfirmationUnavailable` is distinct from `UserRejected`, and
+store injection, `AnchorVerifier` and claim registration, `issue_service_vc`, host
+issuer/status-resolver injection and credential-status resolution, HostKeyAgreement/delivery APIs
+and HostContext methods not surfaced by the HostRuntime bindings. Node errors carry a stable
+`err.code`; Python exposes named `DidSdkError` subclasses. `ConfirmationUnavailable` is distinct from `UserRejected`, and
 `NotFound`, `InvalidArgument`, `SigningFailed` and disclosure errors retain their named
 semantics across bindings.
 
@@ -590,7 +592,7 @@ The did-sdk contract is one member of the five-document core trust loop. Cross-d
 (Principal, Key, Role, Credential, Anchor, VC and Proof) are defined there; this document is
 authoritative for the did-sdk interface:
 
-- [Trusted-Service-Environment.md](https://github.com/metercai/chain-owner/blob/main/docs/guides/Trusted-Service-Environment.md)
+- [Trusted-Service-Environment.en.md](https://github.com/metercai/chain-owner/blob/main/docs/guides/Trusted-Service-Environment.en.md)
 - [CentralizedChain-Service-Contract.md](https://github.com/metercai/chain-owner/blob/main/docs/CentralizedChain-Service-Contract.md)
 - [ChainOwnerSdk-Interface-Contract.md](https://github.com/metercai/chain-owner/blob/main/docs/ChainOwnerSdk-Interface-Contract.md)
 - [ChainSdk-Interface-Contract.md](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.md)
