@@ -1,9 +1,9 @@
 //! Type-level Anchor claim verification.
 //!
-//! G8 verifies that chain-owner accepted an Anchor JSON record. This module validates the
+//! chain-owner attestation verifies that chain-owner accepted an Anchor JSON record. This module validates the
 //! type-specific claim inside that record (for example that an `EmailBinding` payload hash was
 //! rebuilt from the claimed DID, email and issuer). It is intentionally independent from network
-//! lookup and from the G8 envelope; callers combine both layers.
+//! lookup and from the attestation envelope; callers combine both layers.
 
 use thiserror::Error;
 

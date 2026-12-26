@@ -31,9 +31,9 @@ pub struct HostIdentityAnchorClaim {
     pub initial_authority_host_bindings: Vec<PrincipalHostBinding>,
 }
 
-/// A HostIdentityAnchor body (without the chain-owner G8 envelope).
+/// A HostIdentityAnchor body (without the chain-owner attestation envelope).
 ///
-/// The full AnchorRecord payload and G8 proof are chain-owner-owned. This value is the Host-signed
+/// The full AnchorRecord payload and attestation proof are chain-owner-owned. This value is the Host-signed
 /// claim body that the Anchor registry can embed as its type-specific claim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -113,7 +113,7 @@ pub struct HostIdentityStatusProof {
     pub nonce: String,
     /// Unix seconds at which chain-owner signed the status.
     pub attested_at: u64,
-    /// chain-owner G8 signer DID (`did:key`).
+    /// chain-owner attestation signer DID (`did:key`).
     pub signer: String,
     /// Lowercase/uppercase hex Ed25519 signature over `host_identity_status_v1`.
     pub signature: String,
@@ -172,7 +172,7 @@ pub enum HostCurrentnessError {
     InvalidHostProof(String),
 }
 
-/// Verify the chain-owner G8 currentness proof and signed status fields.
+/// Verify the chain-owner currentness proof and signed status fields.
 ///
 /// This proves the status response is authentic and structurally valid. Active/expiry checks are
 /// performed by [`verify_current_active_host_identity`].

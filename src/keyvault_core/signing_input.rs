@@ -215,7 +215,7 @@ pub fn host_trust_roots_v2(host_id: &str, root_dids: &[String]) -> Vec<u8> {
 
 /// 构造 chain-owner currentness 状态的待签名字节。
 ///
-/// 这是独立的 currentness G8 proof 域，不能使用普通 AnchorAttestation 的签名域。
+/// 这是独立的 currentness proof 域，不能使用普通 AnchorAttestation 的签名域。
 /// `status_json` 必须是 chain-owner 要证明的精确 UTF-8 JSON 文本。
 pub fn host_identity_status_v1(nonce: &str, attested_at: u64, status_json: &str) -> Vec<u8> {
     format!("HostIdentityStatus-v1\n{nonce}\n{attested_at}\n{status_json}").into_bytes()

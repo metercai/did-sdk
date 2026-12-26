@@ -17,7 +17,7 @@ pub enum KeyNamespace {
     ServiceDid,
     /// 服务 anchor issuer 密钥（ed25519）。
     IssuerDid,
-    /// G8 attestation signer 密钥（ed25519）。
+    /// chain-owner attestation signer 密钥（ed25519）。
     Attestation,
     /// Host 根秘密（HostSeed）的 namespace。该 namespace 只能通过 secret API 存取，
     /// 不是签名 key namespace。

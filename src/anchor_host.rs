@@ -2,7 +2,7 @@
 //!
 //! The three Address/Resource Anchor profiles carry a profile ID, an issuer HostRef and a separate
 //! issuer Host execution proof. The proof signs the immutable Anchor claim evidence (including the
-//! type-level payload hash); the chain-owner G8 envelope signs the complete stored Anchor record.
+//! type-level payload hash); the chain-owner attestation envelope signs the complete stored Anchor record.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -106,7 +106,7 @@ impl AnchorHostEvidenceClaims {
     /// Build the immutable signing claims from an Anchor record.
     ///
     /// `anchor_id`, `submitter_id`, lifecycle timestamps and revocation state are chain-owner
-    /// record metadata, not part of this host-signed evidence. The G8 envelope covers them.
+    /// record metadata, not part of this host-signed evidence. The attestation envelope covers them.
     pub fn from_record(record: &AnchorRecord) -> Result<Self, HostedAnchorClaimError> {
         let issuer_host = record
             .issuer_host
@@ -153,7 +153,7 @@ impl AnchorHostEvidenceClaims {
 
 /// Verify the Host evidence of one host-grounded core Anchor record.
 ///
-/// The caller must already verify the chain-owner G8 envelope and lifecycle. This function checks
+/// The caller must already verify the chain-owner attestation envelope and lifecycle. This function checks
 /// the exact profile, immutable evidence, issuer Host proof, profile-specific subject Host rule
 /// and record subject. Issuer authority role/currentness, Host-key currentness and Address
 /// HostBinding currentness remain the caller/profile verifier responsibilities.
@@ -228,7 +228,7 @@ pub(crate) fn verify_host_evidence_only(
 
 /// Verify one host-grounded core Anchor claim (type-level claim plus Host evidence).
 ///
-/// The caller must already verify the chain-owner G8 envelope and lifecycle. Issuer authority
+/// The caller must already verify the chain-owner attestation envelope and lifecycle. Issuer authority
 /// role/currentness, Host-key currentness and Address HostBinding currentness remain the
 /// caller/profile verifier responsibilities. This is the internal claim helper used by the
 /// registered core claim verifiers; it is not a product evidence entry point.
