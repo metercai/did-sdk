@@ -1,6 +1,6 @@
 //! Provider-format credentials (ServiceIdentityBinding, AuthorityDelegation).
 //!
-//! Profiles use the common envelope from `docs/Credential-Profile-Wire-Contract.md`: a profile ID,
+//! Profiles use the common envelope from `docs/DidSdk-Interface-Contract.md`: a profile ID,
 //! typed claims, an authority proof and the issuer Host's execution proof. Both proofs sign the
 //! same canonical claims input.
 

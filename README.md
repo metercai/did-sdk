@@ -160,4 +160,4 @@ Each release publishes all three languages for the same four targets:
 ## Documentation
 
 - [DidSdk Interface Contract](docs/DidSdk-Interface-Contract.md)
-- [Selective Disclosure Interop](docs/selective-disclosure-interop.md)
+- [Selective Disclosure Interoperability](docs/DidSdk-Interface-Contract.md#19-selective-disclosure-interoperability)

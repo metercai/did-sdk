@@ -47,5 +47,5 @@ Related documentation:
 
 - [did-sdk README](../README.md)
 - [DidSdk Interface Contract](../docs/DidSdk-Interface-Contract.md)
-- [Selective Disclosure Interop](../docs/selective-disclosure-interop.md)
+- [Selective Disclosure Interoperability](../docs/DidSdk-Interface-Contract.md#19-selective-disclosure-interoperability)
 - [did-sdk.toml.example](../did-sdk.toml.example)

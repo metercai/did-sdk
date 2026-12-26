@@ -13,7 +13,7 @@
 | Audience | user-facing SDKs, client applications, binding maintainers |
 | Normative | This document is the single source of truth for the DidSdk contract. |
 | Trust model | [Trusted-Service-Environment.md](https://github.com/metercai/chain-owner/blob/main/docs/guides/Trusted-Service-Environment.md) is authoritative for the cross-contract concepts of Principal, Key, Role, Credential, Anchor, VC and Proof. This contract remains authoritative for the did-sdk interface. |
-| Companion contracts | [Selective Disclosure Interoperability Contract](selective-disclosure-interop.md) |
+| Merged sub-contracts | Host identity (§12), Host currentness (§13), HostIdentityAnchor (§14), PrincipalHostBinding (§15), credential profile registry (§16), credential-profile wire (§17), Anchor claim verification (§18), selective-disclosure interoperability (§19) and Chain-owner AnchorProof trust roots (§20). The KeyVaultCore contract is §3; the ActorContext retirement note is §10. |
 
 **v8 current shape (2026-12-26).**
 
@@ -869,10 +869,10 @@ ciphertext | tag(16)
 - writes are atomic and use mode `0600`.
 
 `FileKeystore::new(path, password)` creates the namespace directories, validates the index under a
-shared OS lock, and rejects an empty password with `InvalidPassword`. The index is not cached:
-every key operation reloads it from disk while holding the OS lock, so keys generated or deleted by
-another `FileKeystore` instance become visible on the next operation. Keys are decrypted lazily on
-first use. On load:
+shared OS lock before rejecting an empty password with `InvalidPassword`. The index is revalidated
+against its on-disk metadata before every key operation (a metadata-invalidated cache with
+singleflight reload), so keys generated or deleted by another `FileKeystore` instance become
+visible on the next operation. Keys are decrypted lazily on first use. On load:
 
 1. the index record must exist;
 2. the file header namespace and algorithm must match the index;
@@ -897,9 +897,9 @@ Concurrency and cache semantics:
 
 These guarantees are implemented by the built-in `FileKeystore`. Its supported production boundary
 is a single-host local file store; it is not an HSM or a multi-host/database store. Argon2id,
-file I/O and OS-lock waits are offloaded from async workers, and reads use a
-metadata-invalidated index cache with singleflight reload. The
-`FileKeystore::new` constructor remains synchronous and validates the index at startup.
+file I/O and OS-lock waits are offloaded from async workers. The `FileKeystore::new` constructor
+remains synchronous and validates the index at startup. Production or server deployments should
+use a host `KeyVault` rather than the built-in `FileKeystore`.
 
 Password files use the shared file policy: on Unix a file readable by group or others is rejected,
 files larger than 64 KiB are rejected, and empty files are invalid. `FileKeystore::new` rejects an
@@ -923,7 +923,7 @@ tests and explicit in-memory operation. It does not persist or encrypt keys.
 Stored file format and namespace layout are versioned by their own header values; memory
 keystore state is not a persistence mechanism. Changes to namespace prefixes, file header,
 hash formula or signing-input layout are breaking and update this contract together with the
-interoperability contract.
+selective-disclosure interoperability section (§19).
 
 ### 3.6 Crypto primitives
 
@@ -1305,9 +1305,7 @@ VP-SD-v1
 compact JSON with object keys sorted recursively, and disclosures kept as three-element arrays in
 presentation order. `vc_hash` is the BLAKE2b-256 hex digest of the full compact VC JSON (including
 its proof, `credentialStatus` (when present) and `anchor_id`). The byte-level contract, including
-the order of the VC hashes, is
-shared with the
-[Selective Disclosure Interoperability Contract](selective-disclosure-interop.md).
+the order of the VC hashes, is specified in §19.
 
 ### 5.4 Privacy boundary
 
@@ -1593,7 +1591,7 @@ it is not by itself a complete VC acceptance decision.
 each root; an empty or untrusted set fails verification closed.
 
 Product clients read the set from the Host's signed `host-trust-roots` document with
-`HostRuntime::trust_roots()` or `HostContext::trust_roots()` (see `Host-Identity-Contract.md`).
+`HostRuntime::trust_roots()` or `HostContext::trust_roots()` (see §12).
 The document is schema `did-ddk/host-trust-roots/v2` with `host_id`, `root_dids` and `signature`;
 the HostID key signs `HostTrustRoots-v2\n{host_id}\n{root_did_1}\n...`. Reading verifies the
 document against the HostID and its single HostKeyBinding.
@@ -1602,7 +1600,7 @@ when no File is specified, the compile-time bundle; after that only the stored d
 and `HostRuntime::replace_trust_roots` (Host main only) replaces the whole signed set. The Host
 key is fixed: there is no generation or rotation and no predecessor re-sign path. The compiled
 bundle is release-engineering input; the public fixture root is compiled only for tests or the
-explicit `development-chain-owner-roots` feature. See `ChainOwner-Trust-Bundle.md`.
+explicit `development-chain-owner-roots` feature. See §20.
 
 Host currentness uses the same `AnchorProofRoots` set, without a source id; its signer check
 fails with `HostCurrentnessError::UntrustedSigner { signer }`. The removed source-bound trust
@@ -1648,7 +1646,7 @@ HostIdentityAnchor v2 is initial-only. The Host-signed claim has `profile`,
 assembles a `PrincipalHostBinding` using the built-in `did:key-ed25519-v1` authority proof after
 checking issuer/issuerHost, the bound Host acceptance proof and initial-HKB pin structure. Products
 still implement `HostBindingAuthoritySigner`, authority role/registry policy, storage and
-revocation. See `Principal-Host-Binding-Contract.md` and `Host-Identity-Contract.md`.
+revocation. See §15 and §12.
 
 ### 6.6 HostKeyAgreement and HostLicense v2 delivery
 
@@ -1715,11 +1713,10 @@ Profiles are registered by exact on-wire profile/version string. `lookup`, `for_
 PrincipalHostBinding, HostIdentityAnchor, ServiceIdentityBinding, EmailBindingVC and the
 registered `AnchorVerifier` claim verifiers check their profile through this registry. The IDs/
 versions and metadata of all eight core profiles are frozen in
-`Credential-Profile-Wire-Contract.md`; all eight core profiles are registered and all extension
+§17; all eight core profiles are registered and all extension
 profiles are not. The AuthorityDelegation v2 merge decision is resolved to option B (stable
-participant upgrade) and the wire is frozen in §3.2. HostLicense v2 is not part of the did-sdk
-registry; it is chain-sdk's profile (§6.6). See `Credential-Profile-Registry.md` for the
-catalog.
+participant upgrade) and the wire is frozen in §17. HostLicense v2 is not part of the did-sdk
+registry; it is chain-sdk's profile (§6.6). See §16 for the registry API and catalog.
 
 ---
 
@@ -2030,8 +2027,8 @@ wrapper and constructor/static error normalization; it is not a supported public
 including `vc_issue`. Python installs them with `set_request_handler(callback)`; Node installs them
 with `setRequestHandler(callback)`. No binding installs `AutoConfirmHandler` or another permissive
 default. Without an installed callback, consent-bearing operations fail closed with
-`ConfirmationUnavailable` (Python `ConfirmationUnavailableError`, Node `code ===
-"ConfirmationUnavailable"`). Callbacks receive one event object and return `true`/`false` or
+`ConfirmationUnavailable` (Python `ConfirmationUnavailableError`, Node `code` is
+`"ConfirmationUnavailable"`). Callbacks receive one event object and return `true`/`false` or
 `{approved: bool, reason?: string}`. A valid denial (`false` or `approved: false`) is
 `UserRejected`; it is distinct from the absence of a handler and from a callback failure.
 
@@ -2164,3 +2161,1735 @@ Conformance is enforced by the Rust, Python and Node test suites and the shared 
 When public behavior changes, this contract, the tests and the language bindings are updated in
 the same change. This document is the contract, not a changelog; do not append history,
 incremental notes or version-specific status blocks.
+
+---
+
+## 12. Host identity contract details
+
+This section is the normative Host identity contract. It contains the detailed Host fingerprinting, key derivation, wire, storage and API semantics summarized in §6.4–§6.6.
+
+Status: v8 (2026-12-26). This is the current Host identity contract. HostID is the Ed25519
+`did:key` of one fixed HostKey; HostKeyBinding is `host.key-binding/v2`, HostExecutionProof is
+`host.execution-proof/v2`, HostRef is exactly `{host_id, host_key_binding_hash}`, and
+HostIdentityAnchor is `host.identity-anchor/v2` (initial-only). There is no generation, rotation,
+previous-binding chain or update-anchor flow. The summary and the HostKeyAgreement/HostLicense
+delivery boundary are in this document (§2.3, §6.4–§6.6).
+
+See §13 (Host currentness), §14 (HostIdentityAnchor) and §15 (PrincipalHostBinding).
+
+### Host fingerprint providers
+
+Outside containers, initial bootstrap tries the platform provider chain in this fixed order. The
+first valid provider is selected and recorded; there is no random selection.
+
+| Platform | Order | Provider IDs |
+|---|---|---|
+| macOS | IOPlatformUUID, system-volume UUID | `darwin.iokit.io-platform-uuid`, `darwin.system-volume-uuid` |
+| Windows | SMBIOS Type 1 system UUID, system-volume GUID | `windows.smbios.system-uuid`, `windows.system-volume-guid` |
+| Linux | DMI product UUID, device-tree serial, root-filesystem UUID | `linux.dmi.system-uuid`, `linux.devicetree.serial-number`, `linux.root-filesystem-uuid` |
+| Container | persisted per-instance ID + host hardware (direct or read-only injection file) | `container.instance-id-host-hardware` |
+
+Implementation notes:
+
+- macOS: `/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice` supplies the IOKit IOPlatformUUID;
+  fallback volume UUID uses `diskutil info /System/Volumes/Data` (then `/`).
+- Windows primary SMBIOS: `GetSystemFirmwareTable('RSMB')` in the internal
+  `did-sdk-host-platform` helper crate; raw SMBIOS Type 1 UUID fields are converted from the
+  little-endian PC representation. WMI `Win32_ComputerSystemProduct.UUID` is the fallback within
+  the same provider. System volume uses `GetVolumeNameForVolumeMountPointW` (with a PowerShell/WMI
+  fallback within the same provider).
+- Linux DMI: read `/sys/class/dmi/id/product_uuid`; if unavailable, use systemd-hostnamed
+  `GetProductUUID` through `/usr/bin/busctl` or `/bin/busctl`. Device-tree serial is tried only
+  when no valid DMI UUID exists. Root-filesystem UUID uses `findmnt -n -o UUID /`.
+- UUID values are normalized to lowercase 8-4-4-4-12 hyphenated form. All-zero and all-`ff` UUIDs
+  and empty/placeholder device-tree serials are rejected.
+- Provider selection is first-valid at `initialize_main_with_store` time.
+  `open_main_with_store` resolves only the recorded provider; an unavailable recorded provider
+  fails closed and never falls back.
+- Container detection uses `/.dockerenv`, `/run/.containerenv`, `/run/systemd/container`,
+  `KUBERNETES_SERVICE_HOST`, and `/proc/1/cgroup` markers. When a container is detected the
+  default chain is exactly the composite provider; it never falls back to a hardware-only
+  provider that every container on the same host could share.
+- The composite provider requires both factors:
+  - At explicit initialization, HostState contains a generated `host_instance_id`: 32 CSPRNG
+    bytes encoded as 64 lowercase hex characters. Reopening reuses the value from the
+    `host-state/current` document and never generates a new one. Missing or invalid
+    `host_instance_id` for the container provider fails closed. There is no instance-id file.
+  - The host-hardware factor uses primary hardware providers (Linux DMI/device-tree, Windows
+    SMBIOS, or macOS IOPlatformUUID) or the explicit injection file below. A container root
+    filesystem or shared host volume is not a host-hardware fallback; if neither source is
+    available, bootstrap and reopen fail closed.
+  - Host-hardware files are commonly root-readable only (for example Linux
+    `/sys/class/dmi/id/product_uuid` is often `0400 root`). For a container process that cannot
+    read them directly, the deployment may mount a read-only host hardware fingerprint file at
+    `/run/aimail-host/hardware-fingerprint` (`CONTAINER_HOST_HARDWARE_FILE`). The file contains
+    one trimmed value of 1-512 bytes without control characters (for example the host's DMI
+    product UUID). When present it takes precedence over direct hardware discovery as provider
+    `container.host-hardware-fingerprint`; when absent the primary hardware providers are tried.
+    A present but invalid or unreadable file fails closed. The file must be provided by the host
+    and mounted read-only; it is a deployment input, not an ambient environment override.
+    Adding or removing the file changes the hardware provider ID and therefore the HostID.
+    There is still no instance-ID-only, filesystem-volume or environment-only fallback.
+  - The normalized composite value is
+    `sha256:` + lowercase hex of
+    `SHA256("AimailContainerHostHardware-v1" || 0x00 || instance_id || 0x00 || hardware_provider_id || 0x00 || normalized_hardware_value)`.
+    The recorded HostKeyBinding provider ID remains `container.instance-id-host-hardware`.
+  - The Host scope store (HostState document including `host_instance_id`, plus HostSeed) and
+    the host home must be backed up and restored together. Moving the same host home to
+    different host hardware changes the HostID; multiple containers sharing one hardware host
+    remain distinct through their per-instance IDs.
+- Host state created by an older build with a hardware-only provider inside a container fails on
+  `open_main` once that build runs in container mode; development/test Host homes must be
+  reinitialized. No production container Host migration is provided in this baseline.
+- Production paths never read `AIMAIL_HARDWARE_FINGERPRINT` or any other ambient override. Test and
+  development adapters may compile the optional `test-host-provider` Cargo feature and use
+  `initialize_main_with_providers` / `open_main_with_providers`.
+- HostState stores the provider ID and, only for the container provider, the composite
+  `host_instance_id`; it stores no raw hardware or volume identifier.
+
+### HostRootHash, HostKeySeed and HostID
+
+All integer encodings below are unsigned big-endian; fields are separated by a single `0x00` byte.
+Domain strings are ASCII.
+
+```text
+HostFingerprint = SHA-256(
+  "AimailHostHardware-v1" || 0x00 || provider_id || 0x00 || normalized_value
+)
+
+HostRootHash = SHA-256(
+  "AimailHostRoot-v1" || 0x00 || canonical_host_home_utf8 || 0x00 || HostFingerprint
+)
+
+HostKeySeed = HKDF-SHA-256(
+  ikm = HostSeed, salt = HostRootHash, info = "AimailHostKey-v1", length = 32
+)
+
+HostID = did:key(Ed25519 public key of HostKeySeed)
+```
+
+- `canonical_host_home_utf8` is the canonical filesystem path of the host home.
+- HostID is also the HostDID and the HostKey public key; there is no separate `host_did` field.
+- There is no generation, issued-at or nonce input: one Host has one fixed HostKey. Replacing
+  the HostKey seed produces a new HostID and invalidates old relations; there is no old-to-new
+  continuity proof.
+- HostRootHash is a local derivation value and is never included in a public credential.
+- Raw host home/fingerprint values are not recorded in HostKeyBinding or HostIdentityAnchor.
+- The reference synthetic vector is in `tests/vectors/host_identity_vectors.json`.
+
+### HostSeed and HostKey derivation
+
+HostSeed is 32 CSPRNG bytes generated only by explicit Host initialization. It is stored as the
+KeyVault `HostRoot` secret item `host-root/seed` in the Host scope store, is held only by the
+Host main runtime, and is never sent to a child process.
+
+The one fixed HostKey seed is derived with the formula in the HostRootHash section above. It is not HostSeed and is never a
+new per-generation key. The HostID is the `did:key` of that HostKey. The HostKey signs the
+self-issued HostKeyBinding and Host execution proofs. A child session may carry the derived
+HostKey signing seed (never HostSeed); it cannot create or rotate a Host identity.
+
+### HostKeyBinding v2
+
+Profile ID: `host.key-binding/v2`.
+
+JSON fields (all signed through the canonical signing input):
+
+| Field | Type | Rules |
+|---|---|---|
+| `profile` | string | Must equal `host.key-binding/v2` |
+| `host_id` | string | HostID as an Ed25519 `did:key`; also the HostKey public key |
+| `issued_at` | u64 | Unix seconds, > 0 |
+| `valid_from` | optional u64 | Optional validity start |
+| `valid_until` | optional u64 | Optional validity end; not before `valid_from` if both set |
+| `host_root_scheme` | u32 | Must be 1 |
+| `host_fingerprint_provider` | string | Recorded provider ID |
+| `signature` | bytes | 64-byte Ed25519 signature by the HostID key |
+
+#### Signing input
+
+```text
+HostKeyBinding-v2
+{profile}
+{host_id}
+{issued_at}
+{valid_from | -}
+{valid_until | -}
+{host_root_scheme}
+{host_fingerprint_provider}
+```
+
+- A missing optional field is rendered as `-`; no trailing newline is added.
+- `signature` signs exactly this byte string. `HostKeyBinding::verify_self()` validates the
+  field shapes and the signature made by the HostID key itself.
+- `HostKeyBinding::binding_hash()` is `blake2b:` plus lowercase hex of
+  `BLAKE2b-256(signing_input)`. HostRefs use this hash.
+- `HostKeyBinding::is_valid_at(now)` checks the optional validity window; callers still validate
+  signatures and currentness separately.
+- There is one self-signed HostKeyBinding per Host. It is a signed record, not a chain-owner
+  Anchor. Global currentness is supplied by `HostIdentityAnchor` in chain-owner.
+- The v8 identity vector (including the binding hash and signature) is in
+  `tests/vectors/host_identity_vectors.json`.
+
+### HostExecutionProof v2
+
+Profile: `host.execution-proof/v2`.
+
+Every Host-grounded Credential/Anchor carries a Host execution proof generated from the current
+HostKey. The proof binds a purpose, payload digest and HostKeyBinding state:
+
+| Field | Type | Rules |
+|---|---|---|
+| `profile` | string | `host.execution-proof/v2` |
+| `purpose` | string | Non-empty, single-line action/domain name |
+| `payload_hash` | string | `blake2b:` + lowercase hex of `BLAKE2b-256(exact payload)` |
+| `host_id` | string | HostID = the Ed25519 `did:key` HostKey public key |
+| `host_key_binding_hash` | string | Current HostKeyBinding `binding_hash()` |
+| `issued_at` | u64 | Unix seconds, > 0 |
+| `nonce` | string | 32 random bytes as 64 lowercase hex characters |
+| `signature` | bytes | 64-byte Ed25519 signature by the HostID key |
+
+Signing input:
+
+```text
+HostExecutionProof-v2
+{profile}
+{purpose}
+{payload_hash}
+{host_id}
+{host_key_binding_hash}
+{issued_at}
+{nonce}
+```
+
+- `HostContext::sign_execution(purpose, payload)` creates the proof with the context's current
+  HostKeyBinding. Direct HostRuntime/HostChildSession signing primitives are crate-internal;
+  product code and libraries use `HostContext`.
+- `HostExecutionProof::verify(payload, binding)` validates shape, binding self-signature,
+  `host_id` and `host_key_binding_hash` equality, payload hash and proof signature. There is no
+  chain or generation check because the binding is single.
+- `HostExecutionProof::verify_payload(payload)` verifies only shape, payload digest and the
+  HostID signature; callers supply currentness/authority evidence separately.
+- `HostExecutionProof::host_ref()` returns the compact HostRef
+  `{host_id, host_key_binding_hash}`.
+- Callers/profiles must separately enforce Host currentness (HostIdentityAnchor for global
+  Hosts), issued_at/nonce freshness, replay rules, role/authority, and Anchor/VC lifecycle.
+- This proof is independent from HostKeyBinding's own signature. It is not a Principal
+  authorization.
+
+#### HostKeyAgreement and HostLicense delivery
+
+`HostKeyAgreementBinding` (`host.key-agreement/v1`) is a Host-signed X25519 public-key binding:
+fields `profile`, `host_id`, `host_key_binding_hash`, `key_agreement_public_key` (32 bytes),
+`issued_at`, optional `valid_until` and `signature`. The agreement secret is
+`HKDF-SHA-256(HostKeySeed, info = "did-ddk/address-key-agreement/v1")`; it is not an
+Ed25519→X25519 conversion. `HostContext::host_key_agreement_binding()` creates the binding for the
+current HostRef; `verify_self()` checks the HostID signature and `is_valid_at(now)` the validity
+window.
+
+`HostLicenseDeliveryEnvelope` (`host.license-delivery/v1`) carries
+`profile`, `recipient_host_id`, `recipient_host_key_binding_hash`,
+`recipient_key_agreement_public_key`, `ephemeral_public_key`, `nonce` and `ciphertext`.
+`seal_host_license_delivery` uses ephemeral X25519 ECDH, HKDF-SHA-256 with info
+`did-ddk/host-license-delivery/v1` and ChaCha20-Poly1305; its AAD binds the recipient HostID,
+HostKeyBinding hash, agreement public key, ephemeral key and nonce.
+`HostContext::open_host_license_delivery` and `open_host_license_delivery` verify the recipient
+binding and decrypt. Full rules are in this document §6.6.
+
+HostLicense v2 (`credential.host-license/v2`, grant `credential.host-license-grant/v2`) is
+defined and verified by chain-sdk; did-sdk no longer owns HostLicense v1 or
+HostLicenseIssuerBinding. did-sdk owns only the recipient HostKeyAgreement and delivery boundary.
+
+### Runtime and storage layout
+
+Default storage below a canonical host home `H`:
+
+```text
+H/.did_host/
+  home.lock            # exclusive main-process lock (OS file lock)
+  sessions/            # child-session lease files
+
+<store_root>/scopes/<host_scope>/
+  keys/                # KeyVault, including the HostRoot secret item host-root/seed
+  credentials/
+  documents/           # encrypted DocumentStore: host-state/current and host-trust-roots/current
+```
+
+`<host_scope>` is `StoreScope::for_host_home(canonical_host_home)`. HostRuntime initialization
+and open take a `DidStore` opened for that scope and verify the scope again; a store opened for
+another scope is rejected. HostState is read/written only through `DocumentStore` and HostSeed
+only through the store's KeyVault secret API. There are no host state, seed or instance-id files
+below `H/.did_host/`.
+
+- `initialize_main_with_store(H, store)` requires no existing HostState document or HostSeed and
+  fails otherwise. `open_main_with_store(H, store)` never creates a Host; missing state/seed
+  fails closed. It first-provisions trust roots from the compile-time bundle, which must be
+  non-empty. `initialize_main_with_store_and_trust_roots(H, store, source)` selects
+  `TrustRootSource::File(path)` or `TrustRootSource::Compiled` explicitly. `host_initialized`
+  reports HostState document existence without creating anything.
+- `host_instance_id` is required only when the recorded/default chain is the container composite
+  provider. It is generated at explicit initialization, stored in HostState, and never written
+  as a file. Opening a container Host with the value missing or malformed fails closed.
+- Host home lock is acquired before session/state checks. HostState and HostSeed use the unified
+  store's atomic write/encryption; the HostSeed is never plaintext in a file.
+- On open, state schema/scheme, HostID, provider resolution, current Host fingerprint, the
+  HostKeyBinding self-signature and the HostSeed → HostKeySeed → HostID relation are revalidated.
+  There is no generation chain or rotation.
+- HostState contains only Host identity/key-binding state plus the container instance id; the
+  HostSeed is separate in KeyVault. Store AEAD encryption makes the document tamper-evident.
+- A Host main lock is not a child-session lease. New main opens check active child leases and fail
+  with `HostHomeInUse` while any child is active.
+
+#### HostState document (`host-state/current`)
+
+```json
+{
+  "schema": "did-ddk/host-state/v2",
+  "host_id": "did:key:...",
+  "host_root_scheme": 1,
+  "host_key_binding": { "...": "the one HostKeyBinding v2" },
+  "host_instance_id": null
+}
+```
+
+`host_instance_id` is `null` for non-container providers and 64 lowercase hex characters for the
+container provider. Unknown fields are rejected by the HostState codec; document storage itself
+does not interpret the payload. There is no persisted HostKeyBinding chain and no rotation step.
+
+#### Host trust-roots document (`host-trust-roots/current`)
+
+A Host scope has one chain-owner trust domain: one set of AnchorProof trust-root signer Ed25519
+`did:key` DIDs (any-of, no threshold). The set is the single store-encrypted
+`host-trust-roots/current` document:
+
+```json
+{
+  "schema": "did-ddk/host-trust-roots/v2",
+  "host_id": "did:key:...",
+  "root_dids": ["did:key:..."],
+  "signature": [0, 0, 0]
+}
+```
+
+The HostID key signs `HostTrustRoots-v2\n{host_id}` followed by one `\n{root_did}` line per root,
+with the root DIDs sorted. There is no `host_did` or generation field and no source_id, domain or
+other trust-domain selector.
+
+First provisioning happens only at initialization. `TrustRootSource::File(path)` reads a JSON
+array of `did:key` signer DIDs from exactly that file; any read, parse, root-validation, empty-set
+or write failure fails initialization and never falls back to `Compiled`. When no File is
+specified, the compile-time bundle is used. After the first successful write, only the stored
+document is read: an external file may be deleted and reopening never consults a File or
+Compiled source. `open_main_with_store` fails closed when the trust-roots document is missing,
+empty, malformed, or not signed by the HostID key. Only the Host main runtime can call
+`HostRuntime::replace_trust_roots`, which signs the complete new set with the current HostKey and
+atomically replaces the one document. Empty replacements are rejected and no automatic root
+changes occur. `HostRuntime::trust_roots()` and `host_trust_roots(H, store)` (read-only, no home
+lock) return the verified `AnchorProofRoots` for `AnchorVerifier`; HostContext also exposes the
+read method (main context only). A Host child runtime has no store access to the trust-roots
+document.
+
+#### Child session
+
+`HostRuntime::issue_child_session` creates a child-session payload carrying:
+
+- host home path;
+- HostRootHash;
+- current HostKeyBinding;
+- current HostKey signing seed (not HostSeed);
+- unique session lease path under `sessions/`.
+
+`HostRuntime::from_child_session` validates the binding, root/HostID relation, seed/key relation,
+and lease path, then acquires the session lease. A child runtime can sign with the inherited
+HostKey and cannot change HostState or trust roots. It has no HostSeed or HostState mutation
+path. Session transport must be protected by the host process tree; the session payload is a
+signing capability, not a public credential. A parent must construct the child runtime before
+the parent exits; a new main's lease scan is the authoritative check for active child sessions.
+
+### HostContext
+
+`HostContext` is the process-level capability passed to SDK libraries and product adapters. It
+can only be obtained from a live runtime via `HostRuntime::context()`; it has no public
+constructor from raw fields. It exposes:
+
+- `host_id`, `host_home`, `is_main`, `current_host_key_binding`, `host_ref`;
+- `trust_roots()` for a main context's verified Host trust-root set;
+- `host_key_agreement_binding()` and `open_host_license_delivery(envelope)`;
+- `sign_current(payload)` and `sign_execution(purpose, payload)` for Host proofs.
+
+The context also signs initial HostIdentityAnchor claims through
+`sign_initial_host_identity_anchor` (see §14) and provides the
+authority/bound-Host sides of PrincipalHostBinding issuance (see
+§15). There is no update-anchor method.
+
+It does not expose `rotate`, HostSeed, or HostState mutation. A context created from a child
+runtime signs with the inherited HostKey and reports `is_main() == false`. Libraries receive a
+context; they cannot create a Host or manufacture a Host identity without a runtime. Universal
+HostContext gating of every credential/Anchor API remains an integration requirement; the
+PrincipalHostBinding issuance helpers use the context today.
+
+### Public Host core API (did-sdk)
+
+Implemented in `did_sdk::host`:
+
+- `HostRuntime::initialize_main_with_store(host_home, store)` (compile-time trust-root bundle) /
+  `HostRuntime::initialize_main_with_store_and_trust_roots(host_home, store, source)` /
+  `HostRuntime::open_main_with_store(host_home, store)`; `host_initialized`,
+  `host_trust_roots` and `host_current_identity` read-only helpers.
+- `HOST_STATE_DOCUMENT_KIND` (`host-state`), `HOST_STATE_DOCUMENT_ID` (`current`),
+  `HOST_TRUST_ROOTS_DOCUMENT_KIND` (`host-trust-roots`), `HOST_TRUST_ROOTS_DOCUMENT_ID`
+  (`current`), `HOST_TRUST_ROOTS_SCHEMA`, and `TrustRootSource::{File(PathBuf), Compiled}`;
+  a File is a JSON array of Ed25519 `did:key` signer DIDs.
+- `HostRuntime::host_id`, `host_home`, `is_main`, `current_host_key_binding`,
+  `current_binding_hash`, `host_key_agreement_binding`, `open_host_license_delivery`.
+- `HostRuntime::trust_roots().await`, `HostRuntime::replace_trust_roots(roots).await` (Host main
+  only; signs with the current HostID key and replaces the whole set atomically).
+- `HostRuntime::context()` returning `HostContext`; `HostContext::host_id`, `host_home`,
+  `is_main`, `current_host_key_binding`, `host_ref`, `trust_roots`, `host_key_agreement_binding`,
+  `open_host_license_delivery`, `sign_current`, `sign_execution`.
+- `HostContext::sign_initial_host_identity_anchor` (initial-only); there is no update method.
+- `HostExecutionProof::host_ref()`, `verify()`, `verify_payload()`, `validate_shape()`;
+  `HostRef::from_binding`, `from_proof`, `matches_binding`, `matches_proof` and `validate`.
+- `HostRuntime::issue_child_session()` and `HostRuntime::from_child_session(session)`;
+  `HostChildSession::to_bytes()` / `from_bytes()` (explicit, sensitive payload).
+- `HostKeyBinding`, `HostExecutionProof`, `HostKeyAgreementBinding`,
+  `HostLicenseDeliveryEnvelope`, `HOST_KEY_AGREEMENT_PROFILE` and
+  `HOST_LICENSE_DELIVERY_PROFILE`; `host_key_agreement_secret`, `host_key_agreement_public`,
+  `sign_host_key_agreement_binding`, `seal_host_license_delivery` and `open_host_license_delivery`.
+- with Cargo feature `test-host-provider`: `initialize_main_with_providers` and
+  `initialize_main_with_providers_and_trust_roots`, and `open_main_with_providers` (all also take
+  the Host scope store).
+- `HostFingerprintProvider` with `read`, plus host-home-aware `read_for_host`,
+  `read_for_host_with_instance_id`/`requires_host_instance_id` for the HostState instance id, and
+  `prepare_for_initialize` hooks (stateless providers inherit the defaults).
+- `CONTAINER_INSTANCE_HARDWARE_PROVIDER` and `CONTAINER_HOST_HARDWARE_FILE` exported from
+  `did_sdk::host`.
+
+The Node/Python HostRuntime binding surface is listed in this document §8.3. It
+does not expose `hostDid`/`host_did`, generation, or a `rotate()` method. HostKeyAgreement
+publication, sealing/opening HostLicense delivery and the HostContext agreement/delivery methods
+are Rust-only. Host errors are listed in this document §2.4.
+
+### Out of scope of this implementation contract
+
+- Credential/VC profile registration and universal HostContext gating across every
+  credential/Anchor API surface.
+- Advanced/AIMail product Host process integration,
+  chain-owner/proxy authority HostBinding-currentness enforcement beyond the Gateway's local
+  proxy/enrollment checks, and release injection of the built-in chain-owner production trust
+  roots.
+- `HostIdentityAnchor`/`PrincipalHostBinding` protocol details are specified in their own
+  contracts; chain-owner currentness and the Gateway/chain-sdk proxy are implemented separately.
+- HostLicense v2 and its grant are defined and verified by chain-sdk, not did-sdk.
+- Legacy HostDID generation/rotation compatibility: none.
+
+---
+
+## 13. Host currentness verification
+
+This section is the normative Host currentness verification contract.
+
+Status: v8 (2026-12-26). Implementation contract for currentness client verification. A v8 Host
+has one fixed HostKey and no generation, so there is no generation pin store. A currentness
+status binds to the HostID and the single HostKeyBinding hash.
+
+Host identity contract: §12.
+
+chain-owner exposes `GET /hosts/{host_id}/identity-status?nonce=...` and signs a fresh
+`AttestedHostIdentityStatus` with an AnchorProof signer under the `HostIdentityStatus-v1` domain.
+chain-sdk exposes the proxy read/write methods and the Gateway exposes currentness and write
+proxy endpoints. did-sdk verifies currentness against the `AnchorProofRoots` read from the
+Host's signed `host-trust-roots` document (§12); no source id or
+process-provided root string is accepted. Client persistence/default wiring remains an
+integration item.
+
+### Goal
+
+A chain-owner-hosted `HostIdentityAnchor` current pointer is not proven fresh by an old
+AnchorProof. The client therefore requests a fresh, nonce-bound currentness status and verifies
+it locally. The chain-owner signer signs the exact status JSON with a distinct currentness proof
+domain; historical Anchor proofs are not accepted as currentness proofs.
+
+This module covers chain-owner-signed status verification. Principal initial trust (authority
+HostBinding / initial HKB) is a later implementation phase. There is no per-HostID generation pin.
+
+### Wire types
+
+Provider profile: `host.identity-status/v2`.
+
+```json
+{
+  "profile": "host.identity-status/v2",
+  "host_id": "did:key:...",
+  "host_key_binding_hash": "blake2b:...",
+  "current_anchor_id": "anchor-id",
+  "status": "active",
+  "issued_at": 1700000000,
+  "valid_until": 1700000060
+}
+```
+
+`host_id` is the Host's Ed25519 `did:key` (also the HostKey public key). There is no `host_did`
+or generation field. `status` is one of `active`, `retired`, `revoked`, `expired`. `valid_until`
+is optional; it bounds the validity of a currentness response or cache.
+
+Attested wrapper:
+
+```json
+{
+  "status_json": "<exact signed UTF-8 JSON>",
+  "proof": {
+    "version": 1,
+    "nonce": "<client nonce>",
+    "attested_at": 1700000000,
+    "signer": "did:key:...",
+    "signature": "<hex Ed25519 signature>"
+  }
+}
+```
+
+Proof signing input:
+
+```text
+HostIdentityStatus-v1
+{nonce}
+{attested_at}
+{status_json}
+```
+
+- The signature is Ed25519 by the chain-owner AnchorProof signer (`did:key`).
+- The signer must be in the `AnchorProofRoots` set read from the Host's signed
+  `host-trust-roots` document; any root is accepted (any-of). Empty or untrusted roots fail
+  closed. There is no `source_id` selector or source-bound trust store.
+- `/health` or a proxy-provided signer value is never used as a trust root.
+
+### Verification API
+
+- `verify_host_identity_status_proof(attested, expected_nonce, expected_host_id, roots)`
+  - validates proof version, nonce, trusted signer, signature, exact JSON parse, status field
+    shapes and HostID;
+  - returns the verified `HostIdentityStatus` without requiring it to be active.
+- `verify_current_active_host_identity(attested, expected_nonce, expected_host_id, roots, now)`
+  - performs the above verification;
+  - requires `status == active` and `valid_until == None || now < valid_until`;
+  - returns the active status or a typed error. There is no generation pin step.
+- `verify_host_execution_against_status(proof, payload, status, now)`
+  - requires an already-authenticated, active/unexpired status;
+  - verifies the Host execution proof payload/signature and compares its `HostRef` with the status.
+- `verify_current_host_execution(attested_status, expected_nonce, expected_host_id, roots, now, proof, payload)`
+  combines currentness proof verification, active check and Host execution
+  proof verification in one client-side call.
+  Initial authority/HostBinding trust and role authorization remain caller responsibilities.
+- `HostCurrentnessError::UntrustedSigner { signer }` reports a signer outside the root set;
+  there is no trusted-source id or separate no-signer error.
+- `HostIdentityStatus::matches_binding(&HostKeyBinding)` compares HostID and
+  `host_key_binding_hash`; callers use it to bind a currentness result to a Host execution proof
+  or credential.
+- `HostIdentityStatus::host_ref()` returns `{host_id, host_key_binding_hash}` for comparison
+  with `HostExecutionProof::host_ref()`.
+- `HostIdentityStatus::is_active_at(now)` is a convenience predicate for callers that have already
+  verified the proof.
+
+The currentness proof does not itself authorize a Host to act. Callers must check the HostBinding
+and credential profile rules.
+
+### No generation pin (v8)
+
+The v8 Host has one fixed HostKey and no generation. The former `HostGenerationPinStore`,
+`MemoryHostGenerationPinStore`, `FileHostGenerationPinStore`, rollout pin checks and
+`HostCurrentnessError::GenerationRollback` are retired. Revocation status is still authoritative
+for the current HostID and HostKeyBinding; a revoked status must not be treated as current.
+
+### Freshness and availability
+
+- The client/did-sdk generates a fresh nonce; chain-owner signs only the current status for that
+  request. The proxy may omit, delay or replay responses, but cannot forge chain-owner signatures.
+- Nonce mismatch, expired `valid_until`, a mismatched HostID or HostKeyBinding hash, and untrusted
+  signers fail closed.
+- Currentness depends on chain-owner availability. Offline/cached profiles must apply explicit
+  TTL and fail-closed policy; this module does not silently accept stale statuses.
+- Any old Anchor/status proof that does not use the currentness proof domain is not accepted.
+
+### Tests
+
+Implemented unit tests cover valid proof, multiple trusted signers (any-of), nonce mismatch,
+tampered status, HostID mismatch, inactive status and expired status.
+
+---
+
+## 14. HostIdentityAnchor contract
+
+This section is the normative HostIdentityAnchor contract.
+
+Status: v8 (2026-12-26). did-sdk type and client/chain-owner verification contract for the
+HostIdentityAnchor evidence body. HostIdentityAnchor v2 is initial-only: the v8 Host has one fixed
+HostKey, HostID = Ed25519 `did:key`, and there is no previous-anchor, generation or update flow.
+AnchorProof verification and Host currentness use the `AnchorProofRoots` from the Host's signed
+`host-trust-roots` document (§12).
+
+See §12 (Host identity), §13 (Host currentness) and §15 (PrincipalHostBinding).
+
+### Profile and body
+
+Profile: `host.identity-anchor/v2`.
+
+```text
+HostIdentityAnchor {
+  claim: HostIdentityAnchorClaim,
+  host_proof: HostExecutionProof
+}
+```
+
+`HostIdentityAnchorClaim`:
+
+| Field | Meaning |
+|---|---|
+| `profile` | `host.identity-anchor/v2` |
+| `host_key_binding` | the Host's single HostKeyBinding v2 (HostID, validity, root scheme/provider, signature) |
+| `initial_authority_host_bindings` | initial authority HostBindings; required and non-empty for the initial anchor |
+
+The typed body does not include the chain-owner Anchor id, outer AnchorRecord lifecycle fields,
+AnchorProof or a current-pointer sequence. Those are chain-owner-owned. There is no
+`previous_anchor_id` field and no update claim.
+
+The chain-owner write endpoint returns the new `anchor_id` together with an `AttestedAnchor`
+AnchorProof over the stored record, bound to the authenticated write request nonce. chain-sdk
+exposes this as `HostIdentityAnchorRegistration`; the Gateway write proxy returns the same pair.
+
+For an initial anchor, the Gateway write proxy additionally rejects any initial Address
+HostBinding known to its Address-authority store as revoked/expired. This is a Gateway-local
+authority currentness check; chain-owner still validates authority proof/role and does not query
+the Gateway HostBinding status store itself.
+
+### Canonical signing input
+
+The Host proof signs:
+
+```text
+HostIdentityAnchorClaim-v2
+{profile}
+{host_id}
+{host_key_binding_hash}
+{initial_authority_host_binding_count}
+{initial HostBinding signing_input bytes for each binding, each preceded by a newline}
+```
+
+- `host_proof` must have purpose `host.identity-anchor` and must reference the same
+  HostKeyBinding (HostRef equality).
+- The HostKeyBinding self-signature is validated.
+- Initial anchors must carry at least one `PrincipalHostBinding`; every supplied initial binding
+  must bind the same HostID, pin the current HostKeyBinding hash and have
+  `host_acceptance_matches_initial_hkb() == true`.
+- The claim is not itself proof of initial identity. Initial trust is established by verifying the
+  authority HostBinding(s) via `HostBindingAuthorityVerifier` and by Host acceptance; chain-owner
+  must apply its own authority/registry policy.
+
+### Verification APIs
+
+- `HostIdentityAnchorClaim::validate_shape()` — validates the profile, HostKeyBinding and
+  initial-authority placement.
+- `HostIdentityAnchor::verify_host_proof()` — validates the Host proof and HKB self-signature.
+- `HostIdentityAnchor::verify_initial(authority_verifier)` — additionally validates every initial
+  authority HostBinding, Host binding, HKB pin and acceptance proof.
+- `HostIdentityAnchorClaim::signing_input()` / `claim_hash()` — canonical bytes and BLAKE2b claim
+  hash for chain-owner storage/commitments.
+- `HostIdentityAnchor::signing_input()` — same bytes covered by the Host proof.
+- `HostContext::sign_initial_host_identity_anchor(initial_authority_host_bindings)` — signs the
+  first anchor with the context's current HostKeyBinding.
+
+There is no `verify_update` or `sign_host_identity_anchor_update`; those interfaces are retired.
+
+`HostIdentityAnchor` is registered in `ProfileRegistry::CORE` under `host.identity-anchor/v2`;
+its claim shape validation resolves the profile through the registry. See §16.
+
+The authority verifier is injected by the authority integration. It is responsible for current
+authority role/status and its own proof scheme. Host currentness of the issuer and bound Hosts is
+also checked by the caller/authority policy.
+
+### Initial-anchor invariants
+
+- The initial anchor starts trust at the HostKeyBinding hash pinned by the initial authority
+  HostBinding.
+- The Host proof is made by that HostKeyBinding's HostID key (the Ed25519 HostKey).
+- An initial anchor must carry the initial authority HostBindings; a later anchor cannot be
+  formed from it. A second initial anchor for the same HostID is rejected by chain-owner.
+- Replacing the HostKey means a new HostID; there is no old-to-new continuity proof or update
+  anchor.
+- Host currentness and chain-owner pointer checks remain chain-owner/caller responsibilities; this
+  module provides the reusable claim checks.
+
+### Not yet implemented here
+
+- Production release provisioning of the compiled Host trust-roots bootstrap bundle (the signed
+  `host-trust-roots` document and its bootstrap/replace API are implemented; see
+  §12).
+- Universal HostContext enforcement across all credential/Anchor APIs.
+
+Initial authority HostBinding proofs/currentness remain a separate authority-layer check, even
+though the HostIdentityAnchor profile is registered and its generic claim route uses the registry.
+
+### Tests
+
+Tests cover valid initial verification, missing initial authority HostBinding, wrong HKB pin,
+tampered Host proof and authority rejection. There is no update-anchor test because there is no
+update-anchor path in v8.
+
+---
+
+## 15. PrincipalHostBinding contract
+
+This section is the normative PrincipalHostBinding contract.
+
+Status: v8 (2026-12-26). Implementation contract for the PrincipalHostBinding profile.
+See §12 (Host identity) and §13 (Host currentness).
+
+### Profile
+
+`host.principal-binding/v2` is a Provider-format VC representing the authority-granted permission
+for a HostedPrincipal to act through a Host.
+
+`PrincipalHostBinding` contains:
+
+```text
+profile: host.principal-binding/v2
+claims: HostBindingClaims
+authority_proof: HostBindingAuthorityProof
+issuer_host_proof: HostExecutionProof
+host_acceptance: HostExecutionProof
+```
+
+`HostBindingClaims`:
+
+| Field | Meaning |
+|---|---|
+| `issuer` | authority identifier for the binding |
+| `subject_kind` / `subject_id` | Address, Service, Participant, or authority-defined HostedPrincipal |
+| `host_id` | Host authorized for the principal |
+| `role` / `scope` / `workspace` | optional constraints; do not grant a Role by themselves |
+| `valid_from` / `valid_until` | Unix-second validity window |
+| `binding_state` | `active`, `reserved`, `revoked` |
+| `initial_host_key_binding_hash` | HostKeyBinding pin for global HostIdentityAnchor trust; must equal the current HostKeyBinding hash |
+| `issuer_host` | `HostRef` of the Host executing the authority issuance |
+
+The issuer Host proof, authority proof and Host acceptance proof all cover the same canonical
+claims bytes. The authority proof is scheme-specific; the other two are standard did-sdk Host
+execution proofs.
+
+### Canonical signing input
+
+All three proofs cover exactly:
+
+```text
+HostPrincipalBinding-v2
+host.principal-binding/v2
+{issuer}
+{subject_kind}
+{subject_id}
+{host_id}
+{role | -}
+{scope | -}
+{workspace | -}
+{valid_from}
+{valid_until | -}
+{active|reserved|revoked}
+{initial_host_key_binding_hash}
+{issuer_host.host_id}
+{issuer_host.host_key_binding_hash}
+```
+
+No trailing newline is added. `HostBindingClaims::signing_input()` is the single implementation of
+this construction, and `PrincipalHostBinding::binding_hash()` is
+`blake2b:` + BLAKE2b-256 of those bytes.
+
+- `issuer_host_proof` must have purpose `host.principal-binding.issue` and its `HostRef` must
+  equal `claims.issuer_host`.
+- `host_acceptance` must have purpose `host.principal-binding.accept` and its HostID must equal
+  `claims.host_id`.
+- Proofs are checked cryptographically by `HostExecutionProof::verify_payload`. Host currentness,
+  initial authority/HKB trust and role authorization remain caller responsibilities.
+- Role is not granted by this VC. The authority verifier and role registries decide authority
+  validity and role rules; clients still enforce the role gate.
+
+### Authority proof boundary
+
+`HostBindingAuthorityProof` contains `{scheme, data}`. The scheme is defined by the issuing
+authority (Gateway/address authority, chain-owner service registry, chain-owner governance/root, or
+another principal authority). `data` is opaque to did-sdk.
+
+`HostBindingAuthorityVerifier::verify(binding, claims_input)` is an async extension point. It must:
+
+- validate that `issuer` is currently authorized for the subject principal/kind and scope;
+- validate the scheme-specific proof over the exact `claims_input`;
+- reject revoked/unknown authority state;
+- return a `HostBindingError` on any failure.
+
+This is the same boundary as the design's "authority proof"; did-sdk owns claim parsing, Host proof
+verification and lifecycle predicates, while the authority domain owns its authority registry and
+signature scheme. A host must not accept an unconfigured/unknown verifier or treat the
+`authority_proof.data` as self-authenticating.
+
+#### Built-in `did:key-ed25519-v1`
+
+For DID-key authorities (for example a Gateway issuer DID), did-sdk provides:
+
+```json
+{
+  "scheme": "did:key-ed25519-v1",
+  "data": {
+    "signer": "did:key:...",
+    "signature": "<lowercase hex Ed25519 signature over claims_input>"
+  }
+}
+```
+
+`HostBindingAuthorityProof::did_key_ed25519(signer, signature)` constructs it and
+`PrincipalHostBinding::verify_did_key_authority_signature(claims_input)` verifies the signature
+and requires `claims.issuer == signer`. This still does **not** prove that the signer is the
+authorized authority for the subject; a `HostBindingAuthorityVerifier` must wrap this check with
+the authority registry/role policy before returning success.
+
+### Issuance and Host acceptance helpers
+
+`HostContext` is the authority Host signing capability (see §12).
+did-sdk provides the structural issuance path; the authority still owns claim policy:
+
+- `accept_principal_host_binding(host, claims)` signs the canonical claims input with the bound
+  Host's current HostKeyBinding under purpose `host.principal-binding.accept`. It requires
+  `claims.host_id == host.host_id()` and requires `claims.initial_host_key_binding_hash` to equal
+  the current HostKeyBinding hash exactly. There is no generation or legacy-pin exception.
+- `HostBindingAuthoritySigner` is an async extension point:
+  `issuer_did()` plus `sign_host_binding_claims(claims_input)`. The signer must be an Ed25519
+  `did:key` authority.
+- `issue_principal_host_binding(authority_host, authority, claims, host_acceptance)` requires:
+  - `claims.issuer == authority.issuer_did()` and
+    `claims.issuer_host == authority_host.host_ref()`;
+  - `host_acceptance` has purpose `host.principal-binding.accept`, the claimed HostID and a valid
+    payload signature;
+  - `claims.initial_host_key_binding_hash` equals the acceptance proof's
+    `host_key_binding_hash`;
+  - the authority Host signs `issuer_host_proof` with purpose
+    `host.principal-binding.issue` and the issuer host reference in the claims;
+  - the authority signer signs the canonical claims and the resulting
+    `did:key-ed25519-v1` signature verifies.
+
+The helper does not check authority role/registry currentness, the bound Host's global currentness,
+role policy, claim validity/state policy, or product storage/revocation. Those remain with the
+authority verifier and product lifecycle. Only the `did:key-ed25519-v1` authority scheme is produced
+by this helper. Host proof or authority signing failures surface as
+`HostBindingError::SigningFailed`; malformed/mismatching evidence surfaces through the specific
+HostBinding validation variants.
+
+The Gateway Address authority now uses this issuance/verification contract with authority-side
+storage, validity and address-lifecycle revocation.
+
+### Lifecycle
+
+- `is_active_at(now)` requires `binding_state == active`, `valid_from <= now`, and either no
+  `valid_until` or `now < valid_until`.
+- `HostBindingState::Reserved` and `Revoked` are not active.
+- `host_acceptance_matches_initial_hkb()` reports whether the current acceptance proof references
+  the initial HKB pin (its HostKeyBinding hash equals the claims pin). Initial global
+  HostIdentityAnchor registration uses this check; there is no HostKey rotation in v8.
+- A HostBinding is authority data, not an immutable global registry entry. Its authority must
+  serve/maintain it; clients validate the binding and authority current at use time.
+
+### Not yet implemented
+
+- Authority-specific role/registry verifier implementations for authorities other than the
+  Gateway Address flow and chain-owner Service/Participant HostBinding flow, plus broader
+  HostBinding consumption/gating in product actions.
+- The full Credential/Profile engine; `ProfileRegistry::CORE` registers all eight current core
+  profiles (see §16).
+- Universal HostContext gating across all state-changing APIs.
+
+### Tests
+
+Unit tests cover valid claim/proof verification, authority rejection, tampered claims, wrong Host
+proof purpose, wrong accepting Host, validity/state checks and initial HKB pin comparison. Host
+context issuance tests cover did:key authority signing, issuer Host and bound Host acceptance,
+wrong-host rejection, and child-context acceptance with the inherited Host key.
+
+---
+
+## 16. Credential profile registry
+
+This section is the normative credential profile registry contract.
+
+Status: v8 (2026-12-26). This document freezes the registry API and the currently registered
+profiles; it does not change any existing wire format.
+
+The current Credential/VC design defines eight core profiles. `did_sdk::ProfileRegistry::CORE`
+statically registers only profiles whose host-aware wire form and verification are implemented.
+Registration is by the exact on-wire profile string, including its version. Unknown and
+unregistered profiles are not accepted by a registered-profile verifier.
+
+The IDs, versions and descriptors of all eight core profiles are frozen in
+the credential profile wire contract (§17). All eight
+are now implemented and registered; `PLANNED_CORE_PROFILES` is empty and is not an acceptance
+list.
+
+HostLicense is not a did-sdk profile in v8. The current `credential.host-license/v2` and
+`credential.host-license-grant/v2` belong to chain-sdk; did-sdk keeps only the recipient
+HostKeyAgreement binding (`host.key-agreement/v1`) and delivery envelope
+(`host.license-delivery/v1`). Those are Host wire types, not entries in this registry.
+
+### Currently registered
+
+| Core profile | Exact profile string | Representation | Subject | Issuer authority | subjectHost |
+|---|---|---|---|---|---|
+| HostKeyBinding | `host.key-binding/v2` | Provider VC | Host | Host self | Required |
+| PrincipalHostBinding | `host.principal-binding/v2` | Provider VC | HostedPrincipal | Principal authority | BoundByHostBinding |
+| HostIdentityAnchor | `host.identity-anchor/v2` | Anchor claim | Host | Host self | Required |
+| ServiceIdentityBinding | `credential.service-identity-binding/v2` | Provider VC | Service | ChainOwner authority | AnyActiveHostBinding |
+| EmailBindingVC | `credential.email-binding-vc/v1` | W3C VC | Address | Gateway Service | BoundByHostBinding |
+| EmailBinding | `anchor.email-binding/v2` | Anchor claim | Address | Gateway Service | BoundByHostBinding |
+| DomainControl | `anchor.domain-control/v1` | Anchor claim | Resource | Gateway Service | Forbidden |
+| AuthorityDelegation | `credential.authority-delegation/v2` | Provider VC | HostedPrincipal | ChainOwner governance | AnyActiveHostBinding |
+
+No owner-approved core profile remains reserved or unregistered.
+
+Extension profiles (`IssuedVc`, generic host-profile VC, SD/selective VC, self-asserted/VP forms)
+are not part of the core registry. They require a separate explicit profile/authority/version
+opt-in and are not accepted by default.
+
+### API
+
+- `ProfileRegistry::CORE` — the owner-approved core profiles implemented at this revision.
+- `ProfileRegistry::CORE.profiles()` — every registered descriptor.
+- `ProfileRegistry::CORE.lookup(profile)` — exact profile/version lookup.
+- `ProfileRegistry::CORE.for_kind(kind)` — lookup by `CredentialProfileKind`.
+- `ProfileRegistry::CORE.matches(profile, kind)` — exact registration plus semantic-kind check.
+- `CredentialProfile` — registered descriptor fields: `profile`, `kind`, `credential_kind`,
+  `format`, `subject`, `issuer_authority`, `subject_host`.
+- `PLANNED_CORE_PROFILES` — currently empty. Any future reserved descriptor would be metadata
+  only and not lookup-able through `ProfileRegistry::CORE`.
+
+The semantic `CredentialProfileKind`, `CredentialKind`, `CredentialFormat`,
+`CredentialSubjectKind`, `CredentialIssuerAuthority`, and `SubjectHostPolicy` enums describe the
+owner-approved core catalog and Host-association policy. A `CredentialProfileKind` variant does
+not imply implementation; only registry entries are accepted.
+
+### Integration
+
+`HostKeyBinding::verify_self`, `PrincipalHostBinding::verify_claims`, the
+`HostIdentityAnchorClaim::validate_shape` path, and the ServiceIdentityBinding proof verifier
+resolve the expected profile through `ProfileRegistry::CORE.matches` instead of an independent
+string comparison. The generic `verify_vc` path also enforces the EmailBindingVC profile's Host
+evidence, and rejects the old hostless EmailBindingVC shape. The registered `AnchorVerifier`
+claim verifiers resolve the three host-grounded Anchor profiles through the registry. Because
+the HostIdentityAnchor claim route reaches the same registry validation, it depends on the
+registry registration as well. `AuthorityDelegation::validate_shape` resolves the v2 profile
+through the registry; its B-upgrade participant/HostBinding currentness is supplied through
+`AuthorityDelegationVerificationContext`.
+
+The same exact registered profile strings are accepted, and wrong or unknown profile strings still
+fail with the existing unsupported-profile errors.
+
+### Pending
+
+- Adopt AuthorityDelegation v2 B semantics in chain-owner/Advanced: participant↔operator mapping,
+  active PrincipalHostBinding and mode currentness inputs.
+- Chain-owner/Gateway callers must supply the new `AnchorRecord` host fields and use
+  `AnchorVerifier` with the Host's signed `AnchorProofRoots` to produce/consume current
+  host-grounded Anchors.
+- Define the explicit extension-profile registration/acceptance path.
+- General Credential/Anchor/VC/Profile/Proof envelope and issuer/verifier dispatch; the current
+  registry is a core-profile catalog plus kind/membership check, not a generic credential engine.
+- Universal HostContext gating (separate work).
+
+---
+
+## 17. Credential profile wire contract
+
+This section is the normative credential profile wire contract.
+
+Status: v8 (2026-12-26). This document is the single canonical catalogue for the owner-approved
+core Credential/Anchor profiles. It freezes:
+
+1. the exact wire profile IDs, versions and semantic descriptor of all eight core profiles;
+2. the common Host-evidence requirements for the host-grounded profiles;
+3. the common Provider VC envelope used by the new Provider-format VCs;
+4. the default-deny extension rule.
+
+ServiceIdentityBinding v2, EmailBindingVC v1, the three host-grounded Anchor profiles,
+AuthorityDelegation v2 and the three v8 Host profiles are implemented and registered. The
+Provider/W3C/anchor wire shapes are below in this section; the Host profiles are specified in
+§12 and §2.3. HostLicense v2 is a chain-sdk
+profile, not a did-sdk profile: did-sdk supplies only HostKeyAgreement and the
+`host.license-delivery/v1` envelope (see §6.6).
+Cross-language golden vectors for the
+`ProviderCredentialClaims-v1` signing input and the `AnchorHostEvidence-v1` signing input are in
+`tests/vectors/signing_vectors.json`.
+[`PLANNED_CORE_PROFILES`](../src/profile.rs) is empty because all eight core profiles are accepted.
+
+The source of the profile IDs and descriptors is `did_sdk::profile`; this document mirrors that
+code. A change to an ID/version or policy is a new profile version, not an edit to an existing
+one.
+
+### Frozen core profile catalogue
+
+`format` is AnchorClaim, W3cVc or ProviderVc. `subjectHost` values are:
+
+- **Required** — the signed claims carry a `subject_host`. For a Host subject it is the same Host
+  (the claims record `subject_host`, `host_id` and the Host execution proof's HostID must agree).
+- **BoundByHostBinding** — the signed claims carry a `subject_host`, and it must match the Host
+  named by the subject's active PrincipalHostBinding.
+- **AnyActiveHostBinding** — no fixed `subject_host`; the subject is a Service/Participant/
+  authority-defined HostedPrincipal and verification requires at least one active
+  PrincipalHostBinding for it. The Host executing the specific action is proven by that action's
+  Host proof.
+- **Forbidden** — no `subject_host`; the subject is a Resource.
+
+| Profile ID (exact) | Semantic kind | Category / format | Subject | Issuer authority | subjectHost | In CORE now |
+|---|---|---|---|---|---|---|
+| `host.key-binding/v2` | HostKeyBinding | VC / ProviderVc | Host | HostSelf | Required | yes |
+| `host.principal-binding/v2` | PrincipalHostBinding | VC / ProviderVc | HostedPrincipal | PrincipalAuthority | BoundByHostBinding | yes |
+| `host.identity-anchor/v2` | HostIdentityAnchor | Anchor / AnchorClaim | Host | HostSelf | Required | yes |
+| `anchor.email-binding/v2` | EmailBinding | Anchor / AnchorClaim | Address | GatewayService | BoundByHostBinding | yes |
+| `anchor.domain-control/v1` | DomainControl | Anchor / AnchorClaim | Resource | GatewayService | Forbidden | yes |
+| `credential.email-binding-vc/v1` | EmailBindingVc | VC / W3cVc | Address | GatewayService | BoundByHostBinding | yes |
+| `credential.service-identity-binding/v2` | ServiceIdentityBinding | VC / ProviderVc | Service | ChainOwnerAuthority | AnyActiveHostBinding | yes |
+| `credential.authority-delegation/v2` | AuthorityDelegation | VC / ProviderVc | HostedPrincipal | ChainOwnerGovernance | AnyActiveHostBinding | yes |
+
+The namespaces are part of the frozen IDs: `host.*` for the already-implemented Host profiles,
+`anchor.*` for chain-owner Anchor claims, `credential.*` for VCs. There is no alias lookup; a
+lookup is exact including the version suffix. Unknown profiles and unregistered planned profiles
+are rejected by every verifier.
+
+`credential.host-license/v2` and `credential.host-license-grant/v2` are owned by chain-sdk and are
+not did-sdk profiles. `host.key-agreement/v1` and `host.license-delivery/v1` are v8 Host wire
+types in did-sdk, not entries in `ProfileRegistry::CORE`.
+
+### Host evidence for Provider-format and host-grounded profiles
+
+The Provider-format profiles in the Provider-format sections below, and the W3C/anchor profiles
+that describe their own Host-proof fields below, carry the following evidence. A record that only has an unsigned
+`issuer_host` field, only a legacy hostless signature, or a hostless assertion is not this
+profile and is rejected.
+
+1. **issuerHost** — a `HostRef` `{host_id, host_key_binding_hash}` in the signed claims. HostID
+   is the Host's Ed25519 `did:key` (also its execution key); there is no separate `host_did` or
+   generation field.
+2. **Host execution proof** — a `HostExecutionProof` produced by that issuer Host with:
+   - `profile` = `host.execution-proof/v2`;
+   - `purpose` = the profile's issue purpose: the profile ID with its `/vN` suffix removed,
+     followed by `.issue` (for example `credential.service-identity-binding/v2` becomes
+     `credential.service-identity-binding.issue`);
+   - `payload_hash` = `blake2b:` + BLAKE2b-256 of the exact profile signing input specified in
+     the Common Provider VC envelope below or the corresponding W3C/anchor section;
+   - `host_id` and `host_key_binding_hash` equal to the signed `issuer_host`;
+   - `issued_at` and the 32-byte hex `nonce` present, and signature verified by the HostID key;
+     Host currentness remains checked by the caller's profile/authority validator.
+3. **Authority proof** — the profile's authority proof, separate from the Host proof. It signs the
+   same complete profile signing input and therefore covers issuerHost and, when present,
+   `subject_host`. The authority is never inferred from the Host proof. The issuer authority,
+   role, registry and HostBinding checks remain profile-owned; there is no issuer allowlist.
+4. **subjectHost** — required, bound, any-active or forbidden exactly as the catalogue says. It
+   is a stable HostID (an Ed25519 `did:key`).
+
+The issuer authority and the Host proof are independently verified. A valid Host proof does not
+make an unauthorized authority valid, and a valid authority signature does not excuse a missing or
+stale Host proof.
+
+### Common Provider VC envelope
+
+The Provider-format VCs `credential.service-identity-binding/v2` and
+`credential.authority-delegation/v2` use this envelope. The v8 Host profiles
+`host.key-binding/v2`, `host.principal-binding/v2` and `host.identity-anchor/v2` have their own
+wire shapes in §12 and §2.3; they are not
+Provider-claims envelopes and are not restated here. `credential.host-license/v2` belongs to
+chain-sdk.
+
+```json
+{
+  "profile": "<exact profile ID/version>",
+  "claims": { "...": "profile-specific fields, including issuer_host" },
+  "authority_proof": { "scheme": "<profile-defined>", "data": { "...": "profile-defined" } },
+  "issuer_host_proof": { "...": "HostExecutionProof" }
+}
+```
+
+- `profile` MUST equal the exact profile selected by the verifier.
+- `claims` is a JSON object containing the profile-specific claims, the signed `issuer_host`
+  HostRef, `subject_host` when the profile's policy requires it, the profile's authority/subject
+  fields, and all profile lifecycle fields. Unknown fields are rejected, not ignored.
+- `authority_proof` is a typed `{scheme, data}` object. The scheme fixes the signature algorithm
+  and key decoding; data MUST include the signer reference and the signature. The signer MUST be
+  the authority named by the signed claims. The scheme algorithm/signer rules are frozen with the
+  profile's claims; the provider verifier owns authority role/currentness lookup.
+- `issuer_host_proof` is the HostExecutionProof described in the Host evidence section above.
+
+The exact signed bytes for both `authority_proof` and `issuer_host_proof` are:
+
+```text
+ProviderCredentialClaims-v1
+<exact profile ID/version>
+<canonical_json(claims)>
+```
+
+The domain line, profile line and canonical claims each end with a single LF. The trailing LF after
+the canonical JSON is part of the signed bytes. `canonical_json` is the deterministic canonical
+JSON already used by did-sdk's keyvault core (sorted object keys, no insignificant whitespace,
+standard JSON string/number encoding, unsigned integers for all numeric fields, no floats). The
+proof object fields are not in the signed input. `issuer_host_proof.payload_hash` is
+`blake2b:` + lowercase hex of BLAKE2b-256 over exactly these bytes, and its `purpose` is the
+profile's issue purpose as defined in the Host evidence section above.
+
+No claim may be added outside this signed input. Fields in `authority_proof.data` or in
+`issuer_host_proof` that alter the meaning of the credential are not signed by the authority
+proof; only the registered proof scheme and the signed claims may be consulted.
+
+#### ServiceIdentityBinding v2 (implemented)
+
+Profile: `credential.service-identity-binding/v2`. Purpose:
+`credential.service-identity-binding.issue`. Authority proof scheme:
+`chain-account-sr25519-v1`, with `data = { "signer": "<SS58>", "signature": "<lowercase hex>" }`.
+The signer MUST equal `claims.authority`.
+
+`claims` is exactly:
+
+| Field | Type | Rule |
+|---|---|---|
+| `binding_id` | string | non-empty single-line binding nonce/id |
+| `service_id` | string | canonical did:web ServiceID |
+| `verification_method` | string | full verification-method DID URL of this role within the ServiceID document; must belong to `service_id` |
+| `role` | string | `service` or `issuer` |
+| `scope` | string, issuer role only | required and non-empty for `issuer`; must be absent for `service` |
+| `authority_kind` | string | must be `chain_account` |
+| `authority` | string | SS58 chain-account authority; must equal `authority_proof.data.signer` |
+| `issued_at` | unsigned integer | Unix seconds |
+| `valid_from` | unsigned integer | Unix seconds; must be greater than zero |
+| `valid_until` | unsigned integer, omitted if absent | Unix seconds; omitted or `0` means no expiry |
+| `epoch` | unsigned integer | delegation epoch |
+| `issuer_host` | HostRef | Host that executed the authority's issuance; must equal `issuer_host_proof` |
+
+Validation and timing: proof verification covers the authority signature and the issuer Host proof
+over the claim input. The credential is active when `valid_from <= now` and `valid_until` is
+absent, zero, or `now <= valid_until`. The root/platform authority role, the authority's Host
+currentness, and the Service's active PrincipalHostBinding are profile/authority verifier
+responsibilities, not assumptions of the built-in proof check. `subject_host` is absent for this
+profile (`AnyActiveHostBinding`).
+
+The legacy `subject_did` / `binding_target` / `roles` / `scope_kind` / `scope_id` description and
+the old line-based binding preimage are not accepted as this profile; v2 uses the canonical
+Provider claims envelope and the fields above.
+
+#### AuthorityDelegation v2 (implemented)
+
+Profile: `credential.authority-delegation/v2`. Purpose:
+`credential.authority-delegation.issue`. Authority proof scheme:
+`chain-account-sr25519-v1`, with `data = { "signer": "<SS58>", "signature": "<lowercase hex>" }`.
+The signer MUST equal `claims.issuer`.
+
+Owner decision B (stable participant upgrade) merges the two legacy
+`PlatformAuthorityDelegation-v1` formats. The delegate is a stable chain-owner participant:
+`delegate_participant_id` MUST map to the delegate SS58 in the authority's participant registry,
+and verification requires an active PrincipalHostBinding for that participant. The profile's
+subjectHost policy is `AnyActiveHostBinding`, so there is no fixed `subject_host` in these claims;
+the Host executing a particular action is proven by that action's Host proof.
+
+`claims` is exactly:
+
+| Field | Type | Rule |
+|---|---|---|
+| `issuer` | string | root/governance SS58 authority; must equal `authority_proof.data.signer` |
+| `delegate` | string | delegated operator SS58; must be a valid SS58 |
+| `delegate_participant_id` | unsigned integer | stable chain-owner participant ID; its operator MUST equal `delegate` |
+| `delegation_mode` | string | `platform_record` or `validity` |
+| `service_kind` | string, platform_record only | non-empty single-line service kind |
+| `scope_id` | string, platform_record only | non-empty single-line platform scope |
+| `delegation_id` | string, validity only | non-empty single-line delegation id |
+| `service_id` | string, validity only | non-empty single-line ServiceID scope |
+| `valid_from` | unsigned integer, validity only | Unix seconds |
+| `valid_until` | unsigned integer, validity only | Unix seconds; `0` means no expiry |
+| `epoch` | unsigned integer, validity only | delegation epoch |
+| `issuer_host` | HostRef | Host that executed the root's issuance; must equal `issuer_host_proof` |
+
+Mode rules:
+
+- `platform_record` requires `service_kind` and `scope_id` and forbids the validity/delegation
+  fields. It has no embedded expiry; the authority's platform-authority record active state is the
+  revocation/currentness input.
+- `validity` requires `delegation_id`, `service_id`, `valid_from`, `valid_until` and `epoch` and
+  forbids `service_kind`/`scope_id`. `valid_until` must be `0` or not before `valid_from`.
+
+Proof verification (`verify_proofs`) checks the registered profile, claim shape, root sr25519
+signature and issuer Host proof over the canonical Provider claims signing input above. B-upgrade authority currentness is
+checked through `AuthorityDelegationVerificationContext`:
+`verify_with_context` requires `delegate` to equal the authority-resolved participant operator and
+the claims of a verified active PrincipalHostBinding naming the participant (with
+`subject_kind = participant`, `subject_id = delegate_participant_id`). For `platform_record` the caller
+supplies the authority record active flag; for `validity` the time window is checked. The caller must resolve the
+participant↔operator mapping, verify the supplied PrincipalHostBinding through the authority's
+HostBinding verifier (the context carries those verified claims), and check root/governance
+authority role and Host-key currentness.
+
+#### HostLicense v2 (external to did-sdk)
+
+HostLicense is not a did-sdk credential profile in v8 and is not in `ProfileRegistry::CORE`.
+chain-sdk defines and verifies the current `credential.host-license/v2` Provider VC and its
+`credential.host-license-grant/v2` issuance carrier. The issuer is a ServiceID did:web
+verification method with role `issuer` and scope `mail`; the licensed Host adds a
+HostExecutionProof over the same claims. did-sdk supplies only the Host-side recipient material:
+the Host-signed HostKeyAgreement binding (`host.key-agreement/v1`) and the
+`host.license-delivery/v1` envelope (see §6.6).
+
+The former did-sdk HostLicense v1, HostLicenseIssuerBinding, embedded issuer chain and
+`credential.host-license-grant/v1` carrier (including their grant helpers and FFI) are retired.
+
+### W3C and Anchor Host evidence
+
+#### EmailBindingVC v1 (implemented)
+
+Profile: `credential.email-binding-vc/v1`. The credential remains a W3C VC with the normal
+`@context`/`id`/`type`/`issuer`/`issuanceDate`/`credentialSubject`/`credentialStatus`/`proof`
+fields. Its `type` array MUST contain `VerifiableCredential` and end with `EmailBindingVC`.
+
+The issuer-signed `credentialSubject` object MUST contain:
+
+| Field | Type | Rule |
+|---|---|---|
+| `profile` | string | exact `credential.email-binding-vc/v1` |
+| `issuer_host` | HostRef | Host that executed the Gateway issuer's issuance |
+| `subject_host` | string | HostID whose active PrincipalHostBinding covers the subject Address |
+| `email` | string | already canonical lower-case bare addr-spec (the Address principal ID) |
+
+Additional subject claims such as the address key `id` and `binding` remain allowed; top-level
+`credentialStatus` remains the standard W3C status field. The issuer `proof` covers every
+credentialSubject field including the profile/host
+evidence and all other signed body fields. The separate top-level VC extension field `host_proof`
+carries a `HostExecutionProof`:
+
+- purpose = `credential.email-binding-vc.issue`;
+- payload hash = BLAKE2b-256 of `vc_signing_input` (the issuer signing input over the VC body with
+  the issuer proof and `host_proof` excluded);
+- its HostRef must equal `credentialSubject.issuer_host`;
+- `host_proof` is a proof extension and is excluded from the VC body hash and issuer signing input.
+
+The generic `verify_vc` path rejects an `EmailBindingVC` without this host evidence and verifies
+the Host proof for a host-grounded one. Issuer authority checks (Gateway Service), Host-key
+currentness, the subject Host's active PrincipalHostBinding, and the EmailBinding Anchor's
+status/revocation remain the caller/profile verifier responsibilities. The old hostless
+`EmailBindingVC` shape is not a current profile.
+
+`DidSdk::issue_email_binding_vc` takes a live issuer `HostContext`, normalizes the email, creates
+the profile subject with the current `issuer_host`, issues through the normal service-VC path and
+then attaches the separate Host proof. It does not bypass the issuer authority or status checks
+listed above.
+
+#### Anchor profiles
+
+Profiles and issuer Host proof purposes:
+
+| Profile | Purpose | Subject type | subjectHost |
+|---|---|---|---|
+| `anchor.email-binding/v2` | `anchor.email-binding.issue` | Address (Email) | required |
+| `anchor.domain-control/v1` | `anchor.domain-control.issue` | Resource (Domain) | forbidden |
+
+The stored `AnchorRecord` gains optional fields `profile`, `issuer_host`,
+`issuer_host_proof` and `subject_host` (serde skips them when absent for old records). Current
+records for these two profiles MUST carry `profile`, `issuer_host` and `issuer_host_proof`;
+`subject_host` is a valid HostID for EmailBinding and absent for DomainControl. The
+chain-owner AnchorProof covers the complete stored record, including these fields and lifecycle
+state.
+
+EmailBinding anchor v2 carries the `keyAgreementPublicKey` field in `record.public_payload`:
+
+```json
+{"did":"did:key:...","keyAgreementPublicKey":"<unpadded base64url of the 32-byte X25519 public key>"}
+```
+
+`record.public_payload` must contain exactly these two string fields. The EmailBinding v2
+preimage is `EmailBinding-v2\n{did}\n{email}\n{issuer_did}\n{keyAgreementPublicKey}\n`
+(`email` canonical lower-case; `keyAgreementPublicKey` canonical unpadded base64url, 43
+characters); its BLAKE2b-256 `payload_hash` covers the key. There is no separate address
+key-agreement proof type and no `KeyEncryption` claim/profile. EmailBinding v1 is not accepted.
+The Host evidence claims include `public_payload` and `payload_hash`, so the issuer Host proof
+covers the key as well; the AnchorProof covers the complete stored record.
+
+The issuer Host proof signs this canonical input:
+
+```text
+AnchorHostEvidence-v1
+<exact profile ID/version>
+<canonical_json(AnchorHostEvidenceClaims)>
+```
+
+`AnchorHostEvidenceClaims` is exactly `anchor_type`, `issuer_did`, `payload_hash`, `subject`,
+`subject_host`, `service_id`, `delegated_by_did`, `public_payload` and `issuer_host` (optionals
+serialize as `null`; all fields are committed). It excludes chain-owner record metadata such as
+`anchor_id`, `submitter_id`, creation/validity timestamps and revocation state, which the
+AnchorProof covers.
+`issuer_host_proof.payload_hash` is over the canonical input and its HostRef must equal
+`issuer_host`.
+
+The EmailBinding v2 and DomainControl v1 type-level preimages and payload hash are above. The
+record subject must match the claim context (Email for the Address profile, Domain for
+DomainControl); the Address profile requires a valid `subject_host`, DomainControl forbids it.
+Current acceptance goes through `AnchorVerifier` with the `AnchorProofRoots` from the Host-signed
+`host-trust-roots` document: the registered claim verifier enforces the profile, subject rules,
+Host proof and type-level claim; the caller then verifies issuer authority, Host-key currentness
+and the subject Address's active PrincipalHostBinding. The former public direct claim-helper
+entry points are removed and remain private claim helpers only.
+
+`HostIdentityAnchor` v2 is the third host-grounded Anchor claim; its initial-only shape is
+specified in §14.
+
+### Extension rule
+
+The core registry accepts only the eight exact profiles above. Extension or
+authority-defined profiles are rejected by default. Accepting an extension requires an explicit
+registered descriptor with its exact ID/version, authority, format, subjectHost policy and
+verifier; no "unknown type" or "registered in chain-owner" fallback is acceptance. Retired
+profiles (including generic host-profile VCs, SD/selective VCs, IssuedVc, VP/selective-disclosure,
+SelfAssertedCredential and Custom/unknown anchors) are not accepted by the new host-grounded
+profiles.
+
+### Registry behavior
+
+`ProfileRegistry::CORE` contains all eight implemented owner-approved profiles: the three Host
+profiles, ServiceIdentityBinding v2, EmailBindingVC v1, the three host-grounded Anchor profiles
+and AuthorityDelegation v2. `PLANNED_CORE_PROFILES` is empty and remains invisible
+to `lookup`, `for_kind` and `matches`. Implementing a profile means adding its claims, signing
+input, authority/host verifier, vectors and descriptor to `CORE` together; reserving an ID is not
+acceptance and must not be treated as one.
+
+### Resolved decision — AuthorityDelegation v2 merge
+
+Owner decision: **B — stable participant upgrade**. The merged v2 profile requires
+`delegate_participant_id`, requires that participant ID to map to the delegate SS58 in the
+participant registry, and requires an active PrincipalHostBinding for the participant. The
+`delegation_mode` field preserves the two legacy issuer/revocation rule sets
+(`platform_record` / `validity`). The frozen wire is in the AuthorityDelegation v2 section of
+this annex; the legacy
+`PlatformAuthorityDelegation-v1` formats remain historical and are not accepted as v2.
+
+### Remaining work to complete the freeze
+
+- Adopt the new AnchorRecord host fields and Host evidence in chain-owner/Gateway producers;
+  until then, no current host-grounded Anchor profile can be produced end to end.
+- Adopt AuthorityDelegation v2 (B semantics) in chain-owner/Advanced: resolve the
+  participant↔operator registry mapping and supply the active PrincipalHostBinding and mode
+  currentness inputs to `verify_with_context`.
+- Add deterministic profile-specific test vectors (including AuthorityDelegation
+  authority proofs) and negative vectors for hostless, wrong-profile, wrong-authority and
+  stale-Host-key cases. The Provider-claims and Anchor-host-evidence signing inputs now have
+  cross-language golden vectors.
+- Keep `ProfileRegistry::CORE` as the only acceptance set; do not publish/tag/version-bump before
+  final release approval.
+
+---
+
+## 18. Anchor claim verification
+
+This section is the normative Anchor claim verification contract.
+
+Status: implementation contract for the two-stage Anchor verification layer.
+Host identity and trust-root details: §12 and §6.4.
+
+Anchor acceptance runs one fixed sequence owned by `did_sdk::AnchorVerifier`:
+
+1. **Proof stage / AnchorProof-v1**: a registered `AnchorProofVerifier` checks the proof version,
+   nonce, trusted signer root, exact signed `anchor_json` (`AnchorProof-v1` domain) and expected
+   anchor id. The trusted set is an `AnchorProofRoots` any-of set of Ed25519 `did:key` DIDs read
+   from the Host's signed `host-trust-roots` document. Nonce, signer, anchor-id and signature
+   failures are `AnchorProofError`; the proof is never re-signed or re-serialized.
+2. **Lifecycle**: `verify_anchor_active` rejects revoked or expired records at the caller's `now`.
+3. **Claim stage**: an `AnchorClaimVerifier` selected by the exact
+   `(AnchorType, Option<profile>)` key rebuilds the type-specific payload hash and verifies any
+   host-grounded evidence.
+
+The default registry is frozen to AnchorProof v1 plus:
+`EmailBinding` + `anchor.email-binding/v2`, `DomainControl` + `anchor.domain-control/v1`, and
+`HostIdentityAnchor` + `host.identity-anchor/v2`. `IssuedVc` is an explicit extension
+(`IssuedVcClaimVerifier`) and is not accepted until registered. Removed legacy AnchorType kinds
+no longer exist in the enum; unknown wire kinds fail to decode and unknown claim keys fail closed.
+
+The old public evidence entry points and the source-bound trust store are removed. The
+type-level and host-grounded claim helpers remain private and are used only by the registered
+verifiers.
+
+### API
+
+```rust
+use did_sdk::{
+    AnchorClaimContext, AnchorEvidence, AnchorProofRoots, AnchorVerifier, Expectation,
+};
+
+let roots: AnchorProofRoots = host_context.trust_roots().await?;
+let evidence = AnchorEvidence { anchor_json, proof };
+let verified = AnchorVerifier::new(roots).verify(
+    &evidence,
+    &Expectation::new(anchor_id, nonce),
+    &AnchorClaimContext::EmailBinding { did, email, key_agreement_public_key },
+    now,
+)?;
+let record = verified.record();
+```
+
+The caller supplies the proof roots, expected anchor id/nonce, claim context and `now`. The
+verifier performs no I/O. DomainControl TXT evidence and issuer authority/Host-key currentness
+and Address HostBinding currentness remain caller checks after a successful claim verification.
+
+#### Claim types
+
+| Anchor type | Evidence | Verification |
+|---|---|---|
+| `EmailBinding` anchor v2 | `did`, normalized email, `keyAgreementPublicKey` | Rebuild `EmailBinding-v2\n{did}\n{email}\n{issuer_did}\n{keyAgreementPublicKey}\n`, hash with BLAKE2b-256, compare `payload_hash`, and require `record.public_payload` to be exactly `{"did","keyAgreementPublicKey"}` matching the context |
+| `DomainControl` | domain, resolved TXT records | Rebuild `DomainControl-v1\n...`, compare `payload_hash`, require `_email-verification.<domain>` = `ev-anchor=chain:<anchor_id>` |
+| `IssuedVc` (extension) | VC | Explicit `IssuedVcClaimVerifier` opt-in; reuse the VC anchor binding check (`anchor_id`, type, issuer, payload hash) |
+| `HostIdentityAnchor` | full Host-signed initial anchor in `record.public_payload` | Verify the Host proof, rebuild the claim hash, and check the record issuer/subject; the v2 profile is initial-only |
+
+Preimage bytes end in a trailing newline. Email is trimmed/lowercased and must contain exactly one
+`@`; domain is trimmed/lowercased. Fields must not contain newlines.
+
+EmailBinding anchor v2 wire form (the only accepted EmailBinding claim):
+
+- profile `anchor.email-binding/v2`, anchor type `EmailBinding`, subject `Email(<email>)`;
+- `record.public_payload` is exactly
+  `{"did":"<did:key:...>","keyAgreementPublicKey":"<32-byte X25519 public key>"}`;
+- `keyAgreementPublicKey` is the canonical **unpadded base64url** encoding of the 32-byte X25519
+  public key (43 characters, no `=`); padded, standard-base64, wrong-length and all-zero values
+  fail closed;
+- `payload_hash` is `blake2b:` + lowercase hex BLAKE2b-256 of the five-line
+  `EmailBinding-v2` preimage above. The preimage covers `did`, canonical `email`, the record
+  issuer DID and `keyAgreementPublicKey`;
+- the Host evidence claims include `public_payload` and `payload_hash`, so the issuer Host proof
+  covers the key as well; the complete stored record is covered by the AnchorProof.
+
+EmailBinding v1 and the retired `KeyEncryption` claim/profile are not accepted. There is no
+separate address key-agreement proof type: the X25519 key belongs to the EmailBinding anchor v2
+claim.
+
+#### Host-grounded core Anchor profiles
+
+`EmailBinding` anchor v2 and `DomainControl` v1 carry `profile`, `issuer_host`,
+`issuer_host_proof` and (for the Address profile) `subject_host` in `AnchorRecord`.
+`AnchorHostEvidenceClaims::signing_input(profile)` defines the Host proof input
+(`AnchorHostEvidence-v1`) over the immutable claim evidence. The registered claim verifiers
+require the exact profile, subjectHost rule, record subject, Host proof and type-level claim.
+EmailBinding v2 additionally requires the exact `public_payload` and includes the key in the
+payload hash; EmailBinding v1 and `KeyEncryption` are not accepted.
+
+The caller first runs `AnchorVerifier` and then verifies issuer authority, Host-key currentness
+and Address HostBinding currentness. Typed claim access (`VerifiedAnchor::claim_as`) exposes
+the verified claim only after all three stages succeeded.
+
+#### Lifetime / status separation
+
+`AnchorClaimError` covers malformed evidence and claim mismatch; `AnchorProofError` covers proof
+version/nonce/roots/signature/anchor-id failures; lifecycle errors are
+`AnchorVerificationError::{AnchorRevoked, AnchorExpired}`. None of these includes VC issuer
+authorization, service authorization or `credentialStatus`; those remain separate caller checks.
+
+#### DomainControl TXT evidence
+
+DNS resolution is a host/transport concern. The host supplies the TXT strings resolved for the
+domain. The claim verifier requires one value equal to
+`domain_control_txt_value(anchor.anchor_id)`. The expected DNS name is exposed by
+`domain_control_txt_name(domain)` for logging/diagnostics without requiring DNS in the SDK.
+
+#### IssuedVc extension
+
+`IssuedVc` remains an explicit extension, not part of the default core anchor catalog. Callers
+that accept it must register `IssuedVcClaimVerifier`; the helper calls the strict VC anchor
+binding check and does not verify the VC's own proof or issuer authorization.
+
+#### HostIdentityAnchor evidence
+
+`HostIdentityAnchor` is special because its complete Host-signed claim is carried in
+`record.public_payload`. The registered claim verifier parses that field, validates the Host
+proof via `HostIdentityAnchor::verify_host_proof`, checks that the record issuer is the HostID
+(an Ed25519 `did:key`) and the record subject is `Host(host_id)`, and compares
+`record.payload_hash` with the claim hash. `AnchorClaimContext::HostIdentityAnchor` has no
+previous-anchor fields.
+
+HostIdentityAnchor v2 is initial-only: the claim has a current `host_key_binding` and required
+`initial_authority_host_bindings`; it has no `previous_anchor_id`, generation or update form.
+Initial authority HostBinding proof signatures, authority currentness, chain-owner current
+pointer, and lifecycle state are not checked by the claim layer. For an initial anchor the caller
+must also verify the authority HostBindings with `HostIdentityAnchor::verify_initial` (or the
+chain-owner authority verifier) and verify authority currentness; the claim check here only
+validates the embedded claim shape and Host proof.
+
+### Ownership boundary
+
+- did-sdk: AnchorProof-v1 proof verification, lifecycle and type-level claim checks, local root
+  and claim-registry checks.
+- chain-owner: Anchor body/type registry, storage, lifecycle, AnchorProof signer.
+- chain-sdk/host: fetch attested evidence and resolve DNS/authority data; must pass the Host's
+  signed `AnchorProofRoots` to the did-sdk verifier and must not replace its trust roots or claim
+  validation.
+
+AIMail's `aimail-protocol` re-exports the claim preimage builders, DNS TXT challenge helpers,
+`payload_hash` and `AnchorType` from did-sdk, and calls the same `AnchorVerifier` primitives.
+Product repositories must not reintroduce call-site-specific claim encoders or claim-type
+definitions.
+
+### Tests
+
+The Rust implementation tests cover canonical preimages, hash matching, changed evidence,
+DomainControl TXT presence/mismatch, type mismatch, IssuedVc extension opt-in,
+HostIdentityAnchor initial claims, root validation and proof failures. Integration tests
+in `tests/anchor_verifier.rs` cover the fixed two-stage order, exact registry matching, unknown
+claim fail-closed behavior and removed AnchorType wire kinds. The lifecycle and VC-binding tests
+are in `tests/anchor_verification.rs`.
+
+---
+
+## 19. Selective-disclosure interoperability
+
+This section is the normative selective-disclosure interoperability contract shared with chain-sdk.
+
+This document fixes the byte-level contract between `did-sdk` and `chain-sdk` for VC-native
+salted-hash selective disclosure. Both sides must use the same primitives; no independent
+implementations are permitted.
+
+Related: [ChainSdk Interface Contract](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.md).
+
+---
+
+### Disclosure
+
+JSON array:
+
+```json
+["<base64url(salt)>", "<claim_name>", <claim_value>]
+```
+
+- `salt`: 16 bytes from a CSPRNG, stored as canonical base64url without padding. The canonical
+  spelling is enforced: padding, non-canonical encodings and decoded lengths other than 16 bytes
+  are rejected.
+- `claim_name`: non-empty UTF-8 string.
+- `claim_value`: any JSON value. The hash input distinguishes its type explicitly; see the
+  `_sd` Hash section above.
+
+`Disclosure` lives in `did-sdk`; salt and hash primitives live in did-sdk's internal
+`did_sdk::keyvault_core::sd` module.
+
+---
+
+### `_sd` Hash
+
+For a disclosure with raw 16-byte salt, UTF-8 name and JSON value:
+
+```text
+SHA-256(
+    "did-sdk/sd/v2\0" ||
+    u32be(salt_len) || salt(16 raw bytes) ||
+    u32be(name_len) || UTF-8(name) ||
+    type_tag || u32be(value_len) || value_bytes
+)
+```
+
+- `u32be` is an unsigned 32-bit big-endian length in bytes. `name_len` is the UTF-8 byte length of
+  the name, and `value_len` is the byte length of the encoded value.
+- `type_tag` is one byte: `0` null, `1` false, `2` true, `3` number, `4` string, `5` array,
+  `6` object.
+- For `null`, `false` and `true`, `value_len` is `0` and there are no value bytes.
+- For numbers, `value_bytes` is the number's JSON serialization as produced by `serde_json`.
+- For strings, `value_bytes` is the raw UTF-8 bytes of the string (without JSON quotes).
+- For arrays and objects, `value_bytes` is compact canonical JSON with object keys sorted at every
+  level and no insignificant whitespace. Arrays preserve element order.
+- The domain separator is the literal ASCII bytes `did-sdk/sd/v2` followed by one NUL byte.
+- The disclosure's salt string is canonical base64url-decoded first; the hash input includes the
+  resulting 16 raw bytes, never the base64url text.
+- Salt length is a fixed-length field and must be exactly 16. The hash primitive rejects any other
+  salt length.
+
+`H` is the resulting 32-byte SHA-256 digest.
+
+- `_sd` stores the canonical unpadded base64url of `H`;
+- `credentialSubject._sd_alg = "sha-256-v2"`;
+- each VC and each attribute has an independent 16-byte CSPRNG salt;
+- verification rejects a disclosure whose salt is not canonical unpadded base64url or does not
+  decode to exactly 16 bytes;
+- `sha-256-v2` is the only supported `_sd_alg`.
+
+---
+
+### `vp_sd_v1` Signing Input
+
+```text
+VP-SD-v1
+{holder}
+{challenge}
+{domain}
+{disclosures_hash}
+{vc_hash_1}
+{vc_hash_2}
+...
+```
+
+- `vc_hash`: BLAKE2b-256 **lowercase hex** (64 characters, no `blake2b:` prefix) of the full VC's
+  compact JSON (`serde_json::to_vec` representation, including its proof, `credentialStatus`
+  (when present) and `anchor_id` fields
+  when present);
+- `disclosures_hash`: SHA-256 **lowercase hex** (64 characters) of the canonical JSON of the
+  disclosure array. The canonical JSON is compact, sorts object keys recursively, preserves
+  disclosure order, and keeps each disclosure as the three-element array
+  `[salt, name, value]` with the canonical salt string;
+- order of `vc_hash` matches `verifiableCredential`;
+- no trailing newline.
+
+The only implementation is `did_sdk::keyvault_core::signing_input::vp_sd_v1`; `chain-sdk` calls
+it through `did_sdk::keyvault_core`.
+
+---
+
+### VP Shape
+
+```json
+{
+  "holder": "did:key:...",
+  "verifiableCredential": [ ... ],
+  "challenge": "...",
+  "domain": "...",
+  "disclosures": [ ["salt", "name", "value"] ],
+  "proof": {
+    "type": "Ed25519Signature2020",
+    "verificationMethod": "...",
+    "jws": "..."
+  }
+}
+```
+
+- if `disclosures` is present (including `[]`), the holder signs with `vp_sd_v1`;
+- if `disclosures` is absent, the VP is an ordinary VP signed with `vp_v1` for backward
+  compatibility;
+- `proof.jws` is base58btc in the POC, consistent with `did-sdk`.
+- each disclosure salt is stored in canonical unpadded base64url; a verifier rejects invalid
+  encodings or a decoded length other than 16 bytes.
+
+---
+
+### Verification Order and Shared Grouping
+
+Before proof or disclosure processing, `verify_vp` rejects a VP with more than 256 credentials,
+more than 8,192 disclosures, or a serialized JSON size above 16 MiB (16,777,216 bytes), and returns
+`InvalidArgument`. These bounds are enforced by verification; the VP builders do not apply them.
+The holder and each presented VC must still verify within those bounds.
+
+1. `challenge` equals the expected value;
+2. the holder DID resolves and the holder proof verifies over `vp_sd_v1` (or `vp_v1` when
+   `disclosures` is absent), using the holder document's authentication method;
+3. each VC verifies, including its issuer proof, dates, and selective-disclosure structure: an
+   `_sd` array requires `_sd_alg = "sha-256-v2"`, and an unsupported or missing `_sd_alg` is
+   rejected (`sd_alg_unsupported`);
+4. every disclosure hash must match the `_sd` set of exactly one presented VC under the grouping
+   rule below;
+5. a disclosure hash matching no VC is `disclosure_hash_mismatch`, and one matching more than one
+   VC is `disclosure_ambiguous`;
+6. a duplicate name within the matched VC is rejected (`disclosure_duplicate`), while the same
+   attribute name may be disclosed from different VCs when its hash resolves to each VC
+   independently;
+7. a disclosure name that also appears as a top-level plaintext property of the matched VC's
+   `credentialSubject` is rejected with `InvalidArgument`; this is not a `disclosure_*` code;
+8. anchor / revocation checks are performed by `chain-sdk` separately; `did-sdk` performs none.
+
+**Shared grouping rule.** `build_vp_selective` and `verify_vp` invoke the same grouping routine.
+The builder runs it before requesting confirmation and signing, so it does not produce a VP that
+the verifier rejects for disclosure attribution. For each disclosure:
+
+- its recomputed hash must appear in exactly one presented VC's `_sd` set (matching more than one
+  is `disclosure_ambiguous`, matching none is `disclosure_hash_mismatch`);
+- a repeated name within that VC is `disclosure_duplicate`;
+- a disclosure name present in plaintext at the top level of that VC's `credentialSubject` is
+  rejected with `InvalidArgument`.
+
+The same name may be disclosed from different VCs when each disclosure's hash resolves to its own
+VC. Repeating the same stored VC in a selective request can make identical `_sd` hashes match
+multiple credential slots and is therefore rejected as ambiguous when a disclosure is being
+attributed.
+
+`did-sdk` returns matched disclosures per VC in `credential_disclosures`, aligned with the
+`credentials` result array. A disclosure hash that matches no VC is `disclosure_hash_mismatch`; a
+hash that matches more than one VC is `disclosure_ambiguous`.
+
+The VP `domain` is included in the holder signing input, but `verify_vp` does not accept or check
+an expected domain. Callers must compare `vp.domain` with their expected domain as part of
+acceptance.
+
+---
+
+### Error Codes
+
+| Code | Meaning |
+|---|---|
+| `disclosure_hash_mismatch` | recomputed hash is not in `_sd` |
+| `disclosure_duplicate` | same attribute disclosed twice within one VC |
+| `disclosure_ambiguous` | recomputed hash matches more than one presented VC |
+| `disclosure_missing` | requested/required disclosure is absent |
+| `sd_alg_unsupported` | `_sd_alg` is missing or not `sha-256-v2` |
+
+Plaintext/disclosure name overlap is rejected by the shared grouping rule as `InvalidArgument`
+rather than a disclosure-named code. A missing or unsupported `_sd_alg` is reported as
+`sd_alg_unsupported`.
+
+---
+
+### Privacy Boundary
+
+Selective disclosure prevents hidden-claim disclosure, forged claims, cross-VC linkage (distinct salts) and
+dictionary attacks. It does **not** prevent linkability across presentations of the same VC,
+colluding verifiers reconstructing attributes, or verifier retention of disclosed values.
+
+BBS+ is not part of this contract. Any future upgrade must add a new, explicitly versioned
+mechanism and `_sd_alg` value rather than changing the v2 hash input or `vp_sd_v1`.
+
+---
+
+## 20. Chain-owner AnchorProof trust roots
+
+This section is the normative Chain-owner AnchorProof trust-root contract.
+
+Status: the former built-in and source-bound chain-owner trust-domain bundle is retired.
+AnchorProof verification and Host currentness use one `AnchorProofRoots` set read from the
+Host's signed `host-trust-roots` document; see §12.
+
+### Trust-root source
+
+A Host scope has one chain-owner trust domain: one any-of set of Ed25519 `did:key` AnchorProof
+signers. There is no `source_id`, domain selector or m-of-n threshold.
+
+- The Host main first-provisions `host-trust-roots/current` from an explicit
+  `TrustRootSource::File(path)` or, when no file is specified, the compile-time bundle
+  (`TrustRootSource::Compiled`). An explicit file is used exclusively and any failure never falls
+  back to the compiled bundle.
+- After the first successful write the Host reads only the signed store document. External files
+  may be deleted and are never consulted again.
+- `HostRuntime::replace_trust_roots` (Host main only) signs and atomically replaces the whole
+  set. The Host has one fixed HostKey: there is no HostDID rotation or older-signer fallback.
+  The document is signed by the current HostID key over the v2 `host-trust-roots` document.
+- An empty, missing, malformed or invalid root set fails closed. Only the Host document can
+  change the roots after provisioning.
+
+Clients obtain the verified set with `HostRuntime::trust_roots()` or
+`HostContext::trust_roots()` and pass it to `AnchorVerifier::new(roots)` or the Host currentness
+functions. The currentness functions take the same `&AnchorProofRoots`; there is no source-bound
+store or source id.
+
+### Compiled bootstrap bundle
+
+`TrustRootSource::Compiled` reads the release-build list in `src/host/trust_roots.rs`. It is only
+a first-provisioning input, never a runtime trust lookup. Release engineering supplies production
+roots before a release; an empty list fails initialization closed.
+
+The public chain-owner fixture root is compiled only for did-sdk unit tests or when the
+`development-chain-owner-roots` Cargo feature is explicitly enabled. Production builds must not
+enable that feature. chain-sdk forwards the same feature name for downstream test adapters.
+
+### Retired API
+
+The old source-bound trust-domain API and direct-evidence verification entry points are
+removed. Product verification starts at `AnchorVerifier` (with `AnchorProofRoots`); the
+low-level lifecycle helper `verify_anchor_active` and VC-binding helper
+`verify_vc_anchor_binding` remain explicit post-proof checks.
+
+### Current limits
+
+- Production roots are release-injected into the compiled bootstrap list; until then `Compiled`
+  initialization fails closed.
+- Threshold/m-of-n root signatures and old-root-signed rotation chains are not implemented;
+  updates replace the signed root set through `replace_trust_roots`.
+- AnchorProof root trust does not imply governance-root trust or Host authorization; those are
+  separate checks.

@@ -40,5 +40,5 @@ VC 校验结果、存储的 `vc_hash`、可披露属性，以及 VP 校验结果
 
 - [did-sdk README](../README_zh.md)
 - [DidSdk Interface Contract](../docs/DidSdk-Interface-Contract.md)
-- [Selective Disclosure Interop](../docs/selective-disclosure-interop.md)
+- [Selective Disclosure Interoperability](../docs/DidSdk-Interface-Contract.md#19-selective-disclosure-interoperability)
 - [did-sdk.toml.example](../did-sdk.toml.example)
