@@ -1,17 +1,22 @@
 # Credential Profile Registry
 
-Status: initial implementation in did-sdk. This document freezes the registry API and the
-currently registered profiles; it does not change any existing wire format.
+Status: v8 (2026-12-26). This document freezes the registry API and the currently registered
+profiles; it does not change any existing wire format.
 
-The final Credential/VC design defines ten core profiles. `did_sdk::ProfileRegistry::CORE`
+The current Credential/VC design defines eight core profiles. `did_sdk::ProfileRegistry::CORE`
 statically registers only profiles whose host-aware wire form and verification are implemented.
 Registration is by the exact on-wire profile string, including its version. Unknown and
 unregistered profiles are not accepted by a registered-profile verifier.
 
-The IDs, versions and descriptors of all ten core profiles are frozen in
-[Credential Profile Wire Contract — Initial Freeze](Credential-Profile-Wire-Contract.md). All ten
+The IDs, versions and descriptors of all eight core profiles are frozen in
+[Credential Profile Wire Contract — Initial Freeze](Credential-Profile-Wire-Contract.md). All eight
 are now implemented and registered; `PLANNED_CORE_PROFILES` is empty and is not an acceptance
 list.
+
+HostLicense is not a did-sdk profile in v8. The current `credential.host-license/v2` and
+`credential.host-license-grant/v2` belong to chain-sdk; did-sdk keeps only the recipient
+HostKeyAgreement binding (`host.key-agreement/v1`) and delivery envelope
+(`host.license-delivery/v1`). Those are Host wire types, not entries in this registry.
 
 ## Currently registered
 
@@ -25,8 +30,6 @@ list.
 | EmailBinding | `anchor.email-binding/v2` | Anchor claim | Address | Gateway Service | BoundByHostBinding |
 | DomainControl | `anchor.domain-control/v1` | Anchor claim | Resource | Gateway Service | Forbidden |
 | AuthorityDelegation | `credential.authority-delegation/v2` | Provider VC | HostedPrincipal | ChainOwner governance | AnyActiveHostBinding |
-| HostLicense | `credential.host-license/v1` | Provider VC | Host | Advanced Service | Required |
-| HostLicenseIssuerBinding | `credential.host-license-issuer-binding/v1` | Provider VC | Service | ChainOwner authority | AnyActiveHostBinding |
 
 No owner-approved core profile remains reserved or unregistered.
 
@@ -62,10 +65,7 @@ claim verifiers resolve the three host-grounded Anchor profiles through the regi
 the HostIdentityAnchor claim route reaches the same registry validation, it depends on the
 registry registration as well. `AuthorityDelegation::validate_shape` resolves the v2 profile
 through the registry; its B-upgrade participant/HostBinding currentness is supplied through
-`AuthorityDelegationVerificationContext`. `HostLicense::validate_shape` resolves the
-HostLicense profile through the registry and verifies the Advanced issuer DID proof, licensed
-Host proof and embedded SIB/AD proof signatures; root/chain currentness is supplied through
-`HostLicenseVerificationContext`.
+`AuthorityDelegationVerificationContext`.
 
 The same exact registered profile strings are accepted, and wrong or unknown profile strings still
 fail with the existing unsupported-profile errors.
@@ -74,12 +74,10 @@ fail with the existing unsupported-profile errors.
 
 - Adopt AuthorityDelegation v2 B semantics in chain-owner/Advanced: participant↔operator mapping,
   active PrincipalHostBinding and mode currentness inputs.
-- Adopt HostLicense v1 + its SIB/AD issuer chain in Advanced; the did-sdk profile is implemented
-  but issuance/consumption integration is still pending.
 - Chain-owner/Gateway callers must supply the new `AnchorRecord` host fields and use
   `AnchorVerifier` with the Host's signed `AnchorProofRoots` to produce/consume current
   host-grounded Anchors.
 - Define the explicit extension-profile registration/acceptance path.
 - General Credential/Anchor/VC/Profile/Proof envelope and issuer/verifier dispatch; the current
   registry is a core-profile catalog plus kind/membership check, not a generic credential engine.
-- Universal HostContext gating and ActorContext enforcement (separate work).
+- Universal HostContext gating (separate work).

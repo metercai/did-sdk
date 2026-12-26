@@ -1,17 +1,14 @@
 # Host Currentness Verification Contract (did-sdk)
 
-> **v8 correction (2026-12-25).** HostID is now the Host's Ed25519 `did:key` (HostID = HostDID).
-> HostKeyBinding is a single self-signed record; generation, rotation, previous-binding chains,
-> HostExecutionProof/HostRef/currentness generation pins and update HIA flows are removed.
-> For current wire shapes see the v8 remediation plan and `docs/Host-Identity-Contract.md`;
-> where this historical contract conflicts with v8, v8 wins.
+Status: v8 (2026-12-26). Implementation contract for currentness client verification. A v8 Host
+has one fixed HostKey and no generation, so there is no generation pin store. A currentness
+status binds to the HostID and the single HostKeyBinding hash.
 
-Status: implementation contract for the currentness client verification and local generation pin.
 Related design: `plans/2026-12-22-host-centric-credential-model-design.md` §3.7.1 / §6.4.
-Related Host contract: `impl/did-sdk/docs/Host-Identity-Contract.md`.
+Related Host contract: `Host-Identity-Contract.md`.
 
-chain-owner now exposes `GET /hosts/{host_id}/identity-status?nonce=...` and signs a fresh
-`AttestedHostIdentityStatus` with the G8 signer under the `HostIdentityStatus-v1` domain.
+chain-owner exposes `GET /hosts/{host_id}/identity-status?nonce=...` and signs a fresh
+`AttestedHostIdentityStatus` with an AnchorProof signer under the `HostIdentityStatus-v1` domain.
 chain-sdk exposes the proxy read/write methods and the Gateway exposes currentness and write
 proxy endpoints. did-sdk verifies currentness against the `AnchorProofRoots` read from the
 Host's signed `host-trust-roots` document (`Host-Identity-Contract.md`); no source id or
@@ -20,13 +17,13 @@ integration item.
 
 ## Goal
 
-A chain-owner-hosted `HostIdentityAnchor` current pointer is not proven fresh by an old Anchor G8
-proof. The client therefore requests a fresh, nonce-bound currentness status and verifies it
-locally. The chain-owner G8 signer signs the exact status JSON with a distinct currentness proof
-domain; historical Anchor attestations are not accepted as currentness proofs.
+A chain-owner-hosted `HostIdentityAnchor` current pointer is not proven fresh by an old
+AnchorProof. The client therefore requests a fresh, nonce-bound currentness status and verifies
+it locally. The chain-owner signer signs the exact status JSON with a distinct currentness proof
+domain; historical Anchor proofs are not accepted as currentness proofs.
 
-This module covers chain-owner-signed status verification and the client's per-HostID generation
-pin. Principal initial trust (authority HostBinding / initial HKB) is a later implementation phase.
+This module covers chain-owner-signed status verification. Principal initial trust (authority
+HostBinding / initial HKB) is a later implementation phase. There is no per-HostID generation pin.
 
 ## Wire types
 
@@ -35,10 +32,8 @@ Provider profile: `host.identity-status/v2`.
 ```json
 {
   "profile": "host.identity-status/v2",
-  "host_id": "host_...",
-  "host_did": "did:key:...",
+  "host_id": "did:key:...",
   "host_key_binding_hash": "blake2b:...",
-  "generation": 2,
   "current_anchor_id": "anchor-id",
   "status": "active",
   "issued_at": 1700000000,
@@ -46,8 +41,9 @@ Provider profile: `host.identity-status/v2`.
 }
 ```
 
-`status` is one of `active`, `retired`, `revoked`, `expired`. `valid_until` is optional; it bounds
-the validity of a currentness response or cache.
+`host_id` is the Host's Ed25519 `did:key` (also the HostKey public key). There is no `host_did`
+or generation field. `status` is one of `active`, `retired`, `revoked`, `expired`. `valid_until`
+is optional; it bounds the validity of a currentness response or cache.
 
 Attested wrapper:
 
@@ -73,7 +69,7 @@ HostIdentityStatus-v1
 {status_json}
 ```
 
-- The signature is Ed25519 by the chain-owner G8 signer (`did:key`).
+- The signature is Ed25519 by the chain-owner AnchorProof signer (`did:key`).
 - The signer must be in the `AnchorProofRoots` set read from the Host's signed
   `host-trust-roots` document; any root is accepted (any-of). Empty or untrusted roots fail
   closed. There is no `source_id` selector or source-bound trust store.
@@ -85,64 +81,48 @@ HostIdentityStatus-v1
   - validates proof version, nonce, trusted signer, signature, exact JSON parse, status field
     shapes and HostID;
   - returns the verified `HostIdentityStatus` without requiring it to be active.
-- `verify_current_active_host_identity(..., roots, now, pins)`
+- `verify_current_active_host_identity(attested, expected_nonce, expected_host_id, roots, now)`
   - performs the above verification;
-  - atomically observes the Host generation in `HostGenerationPinStore` (see below);
   - requires `status == active` and `valid_until == None || now < valid_until`;
-  - returns the active status or a typed error.
+  - returns the active status or a typed error. There is no generation pin step.
 - `verify_host_execution_against_status(proof, payload, status, now)`
   - requires an already-authenticated, active/unexpired status;
   - verifies the Host execution proof payload/signature and compares its `HostRef` with the status.
-- `verify_current_host_execution(..., roots, now, pins, proof, payload)` combines currentness
-  proof verification, pin update, active check and Host execution proof verification in one
-  client-side call.
+- `verify_current_host_execution(attested_status, expected_nonce, expected_host_id, roots, now, proof, payload)`
+  combines currentness proof verification, active check and Host execution
+  proof verification in one client-side call.
   Initial authority/HostBinding trust and role authorization remain caller responsibilities.
 - `HostCurrentnessError::UntrustedSigner { signer }` reports a signer outside the root set;
   there is no trusted-source id or separate no-signer error.
-- `HostIdentityStatus::matches_binding(&HostKeyBinding)` compares HostID, HostDID,
-  `host_key_binding_hash` and generation; callers use it to bind a currentness result to a Host
-  execution proof or credential.
-- `HostIdentityStatus::host_ref()` returns the compact `HostRef` for comparison with
-  `HostExecutionProof::host_ref()`.
+- `HostIdentityStatus::matches_binding(&HostKeyBinding)` compares HostID and
+  `host_key_binding_hash`; callers use it to bind a currentness result to a Host execution proof
+  or credential.
+- `HostIdentityStatus::host_ref()` returns `{host_id, host_key_binding_hash}` for comparison
+  with `HostExecutionProof::host_ref()`.
 - `HostIdentityStatus::is_active_at(now)` is a convenience predicate for callers that have already
   verified the proof.
 
 The currentness proof does not itself authorize a Host to act. Callers must check the HostBinding
 and credential profile rules.
 
-## Generation pin store
+## No generation pin (v8)
 
-`HostGenerationPinStore::observe_generation(host_id, generation)`:
-
-- atomically updates `host_id -> max(previous, generation)`;
-- rejects an incoming generation lower than the store pin with
-  `HostCurrentnessError::GenerationRollback`;
-- returns the effective pin.
-
-The pin is observed for authentic status responses **before** active/expired status checks. This
-ensures a revoked/expired higher generation cannot be bypassed by replaying an older active
-status.
-
-Implementations:
-
-- `MemoryHostGenerationPinStore` for tests and explicit in-memory clients;
-- `FileHostGenerationPinStore` with a private atomic file and an OS lock file; `observe_generation`
-  is serialized cross-process. The caller supplies the path.
-
-The default client should persist pins; `FileHostGenerationPinStore` provides the file-backed
-implementation. A production host chooses the path and protects it as trust state.
+The v8 Host has one fixed HostKey and no generation. The former `HostGenerationPinStore`,
+`MemoryHostGenerationPinStore`, `FileHostGenerationPinStore`, rollout pin checks and
+`HostCurrentnessError::GenerationRollback` are retired. Revocation status is still authoritative
+for the current HostID and HostKeyBinding; a revoked status must not be treated as current.
 
 ## Freshness and availability
 
 - The client/did-sdk generates a fresh nonce; chain-owner signs only the current status for that
   request. The proxy may omit, delay or replay responses, but cannot forge chain-owner signatures.
-- Nonce mismatch, expired `valid_until`, stale generation and untrusted signers fail closed.
+- Nonce mismatch, expired `valid_until`, a mismatched HostID or HostKeyBinding hash, and untrusted
+  signers fail closed.
 - Currentness depends on chain-owner availability. Offline/cached profiles must apply explicit
   TTL and fail-closed policy; this module does not silently accept stale statuses.
-- Any old Anchor/status G8 proof that does not use the currentness proof domain is not accepted.
+- Any old Anchor/status proof that does not use the currentness proof domain is not accepted.
 
 ## Tests
 
 Implemented unit tests cover valid proof, multiple trusted signers (any-of), nonce mismatch,
-tampered status, HostID mismatch, inactive status, expired status, generation rollback after an
-inactive status, and persistent file-pin rollback rejection.
+tampered status, HostID mismatch, inactive status and expired status.

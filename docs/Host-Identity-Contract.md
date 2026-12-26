@@ -1,21 +1,14 @@
-# Host Identity Implementation Contract (v1)
+# Host Identity Implementation Contract (v8)
 
-> **v8 correction (2026-12-25).** HostID is now the Host's Ed25519 `did:key` (HostID = HostDID).
-> HostKeyBinding is a single self-signed record; generation, rotation, previous-binding chains,
-> HostExecutionProof/HostRef/currentness generation pins and update HIA flows are removed.
-> For current wire shapes see the v8 remediation plan and `docs/Host-Identity-Contract.md`;
-> where this historical contract conflicts with v8, v8 wins.
+Status: v8 (2026-12-26). This is the current Host identity contract. HostID is the Ed25519
+`did:key` of one fixed HostKey; HostKeyBinding is `host.key-binding/v2`, HostExecutionProof is
+`host.execution-proof/v2`, HostRef is exactly `{host_id, host_key_binding_hash}`, and
+HostIdentityAnchor is `host.identity-anchor/v2` (initial-only). There is no generation, rotation,
+previous-binding chain or update-anchor flow. The summary and the HostKeyAgreement/HostLicense
+delivery boundary are in `DidSdk-Interface-Contract.md` (§2.3, §6.4–§6.6).
 
-Status: implementation baseline for the approved Host identity design.
-Related design: `plans/2026-12-22-host-centric-credential-model-design.md`.
-Related plan: `plans/2026-12-23-host-credential-implementation-plan.md`.
-Related currentness contract: `impl/did-sdk/docs/Host-Currentness-Contract.md`.
-Production targets and deployment configuration:
-`plans/2026-12-23-host-production-targets-and-configuration.md`.
-
-This document freezes the byte-level and runtime contracts already implemented or required by the
-Host identity core. It is not a profile/VC contract for the later Credential engine phase except
-where `HostKeyBinding` is specified.
+Related contracts: `Host-Currentness-Contract.md`, `Host-Identity-Anchor-Contract.md`,
+`Principal-Host-Binding-Contract.md`.
 
 ## 1. Host fingerprint providers
 
@@ -52,8 +45,8 @@ Implementation notes:
   provider that every container on the same host could share.
 - The composite provider requires both factors:
   - At explicit initialization, HostState contains a generated `host_instance_id`: 32 CSPRNG
-    bytes encoded as 64 lowercase hex characters. Reopening and rotation reuse the value from the
-    `host-state/current` document and never generate a new one. Missing or invalid
+    bytes encoded as 64 lowercase hex characters. Reopening reuses the value from the
+    `host-state/current` document and never generates a new one. Missing or invalid
     `host_instance_id` for the container provider fails closed. There is no instance-id file.
   - The host-hardware factor uses primary hardware providers (Linux DMI/device-tree, Windows
     SMBIOS, or macOS IOPlatformUUID) or the explicit injection file below. A container root
@@ -87,7 +80,7 @@ Implementation notes:
 - HostState stores the provider ID and, only for the container provider, the composite
   `host_instance_id`; it stores no raw hardware or volume identifier.
 
-## 2. HostRootHash and HostID
+## 2. HostRootHash, HostKeySeed and HostID
 
 All integer encodings below are unsigned big-endian; fields are separated by a single `0x00` byte.
 Domain strings are ASCII.
@@ -101,146 +94,143 @@ HostRootHash = SHA-256(
   "AimailHostRoot-v1" || 0x00 || canonical_host_home_utf8 || 0x00 || HostFingerprint
 )
 
-HostID = "host_" || lowercase_hex(
-  SHA-256("AimailHostID-v1" || 0x00 || HostRootHash)
+HostKeySeed = HKDF-SHA-256(
+  ikm = HostSeed, salt = HostRootHash, info = "AimailHostKey-v1", length = 32
 )
+
+HostID = did:key(Ed25519 public key of HostKeySeed)
 ```
 
 - `canonical_host_home_utf8` is the canonical filesystem path of the host home.
+- HostID is also the HostDID and the HostKey public key; there is no separate `host_did` field.
+- There is no generation, issued-at or nonce input: one Host has one fixed HostKey. Replacing
+  the HostKey seed produces a new HostID and invalidates old relations; there is no old-to-new
+  continuity proof.
 - HostRootHash is a local derivation value and is never included in a public credential.
 - Raw host home/fingerprint values are not recorded in HostKeyBinding or HostIdentityAnchor.
 - The reference synthetic vector is in `tests/vectors/host_identity_vectors.json`.
 
-## 3. HostSeed and HostDID derivation
+## 3. HostSeed and HostKey derivation
 
 HostSeed is 32 CSPRNG bytes generated only by explicit Host initialization. It is stored as the
 KeyVault `HostRoot` secret item `host-root/seed` in the Host scope store, is held only by the
 Host main runtime, and is never sent to a child process.
 
-```text
-HostDID_seed(generation) = HKDF-SHA256(
-  ikm  = HostSeed,
-  salt = HostRootHash,
-  info = "AimailHostDID-v1" || 0x00 || HostID || 0x00 ||
-         generation_u64_be || 0x00 || issued_at_u64_be || 0x00 || key_nonce_32B
-)
+The one fixed HostKey seed is derived with the formula in §2. It is not HostSeed and is never a
+new per-generation key. The HostID is the `did:key` of that HostKey. The HostKey signs the
+self-issued HostKeyBinding and Host execution proofs. A child session may carry the derived
+HostKey signing seed (never HostSeed); it cannot create or rotate a Host identity.
 
-HostDID = did:key(Ed25519 public key of HostDID_seed)
-```
-
-- `generation >= 1`; generation 1 is the initial HostDID.
-- `key_nonce` is 32 public random bytes, encoded as 64 lowercase hex characters in
-  HostKeyBinding.
-- The local HostDID private seed is derived in memory and can be handed to a Host child inside a
-protected Host process-tree channel. It is never derived from HostRootHash alone.
-- A vector is frozen in `tests/vectors/host_identity_vectors.json`.
-
-## 4. HostKeyBinding v1
+## 4. HostKeyBinding v2
 
 Profile ID: `host.key-binding/v2`.
 
-JSON fields (all are signed through the canonical signing input):
+JSON fields (all signed through the canonical signing input):
 
 | Field | Type | Rules |
 |---|---|---|
 | `profile` | string | Must equal `host.key-binding/v2` |
-| `host_id` | string | `host_` + 64 lowercase hex characters |
-| `host_did` | string | did:key for the current HostDID |
-| `generation` | u64 | Starts at 1; increases by exactly 1 |
-| `previous_binding_id` | optional string | BLAKE2b hash reference; required after generation 1 |
-| `previous_host_did` | optional string | previous generation did:key; required after generation 1 |
+| `host_id` | string | HostID as an Ed25519 `did:key`; also the HostKey public key |
 | `issued_at` | u64 | Unix seconds, > 0 |
-| `valid_from` | optional u64 | Not before `valid_until` if both set |
-| `valid_until` | optional u64 | Optional |
-| `key_nonce` | string | 64 lowercase hex characters |
+| `valid_from` | optional u64 | Optional validity start |
+| `valid_until` | optional u64 | Optional validity end; not before `valid_from` if both set |
 | `host_root_scheme` | u32 | Must be 1 |
 | `host_fingerprint_provider` | string | Recorded provider ID |
-| `signature` | bytes | 64-byte Ed25519 signature by current HostDID |
-| `rotation_signature` | optional bytes | 64-byte Ed25519 signature by previous HostDID; required after generation 1 |
+| `signature` | bytes | 64-byte Ed25519 signature by the HostID key |
 
 ### Signing input
 
 ```text
-HostKeyBinding-v1
+HostKeyBinding-v2
 {profile}
 {host_id}
-{host_did}
-{generation}
-{previous_binding_id | -}
-{previous_host_did | -}
 {issued_at}
 {valid_from | -}
 {valid_until | -}
-{key_nonce}
 {host_root_scheme}
 {host_fingerprint_provider}
 ```
 
-- `signature` and `rotation_signature` sign this same byte string. No trailing newline is added.
-- `previous_binding_id` is `blake2b:` followed by lowercase hex of
-  `BLAKE2b-256(signing_input)` of the previous HostKeyBinding.
-- A generation-1 binding has no previous fields and no rotation signature.
-- A chain is valid only if it starts at generation 1, has consecutive generations, preserves
-  `host_id`, `host_root_scheme` and `host_fingerprint_provider`, matches each
-  `previous_host_did`/`previous_binding_id`, and both proofs verify.
+- A missing optional field is rendered as `-`; no trailing newline is added.
+- `signature` signs exactly this byte string. `HostKeyBinding::verify_self()` validates the
+  field shapes and the signature made by the HostID key itself.
+- `HostKeyBinding::binding_hash()` is `blake2b:` plus lowercase hex of
+  `BLAKE2b-256(signing_input)`. HostRefs use this hash.
 - `HostKeyBinding::is_valid_at(now)` checks the optional validity window; callers still validate
-  signatures, chain continuity and currentness separately.
-- `HostKeyBinding` is a signed record, not a chain-owner Anchor. Global currentness is supplied by
-  `HostIdentityAnchor` in chain-owner.
-- Signing input and an initial-binding vector are in
-  `tests/vectors/signing_vectors.json` (`host_key_binding_v1`).
+  signatures and currentness separately.
+- There is one self-signed HostKeyBinding per Host. It is a signed record, not a chain-owner
+  Anchor. Global currentness is supplied by `HostIdentityAnchor` in chain-owner.
+- The v8 identity vector (including the binding hash and signature) is in
+  `tests/vectors/host_identity_vectors.json`.
 
-## 5. Host execution proof v1
+## 5. HostExecutionProof v2
 
 Profile: `host.execution-proof/v2`.
 
-Every new Host-grounded Credential/Anchor carries a Host execution proof generated from the
-current HostDID. The proof binds a purpose, payload digest and HostKeyBinding state:
+Every Host-grounded Credential/Anchor carries a Host execution proof generated from the current
+HostKey. The proof binds a purpose, payload digest and HostKeyBinding state:
 
 | Field | Type | Rules |
 |---|---|---|
 | `profile` | string | `host.execution-proof/v2` |
 | `purpose` | string | Non-empty, single-line action/domain name |
 | `payload_hash` | string | `blake2b:` + lowercase hex of `BLAKE2b-256(exact payload)` |
-| `host_id` | string | HostID |
-| `host_did` | string | Current HostDID (must match HostKeyBinding) |
+| `host_id` | string | HostID = the Ed25519 `did:key` HostKey public key |
 | `host_key_binding_hash` | string | Current HostKeyBinding `binding_hash()` |
-| `generation` | u64 | Must match HostKeyBinding generation |
 | `issued_at` | u64 | Unix seconds, > 0 |
 | `nonce` | string | 32 random bytes as 64 lowercase hex characters |
-| `signature` | bytes | 64-byte Ed25519 signature by the HostDID |
+| `signature` | bytes | 64-byte Ed25519 signature by the HostID key |
 
 Signing input:
 
 ```text
-HostExecutionProof-v1
+HostExecutionProof-v2
 {profile}
 {purpose}
 {payload_hash}
 {host_id}
-{host_did}
 {host_key_binding_hash}
-{generation}
 {issued_at}
 {nonce}
 ```
 
 - `HostContext::sign_execution(purpose, payload)` creates the proof with the context's current
-  HostKeyBinding and current/inherited HostDID. Direct HostRuntime/HostChildSession signing
-  primitives are crate-internal; product code and libraries must use `HostContext`.
-- `HostExecutionProof::verify(payload, binding)` validates field shapes, binding signature,
-  HostID/DID/hash/generation equality, payload hash and proof signature. It does not verify the
-  full HostKeyBinding history beyond the binding itself.
-- `HostExecutionProof::verify_payload(payload)` verifies only shape, payload digest and HostDID
-  signature; callers supply currentness/authority evidence separately.
-- `HostExecutionProof::verify_with_chain(payload, chain)` also verifies a full
-  HostKeyBinding chain and checks the proof against its current member.
-- `HostExecutionProof::host_ref()` returns the compact `HostRef` (HostID, HostDID,
-  HostKeyBinding hash, generation) used by issuerHost/subjectHost and ActorContext fields.
+  HostKeyBinding. Direct HostRuntime/HostChildSession signing primitives are crate-internal;
+  product code and libraries use `HostContext`.
+- `HostExecutionProof::verify(payload, binding)` validates shape, binding self-signature,
+  `host_id` and `host_key_binding_hash` equality, payload hash and proof signature. There is no
+  chain or generation check because the binding is single.
+- `HostExecutionProof::verify_payload(payload)` verifies only shape, payload digest and the
+  HostID signature; callers supply currentness/authority evidence separately.
+- `HostExecutionProof::host_ref()` returns the compact HostRef
+  `{host_id, host_key_binding_hash}`.
 - Callers/profiles must separately enforce Host currentness (HostIdentityAnchor for global
   Hosts), issued_at/nonce freshness, replay rules, role/authority, and Anchor/VC lifecycle.
-- This proof is independent from HostKeyBinding's own issuer/rotation signatures. It is not a
-  Principal authorization.
+- This proof is independent from HostKeyBinding's own signature. It is not a Principal
+  authorization.
+
+### 5.1 HostKeyAgreement and HostLicense delivery
+
+`HostKeyAgreementBinding` (`host.key-agreement/v1`) is a Host-signed X25519 public-key binding:
+fields `profile`, `host_id`, `host_key_binding_hash`, `key_agreement_public_key` (32 bytes),
+`issued_at`, optional `valid_until` and `signature`. The agreement secret is
+`HKDF-SHA-256(HostKeySeed, info = "did-ddk/address-key-agreement/v1")`; it is not an
+Ed25519→X25519 conversion. `HostContext::host_key_agreement_binding()` creates the binding for the
+current HostRef; `verify_self()` checks the HostID signature and `is_valid_at(now)` the validity
+window.
+
+`HostLicenseDeliveryEnvelope` (`host.license-delivery/v1`) carries
+`profile`, `recipient_host_id`, `recipient_host_key_binding_hash`,
+`recipient_key_agreement_public_key`, `ephemeral_public_key`, `nonce` and `ciphertext`.
+`seal_host_license_delivery` uses ephemeral X25519 ECDH, HKDF-SHA-256 with info
+`did-ddk/host-license-delivery/v1` and ChaCha20-Poly1305; its AAD binds the recipient HostID,
+HostKeyBinding hash, agreement public key, ephemeral key and nonce.
+`HostContext::open_host_license_delivery` and `open_host_license_delivery` verify the recipient
+binding and decrypt. Full rules are in `DidSdk-Interface-Contract.md` §6.6.
+
+HostLicense v2 (`credential.host-license/v2`, grant `credential.host-license-grant/v2`) is
+defined and verified by chain-sdk; did-sdk no longer owns HostLicense v1 or
+HostLicenseIssuerBinding. did-sdk owns only the recipient HostKeyAgreement and delivery boundary.
 
 ## 6. Runtime and storage layout
 
@@ -267,16 +257,16 @@ below `H/.did_host/`.
   fails otherwise. `open_main_with_store(H, store)` never creates a Host; missing state/seed
   fails closed. It first-provisions trust roots from the compile-time bundle, which must be
   non-empty. `initialize_main_with_store_and_trust_roots(H, store, source)` selects
-  `TrustRootSource::File(path)` or `TrustRootSource::Compiled` explicitly. `host_initialized(H,
-  store)` reports HostState document existence without creating anything.
+  `TrustRootSource::File(path)` or `TrustRootSource::Compiled` explicitly. `host_initialized`
+  reports HostState document existence without creating anything.
 - `host_instance_id` is required only when the recorded/default chain is the container composite
   provider. It is generated at explicit initialization, stored in HostState, and never written
   as a file. Opening a container Host with the value missing or malformed fails closed.
 - Host home lock is acquired before session/state checks. HostState and HostSeed use the unified
   store's atomic write/encryption; the HostSeed is never plaintext in a file.
-- On open, state schema/scheme, HostID, provider resolution, current Host fingerprint,
-  HostKeyBinding chain, per-generation HostDID derivation, and current key for these HostSeed
-  values are revalidated.
+- On open, state schema/scheme, HostID, provider resolution, current Host fingerprint, the
+  HostKeyBinding self-signature and the HostSeed → HostKeySeed → HostID relation are revalidated.
+  There is no generation chain or rotation.
 - HostState contains only Host identity/key-binding state plus the container instance id; the
   HostSeed is separate in KeyVault. Store AEAD encryption makes the document tamper-evident.
 - A Host main lock is not a child-session lease. New main opens check active child leases and fail
@@ -286,18 +276,17 @@ below `H/.did_host/`.
 
 ```json
 {
-  "schema": "did-ddk/host-state/v1",
-  "host_id": "host_...",
+  "schema": "did-ddk/host-state/v2",
+  "host_id": "did:key:...",
   "host_root_scheme": 1,
-  "host_key_bindings": ["...serialized HostKeyBinding chain..."],
+  "host_key_binding": { "...": "the one HostKeyBinding v2" },
   "host_instance_id": null
 }
 ```
 
 `host_instance_id` is `null` for non-container providers and 64 lowercase hex characters for the
 container provider. Unknown fields are rejected by the HostState codec; document storage itself
-does not interpret the payload. Rotation persists the next HostState document before switching
-the in-memory current HostDID key.
+does not interpret the payload. There is no persisted HostKeyBinding chain and no rotation step.
 
 ### Host trust-roots document (`host-trust-roots/current`)
 
@@ -307,19 +296,16 @@ A Host scope has one chain-owner trust domain: one set of AnchorProof trust-root
 
 ```json
 {
-  "schema": "did-ddk/host-trust-roots/v1",
-  "host_id": "host_...",
-  "host_did": "did:key:...",
-  "generation": 1,
+  "schema": "did-ddk/host-trust-roots/v2",
+  "host_id": "did:key:...",
   "root_dids": ["did:key:..."],
   "signature": [0, 0, 0]
 }
 ```
 
-`host_did` and `generation` identify the signing HostKeyBinding in the HostState HKB chain. The
-current HostDID signs `HostTrustRoots-v1\n{host_id}\n{host_did}\n{generation}` followed by one
-`\n{root_did}` line per root, with the root DIDs sorted. The document has no `source_id`, domain
-or other trust-domain selector.
+The HostID key signs `HostTrustRoots-v2\n{host_id}` followed by one `\n{root_did}` line per root,
+with the root DIDs sorted. There is no `host_did` or generation field and no source_id, domain or
+other trust-domain selector.
 
 First provisioning happens only at initialization. `TrustRootSource::File(path)` reads a JSON
 array of `did:key` signer DIDs from exactly that file; any read, parse, root-validation, empty-set
@@ -327,14 +313,13 @@ or write failure fails initialization and never falls back to `Compiled`. When n
 specified, the compile-time bundle is used. After the first successful write, only the stored
 document is read: an external file may be deleted and reopening never consults a File or
 Compiled source. `open_main_with_store` fails closed when the trust-roots document is missing,
-empty, malformed, or not signed by a HostDID in the HostState HKB chain. HostDID rotation does
-not re-sign the document; its older signature remains valid through the matching older
-HostKeyBinding. Only the Host main runtime can call `HostRuntime::replace_trust_roots`, which signs
-the complete new set with the current HostDID and atomically replaces the one document. Empty
-replacements are rejected and no automatic root changes occur. `HostRuntime::trust_roots()` and
-`host_trust_roots(H, store)` (read-only, no home lock) return the verified `AnchorProofRoots` for
-`AnchorVerifier`; HostContext also exposes the read method. A Host child runtime has no store
-access to the trust-roots document.
+empty, malformed, or not signed by the HostID key. Only the Host main runtime can call
+`HostRuntime::replace_trust_roots`, which signs the complete new set with the current HostKey and
+atomically replaces the one document. Empty replacements are rejected and no automatic root
+changes occur. `HostRuntime::trust_roots()` and `host_trust_roots(H, store)` (read-only, no home
+lock) return the verified `AnchorProofRoots` for `AnchorVerifier`; HostContext also exposes the
+read method (main context only). A Host child runtime has no store access to the trust-roots
+document.
 
 ### Child session
 
@@ -343,41 +328,37 @@ access to the trust-roots document.
 - host home path;
 - HostRootHash;
 - current HostKeyBinding;
-- current HostDID signing seed;
+- current HostKey signing seed (not HostSeed);
 - unique session lease path under `sessions/`.
 
 `HostRuntime::from_child_session` validates the binding, root/HostID relation, seed/key relation,
 and lease path, then acquires the session lease. A child runtime can sign with the inherited
-HostDID and cannot rotate. It has no HostSeed and no HostState mutation path. Session transport must
-be protected by the host process tree; the session payload is a signing capability, not a public
-credential. A parent must construct the child runtime before the parent exits; a new main's lease
-scan is the authoritative check for active child sessions.
+HostKey and cannot change HostState or trust roots. It has no HostSeed or HostState mutation
+path. Session transport must be protected by the host process tree; the session payload is a
+signing capability, not a public credential. A parent must construct the child runtime before
+the parent exits; a new main's lease scan is the authoritative check for active child sessions.
 
 ## 6.1 HostContext
 
-`HostContext` is the process-level capability passed to SDK libraries and product adapters. It can
-only be obtained from a live runtime via `HostRuntime::context()`; it has no public constructor from
-raw fields. It exposes:
+`HostContext` is the process-level capability passed to SDK libraries and product adapters. It
+can only be obtained from a live runtime via `HostRuntime::context()`; it has no public
+constructor from raw fields. It exposes:
 
-- `host_id`, `host_home`, `is_main`, `current_host_key_binding`, `current_generation`, `host_did`;
-- `host_ref` derived from the current HostKeyBinding;
+- `host_id`, `host_home`, `is_main`, `current_host_key_binding`, `host_ref`;
 - `trust_roots()` for a main context's verified Host trust-root set;
+- `host_key_agreement_binding()` and `open_host_license_delivery(envelope)`;
 - `sign_current(payload)` and `sign_execution(purpose, payload)` for Host proofs.
 
-The context also signs HostIdentityAnchor claims through
-`sign_initial_host_identity_anchor` and `sign_host_identity_anchor_update` (see
-`Host-Identity-Anchor-Contract.md`) and provides the authority/bound-Host sides of
-PrincipalHostBinding issuance (see `Principal-Host-Binding-Contract.md`).
+The context also signs initial HostIdentityAnchor claims through
+`sign_initial_host_identity_anchor` (see `Host-Identity-Anchor-Contract.md`) and provides the
+authority/bound-Host sides of PrincipalHostBinding issuance (see
+`Principal-Host-Binding-Contract.md`). There is no update-anchor method.
 
-It does not expose `rotate`, HostSeed, or HostState mutation. A context created from a child runtime
-signs with the inherited HostDID and reports `is_main() == false`. Libraries receive a context;
-they cannot create a Host or manufacture a Host identity without a runtime. Universal HostContext
-gating of every credential/Anchor API is still an integration requirement; the PrincipalHostBinding
-issuance helpers use the context today.
-
-AIMail's former `aimail_host::HostContext` (now `aimail_host::CarrierContext`) is a transport/carrier
-introspection context and is not this did-sdk process Host identity context; the AIMail Host-identity
-migration must not merge their semantics.
+It does not expose `rotate`, HostSeed, or HostState mutation. A context created from a child
+runtime signs with the inherited HostKey and reports `is_main() == false`. Libraries receive a
+context; they cannot create a Host or manufacture a Host identity without a runtime. Universal
+HostContext gating of every credential/Anchor API remains an integration requirement; the
+PrincipalHostBinding issuance helpers use the context today.
 
 ## 7. Public Host core API (did-sdk)
 
@@ -385,40 +366,28 @@ Implemented in `did_sdk::host`:
 
 - `HostRuntime::initialize_main_with_store(host_home, store)` (compile-time trust-root bundle) /
   `HostRuntime::initialize_main_with_store_and_trust_roots(host_home, store, source)` /
-  `HostRuntime::open_main_with_store(host_home, store)` /
-  `host_initialized(host_home, store)` / `host_trust_roots(host_home, store)` (also re-exported at
-  the crate root)
-- `HOST_STATE_DOCUMENT_KIND` (`host-state`) and `HOST_STATE_DOCUMENT_ID` (`current`)
-- `HOST_TRUST_ROOTS_DOCUMENT_KIND` (`host-trust-roots`),
-  `HOST_TRUST_ROOTS_DOCUMENT_ID` (`current`), `HOST_TRUST_ROOTS_SCHEMA`, and
-  `TrustRootSource::{File(PathBuf), Compiled}`; a `File` is a JSON array of Ed25519 `did:key`
-  signer DIDs
+  `HostRuntime::open_main_with_store(host_home, store)`; `host_initialized`,
+  `host_trust_roots` and `host_current_identity` read-only helpers.
+- `HOST_STATE_DOCUMENT_KIND` (`host-state`), `HOST_STATE_DOCUMENT_ID` (`current`),
+  `HOST_TRUST_ROOTS_DOCUMENT_KIND` (`host-trust-roots`), `HOST_TRUST_ROOTS_DOCUMENT_ID`
+  (`current`), `HOST_TRUST_ROOTS_SCHEMA`, and `TrustRootSource::{File(PathBuf), Compiled}`;
+  a File is a JSON array of Ed25519 `did:key` signer DIDs.
 - `HostRuntime::host_id`, `host_home`, `is_main`, `current_host_key_binding`,
-  `current_generation`, `host_did`, `host_key_binding_chain`, `current_binding_hash`
+  `current_binding_hash`, `host_key_agreement_binding`, `open_host_license_delivery`.
 - `HostRuntime::trust_roots().await`, `HostRuntime::replace_trust_roots(roots).await` (Host main
-  only; signs with the current HostDID and replaces the whole set atomically)
-- `HostRuntime::context()` returning `HostContext`; `HostContext::host_id`, `host_home`, `is_main`,
-  `current_host_key_binding`, `current_generation`, `host_did`, `host_ref`, `trust_roots`,
-  `sign_current`, `sign_execution`
-- `HostExecutionProof::host_ref()` / `HostRef::from_binding`, `from_proof`, `matches_binding`,
-  `matches_proof`
-- `HostRuntime::rotate().await` (async because HostState persistence is async)
-- `HostRuntime::issue_child_session()` and `HostRuntime::from_child_session(session)`
-- Node/Python bindings expose the explicit `HostRuntime.initialize_main` / `open_main` lifecycle
-  (opening the Host scope store from optional store config overrides), identity getters,
-  `host_ref`, `info`, `sign_current` and `sign_execution` for Host main processes, plus Host main
-  `rotate()` (awaitable) and sensitive child-session
-  (`issue_child_session` / `from_child_session`) inheritance. The bindings expose Host-side
-  PrincipalHostBinding acceptance, authority-side PrincipalHostBinding issuance
-  (`issue_principal_host_binding` / `issuePrincipalHostBinding`), and initial/update
-  HostIdentityAnchor signing; PrincipalHostBinding proof verification is also exposed
-  (`verify_principal_host_binding` / `verifyPrincipalHostBinding`). These helper checks do not
-  replace chain-owner authority lifecycle or Host currentness policy. Authority-side
-  ServiceIdentityBinding v1 and AuthorityDelegation v2 issuance are also exposed through
-  `HostRuntime` with Sr25519 chain-account signer callbacks, and `EmailBindingVC` issuance is
-  exposed through `DidSdk` with an issuer Host handle and issuer signer callback. HostLicense v1
-  issuance remains Rust-only.
-- `HostChildSession::to_bytes()` / `from_bytes()` (explicit, sensitive payload)
+  only; signs with the current HostID key and replaces the whole set atomically).
+- `HostRuntime::context()` returning `HostContext`; `HostContext::host_id`, `host_home`,
+  `is_main`, `current_host_key_binding`, `host_ref`, `trust_roots`, `host_key_agreement_binding`,
+  `open_host_license_delivery`, `sign_current`, `sign_execution`.
+- `HostContext::sign_initial_host_identity_anchor` (initial-only); there is no update method.
+- `HostExecutionProof::host_ref()`, `verify()`, `verify_payload()`, `validate_shape()`;
+  `HostRef::from_binding`, `from_proof`, `matches_binding`, `matches_proof` and `validate`.
+- `HostRuntime::issue_child_session()` and `HostRuntime::from_child_session(session)`;
+  `HostChildSession::to_bytes()` / `from_bytes()` (explicit, sensitive payload).
+- `HostKeyBinding`, `HostExecutionProof`, `HostKeyAgreementBinding`,
+  `HostLicenseDeliveryEnvelope`, `HOST_KEY_AGREEMENT_PROFILE` and
+  `HOST_LICENSE_DELIVERY_PROFILE`; `host_key_agreement_secret`, `host_key_agreement_public`,
+  `sign_host_key_agreement_binding`, `seal_host_license_delivery` and `open_host_license_delivery`.
 - with Cargo feature `test-host-provider`: `initialize_main_with_providers` and
   `initialize_main_with_providers_and_trust_roots`, and `open_main_with_providers` (all also take
   the Host scope store).
@@ -428,18 +397,20 @@ Implemented in `did_sdk::host`:
 - `CONTAINER_INSTANCE_HARDWARE_PROVIDER` and `CONTAINER_HOST_HARDWARE_FILE` exported from
   `did_sdk::host`.
 
-Errors are additive `DidSdkError` variants for Host fingerprint, home-in-use, state, seed,
-HostKeyBinding, child session, rotation-not-allowed, trust-roots-invalid, and
-trust-roots-not-allowed states.
+The Node/Python HostRuntime binding surface is listed in `DidSdk-Interface-Contract.md` §8.3. It
+does not expose `hostDid`/`host_did`, generation, or a `rotate()` method. HostKeyAgreement
+publication, sealing/opening HostLicense delivery and the HostContext agreement/delivery methods
+are Rust-only. Host errors are listed in `DidSdk-Interface-Contract.md` §2.4.
 
 ## 8. Out of scope of this implementation contract
 
-- Credential/VC profile registration, ActorContext product action-entry enforcement and universal
-  HostContext gating across every credential/Anchor API surface.
+- Credential/VC profile registration and universal HostContext gating across every
+  credential/Anchor API surface.
 - Advanced/AIMail product Host process integration,
   chain-owner/proxy authority HostBinding-currentness enforcement beyond the Gateway's local
   proxy/enrollment checks, and release injection of the built-in chain-owner production trust
   roots.
 - `HostIdentityAnchor`/`PrincipalHostBinding` protocol details are specified in their own
   contracts; chain-owner currentness and the Gateway/chain-sdk proxy are implemented separately.
-- Legacy HostID/HostDID compatibility: none.
+- HostLicense v2 and its grant are defined and verified by chain-sdk, not did-sdk.
+- Legacy HostDID generation/rotation compatibility: none.

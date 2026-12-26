@@ -1,15 +1,8 @@
 # PrincipalHostBinding Contract (did-sdk)
 
-> **v8 correction (2026-12-25).** HostID is now the Host's Ed25519 `did:key` (HostID = HostDID).
-> HostKeyBinding is a single self-signed record; generation, rotation, previous-binding chains,
-> HostExecutionProof/HostRef/currentness generation pins and update HIA flows are removed.
-> For current wire shapes see the v8 remediation plan and `docs/Host-Identity-Contract.md`;
-> where this historical contract conflicts with v8, v8 wins.
-
-Status: implementation contract for the PrincipalHostBinding profile.
+Status: v8 (2026-12-26). Implementation contract for the PrincipalHostBinding profile.
 Related design: `plans/2026-12-22-host-centric-credential-model-design.md` §4.1.
-Related contracts: `impl/did-sdk/docs/Host-Identity-Contract.md`,
-`impl/did-sdk/docs/Host-Currentness-Contract.md`.
+Related contracts: `Host-Identity-Contract.md`, `Host-Currentness-Contract.md`.
 
 ## Profile
 
@@ -36,7 +29,7 @@ host_acceptance: HostExecutionProof
 | `role` / `scope` / `workspace` | optional constraints; do not grant a Role by themselves |
 | `valid_from` / `valid_until` | Unix-second validity window |
 | `binding_state` | `active`, `reserved`, `revoked` |
-| `initial_host_key_binding_hash` / `initial_hkb_generation` | initial HostKeyBinding pin for global HostIdentityAnchor trust |
+| `initial_host_key_binding_hash` | HostKeyBinding pin for global HostIdentityAnchor trust; must equal the current HostKeyBinding hash |
 | `issuer_host` | `HostRef` of the Host executing the authority issuance |
 
 The issuer Host proof, authority proof and Host acceptance proof all cover the same canonical
@@ -48,7 +41,7 @@ execution proofs.
 All three proofs cover exactly:
 
 ```text
-HostPrincipalBinding-v1
+HostPrincipalBinding-v2
 host.principal-binding/v2
 {issuer}
 {subject_kind}
@@ -61,11 +54,8 @@ host.principal-binding/v2
 {valid_until | -}
 {active|reserved|revoked}
 {initial_host_key_binding_hash}
-{initial_hkb_generation}
 {issuer_host.host_id}
-{issuer_host.host_did}
 {issuer_host.host_key_binding_hash}
-{issuer_host.generation}
 ```
 
 No trailing newline is added. `HostBindingClaims::signing_input()` is the single implementation of
@@ -126,9 +116,8 @@ did-sdk provides the structural issuance path; the authority still owns claim po
 
 - `accept_principal_host_binding(host, claims)` signs the canonical claims input with the bound
   Host's current HostKeyBinding under purpose `host.principal-binding.accept`. It requires
-  `claims.host_id == host.host_id()`, rejects an initial pin generation ahead of the current
-  generation, and at equal generation requires the initial pin hash to equal the current
-  HostKeyBinding hash. Older initial pins are allowed for refreshed acceptance proofs.
+  `claims.host_id == host.host_id()` and requires `claims.initial_host_key_binding_hash` to equal
+  the current HostKeyBinding hash exactly. There is no generation or legacy-pin exception.
 - `HostBindingAuthoritySigner` is an async extension point:
   `issuer_did()` plus `sign_host_binding_claims(claims_input)`. The signer must be an Ed25519
   `did:key` authority.
@@ -137,8 +126,8 @@ did-sdk provides the structural issuance path; the authority still owns claim po
     `claims.issuer_host == authority_host.host_ref()`;
   - `host_acceptance` has purpose `host.principal-binding.accept`, the claimed HostID and a valid
     payload signature;
-  - the initial pin does not point ahead of the acceptance proof's HKB generation, and hashes match
-    when the generations are equal;
+  - `claims.initial_host_key_binding_hash` equals the acceptance proof's
+    `host_key_binding_hash`;
   - the authority Host signs `issuer_host_proof` with purpose
     `host.principal-binding.issue` and the issuer host reference in the claims;
   - the authority signer signs the canonical claims and the resulting
@@ -157,12 +146,12 @@ documented in `impl/aimail-gateway/HOST-AUTHORITY.md`.
 
 ## Lifecycle
 
-- `is_active_at(now)` requires `binding_state == active`, `valid_from <= now`, and
-  `valid_until > now`.
+- `is_active_at(now)` requires `binding_state == active`, `valid_from <= now`, and either no
+  `valid_until` or `now < valid_until`.
 - `HostBindingState::Reserved` and `Revoked` are not active.
 - `host_acceptance_matches_initial_hkb()` reports whether the current acceptance proof references
-  the initial HKB pin. Initial global HostIdentityAnchor registration uses this check; after
-  HostDID rotation, acceptance may be refreshed while the initial pin remains fixed.
+  the initial HKB pin (its HostKeyBinding hash equals the claims pin). Initial global
+  HostIdentityAnchor registration uses this check; there is no HostKey rotation in v8.
 - A HostBinding is authority data, not an immutable global registry entry. Its authority must
   serve/maintain it; clients validate the binding and authority current at use time.
 
@@ -171,11 +160,9 @@ documented in `impl/aimail-gateway/HOST-AUTHORITY.md`.
 - Authority-specific role/registry verifier implementations for authorities other than the
   Gateway Address flow and chain-owner Service/Participant HostBinding flow, plus broader
   HostBinding consumption/gating in product actions.
-- The full Credential/Profile engine; `ProfileRegistry::CORE` currently registers the three Host
-  profiles (HostKeyBinding, PrincipalHostBinding, HostIdentityAnchor), while the other core
-  profiles await their host-aware wire formats.
-- Universal HostContext gating and ActorContext enforcement across all state-changing APIs;
-  ActorContext value types and shape validation exist, but actions do not yet require them.
+- The full Credential/Profile engine; `ProfileRegistry::CORE` registers all eight current core
+  profiles (see `Credential-Profile-Registry.md`).
+- Universal HostContext gating across all state-changing APIs.
 
 ## Tests
 

@@ -54,7 +54,7 @@ and Address HostBinding currentness remain caller checks after a successful clai
 | `EmailBinding` anchor v2 | `did`, normalized email, `keyAgreementPublicKey` | Rebuild `EmailBinding-v2\n{did}\n{email}\n{issuer_did}\n{keyAgreementPublicKey}\n`, hash with BLAKE2b-256, compare `payload_hash`, and require `record.public_payload` to be exactly `{"did","keyAgreementPublicKey"}` matching the context |
 | `DomainControl` | domain, resolved TXT records | Rebuild `DomainControl-v1\n...`, compare `payload_hash`, require `_email-verification.<domain>` = `ev-anchor=chain:<anchor_id>` |
 | `IssuedVc` (extension) | VC | Explicit `IssuedVcClaimVerifier` opt-in; reuse the VC anchor binding check (`anchor_id`, type, issuer, payload hash) |
-| `HostIdentityAnchor` | full Host-signed anchor in `record.public_payload`; for updates also the previous anchor id and previous HostKeyBinding | Verify the Host proof, rebuild the claim hash, check the record issuer/subject, and for updates verify generation/previous-binding continuity |
+| `HostIdentityAnchor` | full Host-signed initial anchor in `record.public_payload` | Verify the Host proof, rebuild the claim hash, and check the record issuer/subject; the v2 profile is initial-only |
 
 Preimage bytes end in a trailing newline. Email is trimmed/lowercased and must contain exactly one
 `@`; domain is trimmed/lowercased. Fields must not contain newlines.
@@ -115,22 +115,18 @@ binding check and does not verify the VC's own proof or issuer authorization.
 
 `HostIdentityAnchor` is special because its complete Host-signed claim is carried in
 `record.public_payload`. The registered claim verifier parses that field, validates the Host
-proof via `HostIdentityAnchor::verify_host_proof`, checks that the record issuer is the current
-HostDID and the record subject is `Host(host_id)`, and compares `record.payload_hash` with the
-claim hash.
+proof via `HostIdentityAnchor::verify_host_proof`, checks that the record issuer is the HostID
+(an Ed25519 `did:key`) and the record subject is `Host(host_id)`, and compares
+`record.payload_hash` with the claim hash. `AnchorClaimContext::HostIdentityAnchor` has no
+previous-anchor fields.
 
-Use `AnchorClaimContext::HostIdentityAnchor` with:
-
-- both previous fields `None` for an initial anchor; or
-- `previous_anchor_id` and `previous_host_key_binding` for an update, which verifies the
-  previous-anchor id and HostKeyBinding generation/previous-link continuity via
-  `HostIdentityAnchor::verify_update`.
-
-Initial authority HostBinding proof signatures, authority currentness, chain-owner current pointer,
-and lifecycle state are not checked by the claim layer. For initial anchors the caller must also
-verify the authority HostBindings with `HostIdentityAnchor::verify_initial` (or the chain-owner
-authority verifier) and verify authority currentness; the claim check here only validates the
-embedded claim shape and Host proof.
+HostIdentityAnchor v2 is initial-only: the claim has a current `host_key_binding` and required
+`initial_authority_host_bindings`; it has no `previous_anchor_id`, generation or update form.
+Initial authority HostBinding proof signatures, authority currentness, chain-owner current
+pointer, and lifecycle state are not checked by the claim layer. For an initial anchor the caller
+must also verify the authority HostBindings with `HostIdentityAnchor::verify_initial` (or the
+chain-owner authority verifier) and verify authority currentness; the claim check here only
+validates the embedded claim shape and Host proof.
 
 ## Ownership boundary
 
@@ -150,7 +146,7 @@ definitions.
 
 The Rust implementation tests cover canonical preimages, hash matching, changed evidence,
 DomainControl TXT presence/mismatch, type mismatch, IssuedVc extension opt-in,
-HostIdentityAnchor initial/update claims, root validation and proof failures. Integration tests
+HostIdentityAnchor initial claims, root validation and proof failures. Integration tests
 in `tests/anchor_verifier.rs` cover the fixed two-stage order, exact registry matching, unknown
 claim fail-closed behavior and removed AnchorType wire kinds. The lifecycle and VC-binding tests
 are in `tests/anchor_verification.rs`.

@@ -16,8 +16,8 @@ signers. There is no `source_id`, domain selector or m-of-n threshold.
 - After the first successful write the Host reads only the signed store document. External files
   may be deleted and are never consulted again.
 - `HostRuntime::replace_trust_roots` (Host main only) signs and atomically replaces the whole
-  set. HostDID rotation does not re-sign the document; the older signature stays valid through
-  the matching HostKeyBinding in HostState.
+  set. The Host has one fixed HostKey: there is no HostDID rotation or older-signer fallback.
+  The document is signed by the current HostID key over the v2 `host-trust-roots` document.
 - An empty, missing, malformed or invalid root set fails closed. Only the Host document can
   change the roots after provisioning.
 
