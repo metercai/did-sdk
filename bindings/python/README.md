@@ -35,6 +35,12 @@ Host state 不会自动创建；首次启动必须显式 initialize，后续进�
 main 可 `await host.replace_trust_roots([...])`。下面的示例省略了该参数；实际运行需传入有效
 文件或确保编译期 bundle 非空。
 
+HostID 是该 Host 唯一固定 HostKey 的 Ed25519 `did:key`；`host_ref()` 只返回 `host_id` 与
+`host_key_binding_hash`。没有 `host_did`、generation 或 `rotate()`。HostKeyAgreement
+（`host.key-agreement/v1`）与 `host.license-delivery/v1` 信封只在 Rust Host API 中提供；
+did-sdk 核心 profile registry 共八个 profile；HostLicense v2 由 chain-sdk 定义，不是
+did-sdk profile。
+
 ```python
 import asyncio
 import json
@@ -52,17 +58,13 @@ async def main():
     host = await HostRuntime.initialize_main(
         tempfile.mkdtemp(), trust_roots_file=trust_roots_file()
     )
-    print(host.host_id, host.host_did)
+    print(host.host_id)  # HostID is the did:key of the one fixed HostKey
 
     host_ref = host.host_ref()
     proof = host.sign_execution("example.execution", b"payload")
     print(host_ref, proof)
 
-    # Host main 进程可显式轮换 HostKeyBinding generation。
-    binding = await host.rotate()
-    print(binding["generation"], host.host_ref()["generation"])
-
-    # 子进程通过受保护的父子通道继承当前 Host 身份，不能轮换。
+    # 子进程通过受保护的父子通道继承当前 Host 身份，不能修改 HostState 或 trust roots。
     child_session = host.issue_child_session()
     child = HostRuntime.from_child_session(child_session)
     assert child.host_id == host.host_id and not child.is_main
@@ -101,7 +103,6 @@ async def main():
         "valid_until": None,
         "binding_state": "active",
         "initial_host_key_binding_hash": bound_ref["host_key_binding_hash"],
-        "initial_hkb_generation": bound_ref["generation"],
         "issuer_host": authority.host_ref(),
     }
     acceptance = bound.accept_principal_host_binding(claims)
@@ -118,12 +119,11 @@ asyncio.run(main())
 ```
 
 签名校验覆盖 HostBinding 结构、authority proof 和两个 Host proof；chain-owner 的 authority
-生命周期、Host key 与 identity currentness 策略仍由调用方/chain-owner 验证。当前只暴露
-HostBinding 的授权侧签发；其它 Provider VC/Anchor 的授权侧签发仍在 Rust。
+生命周期、Host key 与 identity currentness 策略仍由调用方/chain-owner 验证。
 
 ## Provider Credential 授权侧签发
 
-`HostRuntime` 同时作为 authority Host 签发 `ServiceIdentityBinding` v1 和
+`HostRuntime` 同时作为 authority Host 签发 `ServiceIdentityBinding` v2 和
 `AuthorityDelegation` v2。两者使用 Sr25519 chain-account authority，`authority`/`issuer` 为
 SS58；signer callback 接收 claims 规范化字节并返回 64 字节签名。校验只覆盖内建 proof，
 authority 角色、registry、Participant 映射与 Host currentness 仍由 chain-owner / 调用方检查。
@@ -174,10 +174,9 @@ verification = await sdk.verify_vc(issued["credential"])
 返回 `{credential, disclosures, anchor_id, anchor_payload_hash}`。issuer authority、subject Host
 的 active PrincipalHostBinding、anchor 状态与 EmailBindingVC 的 verifier 检查仍是调用方责任。
 
-## ActorContext 校验
+## 已移除（v8）
 
-`HostRuntime.verify_actor_context(actor, binding, authority_did, role_authorizer)` 以当前 live Host
-校验 ActorContext 与已签名 PrincipalHostBinding；`role_authorizer` 收到
-`{principal, role, host, binding}` 并返回 bool。`DidSdk.principal_host_binding_hash` 可计算
-ActorContext 所需的 binding hash。binding 的 authority 仅按 did:key 校验，chain-owner 的
-authority 生命周期、registry 策略与全局 Host currentness 仍需调用方检查。
+v8 已移除 ActorContext、Self Identity（`SelfIdentity*`）与 HostDID generation/rotation；
+`HostRuntime.verify_actor_context` 也不再存在。`DidSdk.principal_host_binding_hash` 仍可计算
+PrincipalHostBinding claims 的不可变 binding hash。chain-owner 的 authority 生命周期、registry
+策略与全局 Host currentness 仍需调用方检查。

@@ -9,22 +9,22 @@ clients: **DID methods + VC wallet + selective disclosure + anchor evidence veri
 > credentials confirm the anchor intent before creating an anchor, and the base exposes the
 > shared anchor evidence verification layer.
 >
-> **0.7.0 highlights:** HostLicense v1 platform grants, AuthorityDelegation v2, host-grounded
-> ServiceIdentityBinding/EmailBindingVC issuance and verification, HostRuntime bindings for Node
-> and Python, and ActorContext verification entry points.
+> **v8 highlights:** HostRuntime/HostContext expose one fixed HostKey; HostID is its Ed25519
+> `did:key`. HostKeyBinding is `host.key-binding/v2`, HostExecutionProof is
+> `host.execution-proof/v2`, HostRef is `{host_id, host_key_binding_hash}`, and
+> HostIdentityAnchor is initial-only. HostKeyAgreement (`host.key-agreement/v1`) and the
+> `host.license-delivery/v1` envelope carry HostID-targeted HostLicense v2 delivery. The core
+> registry has eight profiles; HostLicense v2 is defined by chain-sdk, not did-sdk.
 >
-> **0.6.0 breaking changes:** `SelfIdentity.self_id` is now a caller-supplied stable identifier
-> (for example a HostID or ServiceID) instead of equalling the active DID; state schema v2 is
-> required and old ID=DID state is rejected. HostID helpers (`host_id`) and the `HostDid` key
-> namespace are available. `SelfIdentityManager::generate`/`import_existing_keys` are replaced by
-> explicit stable-ID operations. VC storage and RequestHandler requirements from 0.5.0 remain.
-> See the [interface contract](docs/DidSdk-Interface-Contract.md) for the complete API.
+> **Retired in v8:** Self Identity, ActorContext verification, HostDID generation/rotation, and
+> the did-sdk HostLicense v1 / HostLicenseIssuerBinding surfaces. See the
+> [interface contract](docs/DidSdk-Interface-Contract.md) for the complete API.
 
 One `DidSdk` type covers local DIDs and keys, VC issuance and holding, selective disclosure and
-VC/VP verification. The Rust API also provides Self Identity host-process bootstrap through
-`SelfIdentityManager`. Host-provided capabilities (such as `did:web`, participant/issuer signing,
-host-profile VC assembly and chain access) are provided by outside SDKs and are outside this
-repository.
+VC/VP verification. The Rust `did_sdk::host` module provides `HostRuntime` / `HostContext` for
+the process Host execution identity: HostID is the Ed25519 `did:key` of one fixed HostKey.
+Host-provided capabilities (such as `did:web`, participant/issuer signing, host-profile VC
+assembly and chain access) are provided by outside SDKs and are outside this repository.
 
 ## Capabilities
 
@@ -40,14 +40,20 @@ repository.
   construction.
 - **Selective disclosure**: salted-hash attributes, selective presentation and verification.
 - **Verification**: VC/VP signatures, expiry, challenge and disclosure checks.
-- **Anchor evidence**: verify host-supplied anchored records, G8 proof, lifecycle and VC-to-anchor
-  binding with a source-bound multi-root trust store; no fetching, production or storage. This
+- **Anchor evidence**: verify host-supplied anchored records and AnchorProof evidence with
+  `AnchorVerifier` against the `AnchorProofRoots` from the Host-signed `host-trust-roots`
+  document; lifecycle and VC-to-anchor checks are explicit, with no fetching or storage. This
   API is **Rust-only**.
 - **User confirmation**: signature, VP, authorization and VC issuance requests go through an
   installed `RequestHandler`; without one, operations fail closed.
-- **Self Identity**: process identity bootstrap with generate / load / rotate / activate / revoke /
-  history / backup / restore and revision-checked persistent state. This API is **Rust-only**;
-  the Python and Node bindings do not expose it.
+- **Host execution identity**: HostRuntime/HostContext expose HostID = Ed25519 `did:key` of one
+  fixed HostKey, HostKeyBinding v2, HostExecutionProof v2 and initial-only HostIdentityAnchor v2.
+  HostKeyAgreement (`host.key-agreement/v1`) and the sealed HostLicense delivery envelope
+  (`host.license-delivery/v1`) are provided by the Rust Host API. There is no HostDID generation
+  or rotation.
+- **Credential profiles**: eight core profiles are registered in `ProfileRegistry::CORE`.
+  HostLicense v2 is a chain-sdk profile; did-sdk provides only the HostKeyAgreement and delivery
+  boundary for it.
 
 ## Confirmation handler
 
@@ -95,14 +101,9 @@ let vc_hash = sdk.store_vc_with_disclosures(vc, disclosures).await?;
 let vp = sdk.build_vp_selective(requests, challenge, domain).await?;
 let report = sdk.verify_vp(&vp, challenge).await?;
 
-// process identity bootstrap
-let manager = SelfIdentityManager::open(
-    vault,
-    namespace,
-    None,
-    Arc::new(MemorySelfIdentityStateStore::new()),
-).await?;
-let identity = manager.create("mail-service", Some("mail-service")).await?;
+// Host execution identity (Host-scope DidStore; did_sdk::host)
+// let host = HostRuntime::open_main_with_store(&host_home, &store).await?;
+// let host_ref = host.context().host_ref(); // {host_id, host_key_binding_hash}
 ```
 
 `AutoConfirmHandler` is an explicit development/test policy. Production hosts should install a
@@ -113,7 +114,7 @@ policy handler that implements all four `RequestHandler` callbacks, including `o
 The Python and Node bindings expose the DID, VC wallet, selective-disclosure, verification,
 authorization and `register_did_document` / `registerDidDocument` APIs, plus handler callbacks.
 They also expose `HostRuntime` authority-side issuance for PrincipalHostBinding,
-ServiceIdentityBinding v1 and AuthorityDelegation v2, plus proof verification
+ServiceIdentityBinding v2 and AuthorityDelegation v2, plus proof verification
 (`issue_principal_host_binding` / `issuePrincipalHostBinding`,
 `issue_service_identity_binding` / `issueServiceIdentityBinding`, and
 `issue_authority_delegation` / `issueAuthorityDelegation`). The signer callback receives the
@@ -125,15 +126,11 @@ role and Host currentness policy remain the caller's responsibility.
 `EmailBindingVC` through an issuer Host handle and issuer signer callback; the installed
 request handler must approve the issuance, and an existing EmailBinding anchor is referenced
 through `credentialStatus` (no new anchor is created).
-`HostRuntime.verify_actor_context` / `verifyActorContext` verifies an ActorContext against the
-live Host and a signed PrincipalHostBinding, with a role callback; the binding authority is a
-did:key, so chain-owner authority lifecycle and Host currentness remain caller duties.
 `DidSdk.principal_host_binding_hash` / `principalHostBindingHash` supplies the immutable binding
-hash used by the ActorContext reference.
-`SelfIdentityManager`, `SelfIdentityStateStore` and Self Identity lifecycle operations are
-**Rust-only** and are not available through either binding. Custom host `KeyVault` and
-`DidResolver` injection is also a Rust-only extension subset; bindings use the built-in keystore
-selection and built-in DID resolution.
+hash of the PrincipalHostBinding claims. HostKeyAgreement binding publication and HostLicense
+delivery sealing/opening are **Rust-only**. Custom host `KeyVault` and `DidResolver` injection is
+also a Rust-only extension subset; bindings use the built-in keystore selection and built-in DID
+resolution.
 
 Python installs a handler with `set_request_handler(callback)` and Node with
 `setRequestHandler(callback)`; Node callbacks must return synchronously, and an installed handler
@@ -146,9 +143,9 @@ supplied, both bindings default the signing purpose to `"sign"`.
 
 ## Examples
 
-`cargo run --example mini_cli` runs the end-to-end Self Identity example: KeyVault injection,
-DID generation and rotation, DID signing and verification, VC issuance and encrypted storage,
-selective disclosure and VP verification. See [examples/README.md](examples/README.md).
+`cargo run --example mini_cli` runs the end-to-end example: KeyVault injection, `did:key`
+generation, DID signing and verification, VC issuance and encrypted storage, selective
+disclosure and VP verification. See [examples/README.md](examples/README.md).
 
 ## Release packages
 

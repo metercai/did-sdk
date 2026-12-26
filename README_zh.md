@@ -7,19 +7,21 @@
 > 当前版本：**`0.7.0`**。`did-sdk` 是 client 侧库；宿主 profile 的 VC 签发会
 > 在写入 anchor 前确认 anchor intent，基础库也提供共享的 anchor 证据验证层。
 >
-> **0.7.0 主要变化：** HostLicense v1 平台 grant、AuthorityDelegation v2、host-grounded
-> ServiceIdentityBinding/EmailBindingVC 签发与验证、Node/Python 的 HostRuntime bindings、
-> ActorContext 验证入口。
+> **v8 主要变化：** HostRuntime/HostContext 暴露唯一固定 HostKey；HostID 是其 Ed25519
+> `did:key`。HostKeyBinding 为 `host.key-binding/v2`，HostExecutionProof 为
+> `host.execution-proof/v2`，HostRef 为 `{host_id, host_key_binding_hash}`，HostIdentityAnchor
+> 仅 initial。HostKeyAgreement（`host.key-agreement/v1`）与 `host.license-delivery/v1` 信封
+> 用于向 HostID 定向交付 HostLicense v2。核心 registry 共八个 profile；HostLicense v2 由
+> chain-sdk 定义，不是 did-sdk profile。
 >
-> **0.6.0 破坏性变更：** `SelfIdentity.self_id` 改为调用方提供的稳定标识（如 HostID、ServiceID），
-> 不再等于 active DID；要求 state schema v2，旧 ID=DID 状态直接拒绝。新增 HostID helper
-> （`host_id`）与 `HostDid` key namespace；`SelfIdentityManager::generate`/`import_existing_keys`
-> 改为显式稳定 ID 操作。0.5.0 的 VC 存储与 RequestHandler 要求继续有效。完整 API 见
+> **v8 已退役：** Self Identity、ActorContext 验证、HostDID generation/rotation，以及 did-sdk
+> HostLicense v1 / HostLicenseIssuerBinding 接口。完整 API 见
 > [接口契约](docs/DidSdk-Interface-Contract.md)。
 
-一个 `DidSdk` 类型，覆盖本地 DID/密钥、VC 签发与持有、选择性披露和 VC/VP 校验；Rust API 还通过
-`SelfIdentityManager` 提供 Self Identity 宿主进程身份自举。宿主提供的能力（如 `did:web`、参与方/发行方
-签名、宿主 profile VC 组装、链访问）由外部 SDK 提供，不在本仓库范围内。
+一个 `DidSdk` 类型，覆盖本地 DID/密钥、VC 签发与持有、选择性披露和 VC/VP 校验；Rust
+`did_sdk::host` 模块通过 `HostRuntime` / `HostContext` 提供进程 Host 执行身份：HostID 是唯一
+固定 HostKey 的 Ed25519 `did:key`。宿主提供的能力（如 `did:web`、参与方/发行方签名、宿主
+profile VC 组装、链访问）由外部 SDK 提供，不在本仓库范围内。
 
 ## 能力
 
@@ -31,12 +33,16 @@
 - **VC wallet**：自断言/选择性 VC 签发、加密存储、查询、移除、VP 构建。
 - **Selective disclosure**：加盐哈希属性、按需披露、校验。
 - **Verification**：VC/VP 签名、过期时间、challenge、disclosure 校验。
-- **Anchor 证据**：验证宿主提供的 anchor 记录、G8 证明、生命周期和 VC-anchor 绑定，支持按
-  source 绑定的多 root trust store；不负责抓取、生产或存储。该 API 在当前预发布中仅提供 **Rust**。
+- **Anchor 证据**：用 `AnchorVerifier` 验证宿主提供的 anchor 记录和 AnchorProof 证据，信任输入
+  是 Host 签名的 `host-trust-roots` 文档中的 `AnchorProofRoots`；生命周期和 VC-anchor 绑定是
+  显式检查，不负责抓取或存储。该 API 仅提供 **Rust**。
 - **用户确认**：签名、VP、授权和 VC 签发请求都经过已安装的 `RequestHandler`；未安装时失败关闭。
-- **Self Identity**：进程身份自举，支持 generate / load / rotate / activate / revoke / history /
-  backup / restore 与带 revision 校验的持久化状态。该 API 仅在 **Rust** 中提供；Python 与 Node
-  绑定不暴露。
+- **Host 执行身份**：HostRuntime/HostContext 暴露 HostID = 唯一固定 HostKey 的 Ed25519
+  `did:key`、HostKeyBinding v2、HostExecutionProof v2 与 initial-only HostIdentityAnchor v2。
+  HostKeyAgreement（`host.key-agreement/v1`）与 HostLicense delivery 信封
+  （`host.license-delivery/v1`）由 Rust Host API 提供。不存在 HostDID generation 或 rotation。
+- **Credential profile**：`ProfileRegistry::CORE` 注册八个核心 profile。HostLicense v2 是
+  chain-sdk 的 profile；did-sdk 只提供其 HostKeyAgreement 与 delivery 边界。
 
 ## 确认处理器
 
@@ -81,14 +87,9 @@ let vc_hash = sdk.store_vc_with_disclosures(vc, disclosures).await?;
 let vp = sdk.build_vp_selective(requests, challenge, domain).await?;
 let report = sdk.verify_vp(&vp, challenge).await?;
 
-// 进程身份自举
-let manager = SelfIdentityManager::open(
-    vault,
-    namespace,
-    None,
-    Arc::new(MemorySelfIdentityStateStore::new()),
-).await?;
-let identity = manager.create("mail-service", Some("mail-service")).await?;
+// Host 执行身份（Host-scope DidStore；did_sdk::host）
+// let host = HostRuntime::open_main_with_store(&host_home, &store).await?;
+// let host_ref = host.context().host_ref(); // {host_id, host_key_binding_hash}
 ```
 
 `AutoConfirmHandler` 是显式的开发/测试策略；生产宿主应安装实现全部四个 `RequestHandler` 回调
@@ -97,10 +98,12 @@ let identity = manager.create("mail-service", Some("mail-service")).await?;
 ## 绑定与 Rust-only 范围
 
 Python 与 Node 绑定暴露 DID、VC wallet、选择性披露、校验、授权与
-`register_did_document` / `registerDidDocument` API，以及 handler 回调。`SelfIdentityManager`、
-`SelfIdentityStateStore` 与 Self Identity 生命周期操作仅在 **Rust** 中提供，两个绑定均不可用。
-自定义宿主 `KeyVault` 与 `DidResolver` 注入同样是 Rust-only 的有限扩展子集；绑定使用内置
-keystore 选择和内置 DID 解析。
+`register_did_document` / `registerDidDocument` API，以及 handler 回调，并暴露 `HostRuntime`
+生命周期与 HostRuntime 侧的 PrincipalHostBinding、ServiceIdentityBinding v2、
+AuthorityDelegation v2 授权侧签发。`SelfIdentityManager`、ActorContext 验证与 HostDID
+generation/rotation 已移除。HostKeyAgreement 发布与 HostLicense delivery 的加解密仅由 **Rust**
+Host API 提供；HostLicense v2 本身由 chain-sdk 定义。自定义宿主 `KeyVault` 与 `DidResolver`
+注入同样仅支持 Rust；绑定使用内置 keystore 选择和内置 DID 解析。
 
 Python 通过 `set_request_handler(callback)`、Node 通过 `setRequestHandler(callback)` 安装
 handler；Node 回调必须同步返回，安装 handler 不会阻止 Node 进程退出。Node 包的入口是
@@ -111,8 +114,8 @@ TOML 字段、未知 Python 构造参数覆盖和未知 Node 构造参数会被�
 
 ## 示例
 
-`cargo run --example mini_cli` 运行 Self Identity 端到端示例：KeyVault 注入、DID 生成与轮换、
-DID 签名校验、VC 签发与加密存储、选择性披露与 VP 校验。说明见
+`cargo run --example mini_cli` 运行端到端示例：KeyVault 注入、`did:key` 生成、DID 签名校验、
+VC 签发与加密存储、选择性披露与 VP 校验。说明见
 [examples/README_zh.md](examples/README_zh.md)。
 
 ## Release 包
