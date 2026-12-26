@@ -2,7 +2,7 @@
 
 [English](DidSdk-Interface-Contract.md) · **简体中文**
 
-`did-sdk` 0.7.0 (v8) · 规范性 · 2026-12-26 · did-sdk 唯一接口契约。
+`did-sdk` 0.8.0 (v8) · 规范性 · 2026-12-26 · did-sdk 唯一接口契约。
 
 `did-sdk` 是用于 DID、VC wallet、选择性披露和宿主提供 Anchor 证据验证的客户端信任引擎。它是库，不是服务器、链节点、网络守护进程或注册表客户端。
 

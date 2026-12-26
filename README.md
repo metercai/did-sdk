@@ -5,7 +5,7 @@
 `did-sdk` is the base DID, VC-wallet and selective-disclosure SDK for user-facing SDKs and
 clients: **DID methods + VC wallet + selective disclosure + anchor evidence verification**.
 
-> Current release: **`0.7.0`**. `did-sdk` is a client-side library; host-profile
+> Current release: **`0.8.0`**. `did-sdk` is a client-side library; host-profile
 > credentials confirm the anchor intent before creating an anchor, and the base exposes the
 > shared anchor evidence verification layer.
 >

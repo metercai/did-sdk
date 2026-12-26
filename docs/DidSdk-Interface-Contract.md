@@ -2,7 +2,7 @@
 
 **English** · [简体中文](DidSdk-Interface-Contract.zh-CN.md)
 
-`did-sdk` 0.7.0 (v8) · Normative · 2026-12-26 · the single did-sdk interface contract.
+`did-sdk` 0.8.0 (v8) · Normative · 2026-12-26 · the single did-sdk interface contract.
 
 `did-sdk` is a client-side trust engine for DID, VC-wallet, selective-disclosure and Anchor
 evidence verification. It is a library, not a server, chain node, network daemon or registry client.

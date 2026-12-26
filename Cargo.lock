@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "did-sdk"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "argon2",
  "async-lock",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "did-sdk-node"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "did-sdk",
@@ -454,7 +454,7 @@ dependencies = [
 
 [[package]]
 name = "did-sdk-python"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "did-sdk",

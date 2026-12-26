@@ -4,7 +4,7 @@
 
 面向 SDK / client 的 DID 基础 SDK：**DID methods + VC wallet + selective disclosure + anchor 证据验证**。
 
-> 当前版本：**`0.7.0`**。`did-sdk` 是 client 侧库；宿主 profile 的 VC 签发会
+> 当前版本：**`0.8.0`**。`did-sdk` 是 client 侧库；宿主 profile 的 VC 签发会
 > 在写入 anchor 前确认 anchor intent，基础库也提供共享的 anchor 证据验证层。
 >
 > **v8 主要变化：** HostRuntime/HostContext 暴露唯一固定 HostKey；HostID 是其 Ed25519
