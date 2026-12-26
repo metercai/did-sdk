@@ -67,6 +67,24 @@ impl HostContext {
         HostRef::from_binding(&self.runtime.current_host_key_binding())
     }
 
+    /// Build and self-sign the current HostKeyAgreement public-key binding.
+    ///
+    /// The X25519 child key is derived by HKDF-SHA-256 from the HostKey seed with the frozen
+    /// `did-ddk/address-key-agreement/v1` domain; the binding commits to the current HostRef.
+    pub fn host_key_agreement_binding(
+        &self,
+    ) -> Result<crate::host::key_agreement::HostKeyAgreementBinding, DidSdkError> {
+        self.runtime.host_key_agreement_binding()
+    }
+
+    /// Open a HostLicense delivery envelope addressed to this Host's current HostRef.
+    pub fn open_host_license_delivery(
+        &self,
+        envelope: &crate::host::key_agreement::HostLicenseDeliveryEnvelope,
+    ) -> Result<Vec<u8>, DidSdkError> {
+        self.runtime.open_host_license_delivery(envelope)
+    }
+
     /// Read the verified Host trust roots from the Host scope store.
     ///
     /// Only a context created from a Host main runtime has store access; a child context

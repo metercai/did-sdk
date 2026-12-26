@@ -23,9 +23,7 @@ use super::identity::{
     HOST_ROOT_SCHEME, HOST_SEED_LEN, HostKeySeed, HostSeed, derive_host_key_seed,
     derive_host_root_hash, generate_host_seed, generate_key_nonce, host_id_from_key_seed,
 };
-use super::key_binding::{
-    HOST_KEY_BINDING_PROFILE, HostKeyBinding, sign_host_key_binding,
-};
+use super::key_binding::{HOST_KEY_BINDING_PROFILE, HostKeyBinding, sign_host_key_binding};
 use super::proof::{HostExecutionProof, sign_host_execution_proof};
 use super::trust_roots::{self, TrustRootSource};
 
@@ -335,9 +333,61 @@ impl HostRuntime {
                 .identity
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (identity.host_key_binding.clone(), identity.current_key_seed.clone())
+            (
+                identity.host_key_binding.clone(),
+                identity.current_key_seed.clone(),
+            )
         };
         trust_roots::persist(documents, &self.inner.host_id, &binding, &seed, &roots).await
+    }
+
+    /// Build and self-sign the current HostKeyAgreement public-key binding.
+    ///
+    /// The X25519 child key is derived by HKDF-SHA-256 from the HostKey seed with the frozen
+    /// `did-ddk/address-key-agreement/v1` domain; the binding commits to the current HostRef.
+    pub fn host_key_agreement_binding(
+        &self,
+    ) -> Result<crate::host::key_agreement::HostKeyAgreementBinding, DidSdkError> {
+        let (hkb_hash, seed) = {
+            let identity = self
+                .inner
+                .identity
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                identity.host_key_binding.binding_hash(),
+                identity.current_key_seed.clone(),
+            )
+        };
+        crate::host::key_agreement::sign_host_key_agreement_binding(
+            &seed,
+            &hkb_hash,
+            now_unix()?,
+            None,
+        )
+    }
+
+    /// Open a HostLicense delivery envelope addressed to this Host's current HostRef.
+    pub fn open_host_license_delivery(
+        &self,
+        envelope: &crate::host::key_agreement::HostLicenseDeliveryEnvelope,
+    ) -> Result<Vec<u8>, DidSdkError> {
+        let (host_id, hkb_hash, seed) = {
+            let identity = self
+                .inner
+                .identity
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                self.inner.host_id.clone(),
+                identity.host_key_binding.binding_hash(),
+                identity.current_key_seed.clone(),
+            )
+        };
+        let secret = crate::host::key_agreement::host_key_agreement_secret(&seed)?;
+        crate::host::key_agreement::open_host_license_delivery(
+            &secret, &host_id, &hkb_hash, envelope,
+        )
     }
 
     /// Sign a payload with the current HostDID.
@@ -370,7 +420,10 @@ impl HostRuntime {
                 .identity
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (identity.host_key_binding.clone(), identity.current_key_seed.clone())
+            (
+                identity.host_key_binding.clone(),
+                identity.current_key_seed.clone(),
+            )
         };
         sign_host_execution_proof(&binding, &seed, purpose, payload)
     }
@@ -387,7 +440,10 @@ impl HostRuntime {
                 .identity
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (identity.host_key_binding.clone(), identity.current_key_seed.clone())
+            (
+                identity.host_key_binding.clone(),
+                identity.current_key_seed.clone(),
+            )
         };
         let paths = HostPaths::new(self.inner.host_home.clone());
         ensure_sessions_dir(&paths)?;
@@ -1214,7 +1270,9 @@ mod v8_lifecycle_tests {
             .expect("sign execution proof");
         assert_eq!(proof.host_id, host_id);
         assert_eq!(proof.host_key_binding_hash, binding.binding_hash());
-        proof.verify_payload(b"payload").expect("proof payload verifies");
+        proof
+            .verify_payload(b"payload")
+            .expect("proof payload verifies");
         let proof_json = serde_json::to_value(&proof).unwrap();
         assert!(proof_json.get("generation").is_none());
         assert!(proof_json.get("host_did").is_none());
@@ -1235,10 +1293,12 @@ mod v8_lifecycle_tests {
         assert_eq!(old_proof.host_id, first.host_id());
         assert_ne!(old_proof.host_id, second.host_id());
         assert!(old_proof.verify_payload(b"payload").is_ok());
-        assert!(second
-            .context()
-            .sign_initial_host_identity_anchor(Vec::new())
-            .is_err());
+        assert!(
+            second
+                .context()
+                .sign_initial_host_identity_anchor(Vec::new())
+                .is_err()
+        );
     }
 
     #[tokio::test]

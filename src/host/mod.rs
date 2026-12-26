@@ -5,6 +5,7 @@ pub mod currentness;
 pub mod fingerprint;
 pub mod identity;
 pub mod identity_anchor;
+pub mod key_agreement;
 pub mod key_binding;
 pub mod principal_binding;
 pub mod proof;
@@ -27,8 +28,8 @@ pub use fingerprint::{
 };
 pub use identity::{
     HOST_ROOT_SCHEME, HOST_SEED_LEN, HostKeySeed, HostSeed, derive_host_key_seed,
-    derive_host_root_hash, generate_host_seed, generate_key_nonce, host_id_from_key_seed,
-    host_fingerprint_hash, validate_host_id_shape,
+    derive_host_root_hash, generate_host_seed, generate_key_nonce, host_fingerprint_hash,
+    host_id_from_key_seed, validate_host_id_shape,
 };
 pub use identity_anchor::{
     HOST_IDENTITY_ANCHOR_PROFILE, HOST_IDENTITY_ANCHOR_PURPOSE, HostIdentityAnchor,
@@ -50,4 +51,10 @@ pub use runtime::{
 pub use trust_roots::{
     HOST_TRUST_ROOTS_DOCUMENT_ID, HOST_TRUST_ROOTS_DOCUMENT_KIND, HOST_TRUST_ROOTS_SCHEMA,
     TrustRootSource,
+};
+
+pub use key_agreement::{
+    HOST_KEY_AGREEMENT_PROFILE, HOST_LICENSE_DELIVERY_PROFILE, HostKeyAgreementBinding,
+    HostLicenseDeliveryEnvelope, host_key_agreement_public, host_key_agreement_secret,
+    open_host_license_delivery, seal_host_license_delivery, sign_host_key_agreement_binding,
 };
