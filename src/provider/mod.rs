@@ -1,30 +1,16 @@
-//! New Provider-format credentials (HostLicense, ServiceIdentityBinding, AuthorityDelegation).
+//! Provider-format credentials (ServiceIdentityBinding, AuthorityDelegation).
 //!
-//! The already implemented Host profiles keep their own v1 wire forms. New profiles use the
-//! common envelope from `docs/Credential-Profile-Wire-Contract.md`: a profile ID, typed claims,
-//! an authority proof and the issuer Host's execution proof. Both proofs sign the same canonical
-//! claims input.
+//! Profiles use the common envelope from `docs/Credential-Profile-Wire-Contract.md`: a profile ID,
+//! typed claims, an authority proof and the issuer Host's execution proof. Both proofs sign the
+//! same canonical claims input.
 
 pub mod authority_delegation;
-pub mod host_license;
-pub mod host_license_issuer_binding;
 pub mod service_identity_binding;
 
 pub use authority_delegation::{
     AUTHORITY_DELEGATION_AUTHORITY_SCHEME, AUTHORITY_DELEGATION_ISSUE_PURPOSE, AuthorityDelegation,
     AuthorityDelegationAuthoritySigner, AuthorityDelegationClaims, AuthorityDelegationMode,
     AuthorityDelegationVerificationContext, issue_authority_delegation,
-};
-pub use host_license::{
-    HOST_LICENSE_AUTHORITY_SCHEME, HOST_LICENSE_GRANT_PROFILE, HOST_LICENSE_ISSUE_PURPOSE,
-    HostLicense, HostLicenseClaims, HostLicenseGrant, HostLicenseIssuerChain,
-    HostLicenseIssuerSigner, HostLicenseVerificationContext, author_host_license_grant,
-    complete_host_license_grant, issue_host_license,
-};
-pub use host_license_issuer_binding::{
-    HOST_LICENSE_ISSUER_BINDING_AUTHORITY_SCHEME, HOST_LICENSE_ISSUER_BINDING_ISSUE_PURPOSE,
-    HostLicenseIssuerBinding, HostLicenseIssuerBindingAuthoritySigner,
-    HostLicenseIssuerBindingClaims, issue_host_license_issuer_binding,
 };
 pub use service_identity_binding::{
     SERVICE_IDENTITY_BINDING_AUTHORITY_SCHEME, SERVICE_IDENTITY_BINDING_ISSUE_PURPOSE,

@@ -103,15 +103,7 @@ pub enum AnchorClaimContext<'a> {
         vc: &'a VerifiableCredential,
     },
     /// `HostIdentityAnchor`: the full Host-signed claim embedded in `record.public_payload`.
-    ///
-    /// For an initial anchor both previous fields are `None`. For an update both must be
-    /// supplied so the generation/previous HostKeyBinding continuity can be checked.
-    HostIdentityAnchor {
-        /// Previous HostIdentityAnchor id for an update.
-        previous_anchor_id: Option<&'a str>,
-        /// Previous current HostKeyBinding for an update.
-        previous_host_key_binding: Option<&'a HostKeyBinding>,
-    },
+    HostIdentityAnchor,
 }
 
 impl AnchorClaimContext<'_> {
@@ -311,9 +303,7 @@ pub(crate) fn verify_anchor_type_claim_only(
         }
         AnchorClaimContext::IssuedVc { vc } => crate::anchor::verify_vc_anchor_binding(vc, record)
             .map_err(|error| AnchorClaimError::InvalidIssuedVc(error.to_string())),
-        AnchorClaimContext::HostIdentityAnchor { .. } => {
-            verify_host_identity_anchor_claim(record)
-        }
+        AnchorClaimContext::HostIdentityAnchor => verify_host_identity_anchor_claim(record),
     }
 }
 

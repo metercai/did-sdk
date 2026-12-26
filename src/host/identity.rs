@@ -1,4 +1,4 @@
-//! Deterministic Host identifier and HostDID key derivation.
+//! Deterministic Host identifier and HostKey derivation.
 
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
@@ -14,7 +14,7 @@ pub const HOST_ROOT_SCHEME: u32 = 1;
 /// Length of a HostSeed in bytes.
 pub const HOST_SEED_LEN: usize = 32;
 
-/// Local root secret for deriving HostDID generations.
+/// Local root secret for deriving HostKey material.
 ///
 /// This type is a storage/format alias. It is intentionally not `Debug`, `Serialize`,
 /// `Display` or convertible to a public string. It is stored as the KeyVault `HostRoot`

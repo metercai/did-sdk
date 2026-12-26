@@ -2,7 +2,7 @@
 //!
 //! A [`HostContext`] can only be obtained from a live [`HostRuntime`]. Libraries that receive a
 //! context can sign Host proofs and read the current Host reference, but cannot create a Host or
-//! rotate the HostDID through this handle. Host main processes create/open the runtime; child
+//! replace its HostKey/HostID through this handle. Host main processes create/open the runtime; child
 //! processes construct it from a parent-issued child session.
 
 use std::path::Path;
@@ -93,7 +93,7 @@ impl HostContext {
         self.runtime.trust_roots().await
     }
 
-    /// Sign arbitrary bytes with the current HostDID.
+    /// Sign arbitrary bytes with the current HostID key.
     pub fn sign_current(&self, payload: &[u8]) -> Result<Vec<u8>, DidSdkError> {
         self.runtime.sign_current(payload)
     }

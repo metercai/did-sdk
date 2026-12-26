@@ -24,7 +24,7 @@ pub const HOST_IDENTITY_ANCHOR_PURPOSE: &str = "host.identity-anchor";
 pub struct HostIdentityAnchorClaim {
     /// Profile identifier.
     pub profile: String,
-    /// Current HostKeyBinding generation.
+    /// Current HostKeyBinding.
     pub host_key_binding: HostKeyBinding,
     /// Initial authority HostBindings; required only for the first anchor.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -40,7 +40,7 @@ pub struct HostIdentityAnchorClaim {
 pub struct HostIdentityAnchor {
     /// Signed claim fields.
     pub claim: HostIdentityAnchorClaim,
-    /// HostDID proof over [`HostIdentityAnchorClaim::signing_input`].
+    /// HostID proof over [`HostIdentityAnchorClaim::signing_input`].
     pub host_proof: HostExecutionProof,
 }
 
@@ -70,20 +70,6 @@ pub enum HostIdentityAnchorError {
     /// Initial HostIdentityAnchor must not have previous authority bindings for this operation.
     #[error("non-initial HostIdentityAnchor must not carry initial authority HostBindings")]
     InitialAuthorityNotAllowed,
-    /// First HostIdentityAnchor must not name a previous anchor.
-    #[error("initial HostIdentityAnchor must not have previous_anchor_id")]
-    PreviousAnchorNotAllowed,
-    /// A non-initial HostIdentityAnchor requires previous_anchor_id.
-    #[error("HostIdentityAnchor update requires previous_anchor_id")]
-    PreviousAnchorRequired,
-    /// Previous anchor id does not match the supplied current anchor id.
-    #[error("previous_anchor_id mismatch: expected {expected}, got {actual}")]
-    PreviousAnchorMismatch {
-        /// Expected previous anchor id.
-        expected: String,
-        /// Claimed previous anchor id.
-        actual: String,
-    },
     /// HostBinding verification failed.
     #[error("initial authority HostBinding is invalid: {0}")]
     InvalidAuthorityHostBinding(String),
@@ -96,9 +82,6 @@ pub enum HostIdentityAnchorError {
     /// HostBinding acceptance proof does not accept the initial HKB.
     #[error("initial authority HostBinding acceptance does not match the initial HKB")]
     InitialAuthorityAcceptanceMismatch,
-    /// HostKeyBinding update does not continue the previous generation.
-    #[error("HostKeyBinding update continuity is invalid: {0}")]
-    HostKeyBindingContinuity(String),
 }
 
 impl From<HostBindingError> for HostIdentityAnchorError {
@@ -126,8 +109,7 @@ impl HostIdentityAnchorClaim {
             if binding.claims.host_id != self.host_key_binding.host_id {
                 return Err(HostIdentityAnchorError::InitialAuthorityHostMismatch);
             }
-            if binding.claims.initial_host_key_binding_hash
-                != self.host_key_binding.binding_hash()
+            if binding.claims.initial_host_key_binding_hash != self.host_key_binding.binding_hash()
             {
                 return Err(HostIdentityAnchorError::InitialAuthorityHkbMismatch);
             }
@@ -224,7 +206,6 @@ impl HostIdentityAnchor {
         }
         Ok(())
     }
-
 }
 
 impl HostContext {

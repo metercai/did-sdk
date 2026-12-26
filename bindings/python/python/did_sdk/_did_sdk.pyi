@@ -57,12 +57,6 @@ class HostRuntime:
         claims: Dict[str, Any],
         signer: Callable[[bytes], Union[bytes, str]],
     ) -> Any: ...
-    def issue_host_license_issuer_binding(
-        self,
-        authority: str,
-        claims: Dict[str, Any],
-        signer: Callable[[bytes], Union[bytes, str]],
-    ) -> Any: ...
     def issue_authority_delegation(
         self,
         issuer: str,

@@ -258,7 +258,7 @@ fn expected_profile(
         AnchorClaimContext::IssuedVc { .. } => {
             Err(HostedAnchorClaimError::UnsupportedAnchorType("IssuedVc"))
         }
-        AnchorClaimContext::HostIdentityAnchor { .. } => Err(
+        AnchorClaimContext::HostIdentityAnchor => Err(
             HostedAnchorClaimError::UnsupportedAnchorType("HostIdentityAnchor"),
         ),
     }
@@ -299,7 +299,7 @@ fn verify_subject(
                 _ => Err(HostedAnchorClaimError::SubjectMismatch),
             }
         }
-        AnchorClaimContext::IssuedVc { .. } | AnchorClaimContext::HostIdentityAnchor { .. } => Err(
+        AnchorClaimContext::IssuedVc { .. } | AnchorClaimContext::HostIdentityAnchor => Err(
             HostedAnchorClaimError::UnsupportedAnchorType("non-grounded"),
         ),
     }
@@ -320,8 +320,7 @@ mod tests {
     const DID: &str = "did:key:z6MkTestDid";
     const EMAIL: &str = "alice@example.com";
     const KEY_AGREEMENT_PUBLIC_KEY: &str = "foWHoS3zKhJZPeXs5xtCqo157CAUMFqFKcMatb_uuhg";
-    const SUBJECT_HOST: &str =
-        "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP";
+    const SUBJECT_HOST: &str = "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP";
 
     fn record(
         profile: &str,

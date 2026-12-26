@@ -72,7 +72,9 @@ impl HostKeyBinding {
         self.validate_shape()?;
         let public = crate::keyvault_core::crypto::decode_did_key_pubkey(&self.host_id).map_err(
             |error| {
-                DidSdkError::HostKeyBindingInvalid(format!("host_id is not a valid did:key: {error}"))
+                DidSdkError::HostKeyBindingInvalid(format!(
+                    "host_id is not a valid did:key: {error}"
+                ))
             },
         )?;
         if self.signature.len() != 64 {

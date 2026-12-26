@@ -82,25 +82,6 @@
       "expected_bytes_utf8": "DelegationAuthorization-v1\nh\ndid:key:z\nop\n9"
     }
   ],
-  "host_key_binding_v1": [
-    {
-      "input": {
-        "profile": "host.key-binding/v2",
-        "host_id": "host_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8",
-        "host_did": "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP",
-        "generation": 1,
-        "previous_binding_id": null,
-        "previous_host_did": null,
-        "issued_at": 1700000000,
-        "valid_from": 1700000000,
-        "valid_until": null,
-        "key_nonce": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
-        "host_root_scheme": 1,
-        "host_fingerprint_provider": "test.provider"
-      },
-      "expected_bytes_utf8": "HostKeyBinding-v1\nhost.key-binding/v2\nhost_d9f70bfb2b1d7edfe928d6e20cb4419ddd672032db1a97101f12665efc6d04f8\ndid:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP\n1\n-\n-\n1700000000\n1700000000\n-\n202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\n1\ntest.provider"
-    }
-  ],
   "gateway_access_v1": [
     {
       "input": {

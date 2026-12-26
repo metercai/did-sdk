@@ -1,4 +1,4 @@
-//! Host execution identity: hardware fingerprint, HostRoot/HostID, HostDID and HostRuntime.
+//! Host execution identity: hardware fingerprint, HostRoot/HostID and HostRuntime.
 
 pub mod context;
 pub mod currentness;

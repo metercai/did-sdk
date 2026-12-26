@@ -5,9 +5,9 @@
 //! therefore be recognized by verifiers. Profiles are registered by their exact wire profile
 //! string (including version); unknown profiles are not accepted.
 //!
-//! All ten owner-approved core profiles are implemented and accepted by [`ProfileRegistry::CORE`]:
+//! All eight owner-approved core profiles are implemented and accepted by [`ProfileRegistry::CORE`]:
 //! the three Host profiles, ServiceIdentityBinding, EmailBindingVC, the three host-grounded Anchor
-//! profiles, AuthorityDelegation v2 and HostLicense. [`PLANNED_CORE_PROFILES`] is empty.
+//! profiles and AuthorityDelegation v2. [`PLANNED_CORE_PROFILES`] is empty.
 //! Extension profiles need separate explicit registration and are not accepted by the core
 //! registry.
 
@@ -21,12 +21,8 @@ pub const EMAIL_BINDING_PROFILE: &str = "anchor.email-binding/v2";
 pub const DOMAIN_CONTROL_PROFILE: &str = "anchor.domain-control/v1";
 /// Frozen wire profile for EmailBindingVC.
 pub const EMAIL_BINDING_VC_PROFILE: &str = "credential.email-binding-vc/v1";
-/// Frozen wire profile for HostLicense.
-pub const HOST_LICENSE_PROFILE: &str = "credential.host-license/v1";
 /// Frozen wire profile for ServiceIdentityBinding.
 pub const SERVICE_IDENTITY_BINDING_PROFILE: &str = "credential.service-identity-binding/v2";
-/// Frozen wire profile for the HostLicense embedded issuer binding.
-pub const HOST_LICENSE_ISSUER_BINDING_PROFILE: &str = "credential.host-license-issuer-binding/v1";
 /// Frozen wire profile for the merged AuthorityDelegation v2.
 pub const AUTHORITY_DELEGATION_PROFILE: &str = "credential.authority-delegation/v2";
 
@@ -115,12 +111,8 @@ pub enum CredentialProfileKind {
     HostIdentityAnchor,
     /// EmailBindingVC W3C VC.
     EmailBindingVc,
-    /// HostLicense Provider VC.
-    HostLicense,
     /// ServiceIdentityBinding Provider VC.
     ServiceIdentityBinding,
-    /// HostLicense embedded issuer binding (did:key authority credential).
-    HostLicenseIssuerBinding,
     /// AuthorityDelegation Provider VC.
     AuthorityDelegation,
 }
@@ -144,7 +136,7 @@ pub struct CredentialProfile {
     pub subject_host: SubjectHostPolicy,
 }
 
-static CORE_PROFILES: [CredentialProfile; 10] = [
+static CORE_PROFILES: [CredentialProfile; 8] = [
     CredentialProfile {
         profile: HOST_KEY_BINDING_PROFILE,
         kind: CredentialProfileKind::HostKeyBinding,
@@ -217,24 +209,6 @@ static CORE_PROFILES: [CredentialProfile; 10] = [
         issuer_authority: CredentialIssuerAuthority::ChainOwnerGovernance,
         subject_host: SubjectHostPolicy::AnyActiveHostBinding,
     },
-    CredentialProfile {
-        profile: HOST_LICENSE_PROFILE,
-        kind: CredentialProfileKind::HostLicense,
-        credential_kind: CredentialKind::Vc,
-        format: CredentialFormat::ProviderVc,
-        subject: CredentialSubjectKind::Host,
-        issuer_authority: CredentialIssuerAuthority::AdvancedService,
-        subject_host: SubjectHostPolicy::Required,
-    },
-    CredentialProfile {
-        profile: HOST_LICENSE_ISSUER_BINDING_PROFILE,
-        kind: CredentialProfileKind::HostLicenseIssuerBinding,
-        credential_kind: CredentialKind::Vc,
-        format: CredentialFormat::ProviderVc,
-        subject: CredentialSubjectKind::Service,
-        issuer_authority: CredentialIssuerAuthority::ChainOwnerAuthority,
-        subject_host: SubjectHostPolicy::AnyActiveHostBinding,
-    },
 ];
 
 /// Reserved frozen core profiles that are not accepted yet. All current core profiles are
@@ -288,7 +262,7 @@ mod tests {
     #[test]
     fn core_registry_contains_only_implemented_profiles() {
         let profiles = ProfileRegistry::CORE.profiles();
-        assert_eq!(profiles.len(), 10);
+        assert_eq!(profiles.len(), 8);
 
         let host_key = ProfileRegistry::CORE
             .lookup(HOST_KEY_BINDING_PROFILE)
@@ -387,19 +361,6 @@ mod tests {
             delegation.subject_host,
             SubjectHostPolicy::AnyActiveHostBinding
         );
-
-        let host_license = ProfileRegistry::CORE
-            .for_kind(CredentialProfileKind::HostLicense)
-            .expect("HostLicense profile");
-        assert_eq!(host_license.profile, HOST_LICENSE_PROFILE);
-        assert_eq!(host_license.credential_kind, CredentialKind::Vc);
-        assert_eq!(host_license.format, CredentialFormat::ProviderVc);
-        assert_eq!(host_license.subject, CredentialSubjectKind::Host);
-        assert_eq!(
-            host_license.issuer_authority,
-            CredentialIssuerAuthority::AdvancedService
-        );
-        assert_eq!(host_license.subject_host, SubjectHostPolicy::Required);
     }
 
     #[test]
@@ -444,8 +405,8 @@ mod tests {
             profiles.push(entry);
         }
 
-        assert_eq!(profiles.len(), 10);
-        assert_eq!(ProfileRegistry::CORE.profiles().len(), 10);
+        assert_eq!(profiles.len(), 8);
+        assert_eq!(ProfileRegistry::CORE.profiles().len(), 8);
         assert_eq!(PLANNED_CORE_PROFILES.len(), 0);
 
         let expected_kinds = [
@@ -455,9 +416,7 @@ mod tests {
             CredentialProfileKind::DomainControl,
             CredentialProfileKind::HostIdentityAnchor,
             CredentialProfileKind::EmailBindingVc,
-            CredentialProfileKind::HostLicense,
             CredentialProfileKind::ServiceIdentityBinding,
-            CredentialProfileKind::HostLicenseIssuerBinding,
             CredentialProfileKind::AuthorityDelegation,
         ];
         for kind in expected_kinds {

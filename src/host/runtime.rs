@@ -1,4 +1,4 @@
-//! Host runtime: host-home ownership, HostSeed/HostID state, and HostDID lifecycle.
+//! Host runtime: host-home ownership, HostSeed/HostID state, and HostKey lifecycle.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock as StdRwLock};
@@ -70,8 +70,8 @@ impl HostPaths {
 
 /// Host runtime mode.
 ///
-/// A main process owns the host home and HostSeed. A child inherits only the current HostDID
-/// capability and a shared session lease; it cannot rotate HostDID or write host state.
+/// A main process owns the host home and HostSeed. A child inherits only the current HostID
+/// signing capability and a shared session lease; it cannot replace the HostKey or write host state.
 enum HostRuntimeMode {
     Main {
         host_seed: HostSeed,
@@ -102,7 +102,7 @@ struct HostRuntimeInner {
 ///
 /// Main runtimes are created with [`HostRuntime::initialize_main`] or opened with
 /// [`HostRuntime::open_main`]. Child processes are constructed from a [`HostChildSession`] and
-/// inherit the parent's current HostID and HostDID signing capability.
+/// inherit the parent's current HostID and HostKey signing capability.
 #[derive(Clone)]
 pub struct HostRuntime {
     inner: Arc<HostRuntimeInner>,
@@ -150,8 +150,9 @@ impl HostRuntime {
     /// exactly that file. A read, parse, validation or write failure fails initialization and
     /// never falls back to the compiled bundle. `TrustRootSource::Compiled` uses the compile-time
     /// bundle. The whole root set is written once; after a successful write only the Host store
-    /// document is read, so the external file may be deleted. HostDID rotation does not re-sign
-    /// the document; later changes require [`HostRuntime::replace_trust_roots`].
+    /// document is read, so the external file may be deleted. The document is bound to this HostID
+    /// and HostKeyBinding; a new HostKey is a new HostID and needs its own document. Later changes
+    /// require [`HostRuntime::replace_trust_roots`].
     pub async fn initialize_main_with_store_and_trust_roots(
         host_home: impl AsRef<Path>,
         store: &DidStore,
@@ -253,7 +254,7 @@ impl HostRuntime {
     /// Build a process-level signing context bound to this Host runtime.
     ///
     /// Libraries and product adapters should accept this context instead of constructing their own
-    /// Host identity. The returned context can sign Host proofs but cannot rotate the HostDID.
+    /// Host identity. The returned context can sign Host proofs but cannot replace the HostKey.
     #[must_use]
     pub fn context(&self) -> HostContext {
         HostContext::from_runtime(self.clone())
@@ -291,8 +292,8 @@ impl HostRuntime {
     /// Read the current Host trust roots from the Host store document.
     ///
     /// The document is verified against this Host's HostKeyBinding chain, including a signature
-    /// from an older HostDID after rotation. The first-provisioning file or compiled source is
-    /// never consulted here. Only the Host main runtime has store access.
+    /// The first-provisioning file or compiled source is never consulted here. Only the Host main
+    /// runtime has store access.
     pub async fn trust_roots(&self) -> Result<AnchorProofRoots, DidSdkError> {
         let documents = self.inner.documents.as_ref().ok_or_else(|| {
             DidSdkError::HostTrustRootsInvalid(
@@ -309,7 +310,7 @@ impl HostRuntime {
         trust_roots::load_verified(documents, &self.inner.host_id, &binding).await
     }
 
-    /// Replace the whole Host trust-root set, signed by the current HostDID.
+    /// Replace the whole Host trust-root set, signed by the current HostID key.
     ///
     /// Only a Host main runtime may replace trust roots. The complete set is written as one
     /// encrypted document in one atomic `DocumentStore::put`; a failed write leaves the stored
@@ -390,7 +391,7 @@ impl HostRuntime {
         )
     }
 
-    /// Sign a payload with the current HostDID.
+    /// Sign a payload with the current HostID key.
     ///
     /// This is the primitive used by Host execution proofs. The caller is responsible for
     /// constructing a domain-separated payload that binds the action or credential.
@@ -460,7 +461,7 @@ impl HostRuntime {
     /// Construct a child runtime from a parent-issued session.
     ///
     /// The child runtime acquires its session lease but never obtains HostSeed or host-home
-    /// state. It can sign with the inherited HostDID and cannot rotate.
+    /// state. It can sign with the inherited HostID key and cannot replace the HostKey.
     pub fn from_child_session(session: HostChildSession) -> Result<Self, DidSdkError> {
         let canonical_home = canonicalize_host_home(&session.host_home)?;
         validate_child_lease_path(&canonical_home, &session.lease_path)?;
@@ -512,7 +513,7 @@ impl HostRuntime {
 
 /// Child-process Host session material.
 ///
-/// It carries the current HostKeyBinding, a derived HostDID signing seed and a session lease path.
+/// It carries the current HostKeyBinding, a derived HostKey seed and a session lease path.
 /// It never carries HostSeed. The payload must be transferred only inside the Host process tree
 /// over a protected channel.
 pub struct HostChildSession {
@@ -899,7 +900,7 @@ pub async fn host_trust_roots(
 /// HostKeyBinding chain without opening the home or mutating state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostStateIdentity {
-    /// HostID in `did:key:` form (also the HostDID).
+    /// HostID in `did:key:` form.
     pub host_id: String,
     /// Canonical Host home.
     pub host_home: String,

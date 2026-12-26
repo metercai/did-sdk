@@ -296,8 +296,13 @@ pub fn verify_current_host_execution(
     proof: &HostExecutionProof,
     payload: &[u8],
 ) -> Result<HostIdentityStatus, HostCurrentnessError> {
-    let status =
-        verify_current_active_host_identity(attested_status, expected_nonce, expected_host_id, roots, now)?;
+    let status = verify_current_active_host_identity(
+        attested_status,
+        expected_nonce,
+        expected_host_id,
+        roots,
+        now,
+    )?;
     verify_host_execution_against_status(proof, payload, &status, now)?;
     Ok(status)
 }
@@ -307,8 +312,8 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
-    use crate::host::identity::host_id_from_key_seed;
     use crate::host::identity::HOST_ROOT_SCHEME;
+    use crate::host::identity::host_id_from_key_seed;
     use crate::host::key_binding::HOST_KEY_BINDING_PROFILE;
     use crate::host::key_binding::sign_host_key_binding;
     use crate::host::proof::sign_host_execution_proof;
@@ -414,14 +419,8 @@ mod tests {
     #[test]
     fn currentness_requires_active_and_unexpired_status() {
         let active = status(HostIdentityStatusKind::Active, Some(200));
-        verify_current_active_host_identity(
-            &attested(&active),
-            NONCE,
-            &host_id(),
-            &roots(),
-            150,
-        )
-        .expect("active current status");
+        verify_current_active_host_identity(&attested(&active), NONCE, &host_id(), &roots(), 150)
+            .expect("active current status");
         assert!(matches!(
             verify_current_active_host_identity(
                 &attested(&active),

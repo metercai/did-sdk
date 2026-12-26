@@ -104,20 +104,6 @@ export declare class DidSdk {
   static verifyAnchorActive(anchor: any, now: bigint): void
   static verifyVcAnchorBinding(vc: any, anchor: any): void
   static verifyServiceIdentityBinding(binding: any): void
-  /**
-   * Verify a HostLicense v1's own proofs (authority, Host, embedded issuer chain).
-   *
-   * Root-chain relationships, expiry and authority/Host currentness remain verifier policy.
-   */
-  static verifyHostLicenseProofs(license: any): void
-  /**
-   * Author a transferable HostLicense v1 grant as the Advanced Service issuer.
-   *
-   * `signer` receives the canonical claims hex and returns the Ed25519 signature
-   * (hex or `{ signatureHex }`). The licensed Host later completes the grant; this side
-   * never receives the licensed Host key.
-   */
-  static authorHostLicenseGrant(issuerDid: string, claims: any, signer: (arg: string) => any): Promise<any>
   static isServiceIdentityBindingActive(binding: any, now: bigint): boolean
   /** Compute the immutable PrincipalHostBinding claims hash used by the Host authority context. */
   static principalHostBindingHash(binding: any): string
@@ -201,16 +187,12 @@ export declare class HostRuntime {
    * signature (hex or `{ signatureHex }`). `authority` is the SS58 chain account.
    */
   issueServiceIdentityBinding(authority: string, claims: any, signer: (arg: string) => any): Promise<any>
-  /** Issue a HostLicenseIssuerBinding with authority Host evidence. */
-  issueHostLicenseIssuerBinding(authority: string, claims: any, signer: (arg: string) => any): Promise<any>
   /**
    * Issue an AuthorityDelegation v2 as the authority Host.
    *
    * `signer` receives the canonical claims hex and returns the issuer Sr25519 signature.
    */
   issueAuthorityDelegation(issuer: string, claims: any, signer: (arg: string) => any): Promise<any>
-  /** Complete a platform-authored HostLicense grant with this Host's proof. */
-  completeHostLicenseGrant(grant: any): any
   /** Sign the first HostIdentityAnchor for this Host using supplied initial authority bindings. */
   signInitialHostIdentityAnchor(initialAuthorityHostBindings: Array<any>): any
 }

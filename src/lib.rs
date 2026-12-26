@@ -68,25 +68,18 @@ pub use host::{
 pub use profile::{
     AUTHORITY_DELEGATION_PROFILE, CredentialFormat, CredentialIssuerAuthority, CredentialKind,
     CredentialProfile, CredentialProfileKind, CredentialSubjectKind, DOMAIN_CONTROL_PROFILE,
-    EMAIL_BINDING_PROFILE, EMAIL_BINDING_VC_PROFILE, HOST_LICENSE_ISSUER_BINDING_PROFILE,
-    HOST_LICENSE_PROFILE, PLANNED_CORE_PROFILES, ProfileRegistry, SERVICE_IDENTITY_BINDING_PROFILE,
-    SubjectHostPolicy,
+    EMAIL_BINDING_PROFILE, EMAIL_BINDING_VC_PROFILE, PLANNED_CORE_PROFILES, ProfileRegistry,
+    SERVICE_IDENTITY_BINDING_PROFILE, SubjectHostPolicy,
 };
 pub use provider::{
     AUTHORITY_DELEGATION_AUTHORITY_SCHEME, AUTHORITY_DELEGATION_ISSUE_PURPOSE, AuthorityDelegation,
     AuthorityDelegationAuthoritySigner, AuthorityDelegationClaims, AuthorityDelegationMode,
     AuthorityDelegationVerificationContext, CHAIN_ACCOUNT_SR25519_AUTHORITY_SCHEME,
-    DID_KEY_ED25519_AUTHORITY_SCHEME, HOST_LICENSE_AUTHORITY_SCHEME, HOST_LICENSE_GRANT_PROFILE,
-    HOST_LICENSE_ISSUE_PURPOSE, HOST_LICENSE_ISSUER_BINDING_AUTHORITY_SCHEME,
-    HOST_LICENSE_ISSUER_BINDING_ISSUE_PURPOSE, HostLicense, HostLicenseClaims, HostLicenseGrant,
-    HostLicenseIssuerBinding, HostLicenseIssuerBindingAuthoritySigner,
-    HostLicenseIssuerBindingClaims, HostLicenseIssuerChain, HostLicenseIssuerSigner,
-    HostLicenseVerificationContext, ProviderAuthorityProof, ProviderCredentialError,
+    DID_KEY_ED25519_AUTHORITY_SCHEME, ProviderAuthorityProof, ProviderCredentialError,
     SERVICE_IDENTITY_BINDING_AUTHORITY_SCHEME, SERVICE_IDENTITY_BINDING_ISSUE_PURPOSE,
     ServiceIdentityBinding, ServiceIdentityBindingAuthoritySigner, ServiceIdentityBindingClaims,
-    author_host_license_grant, claims_signing_input, complete_host_license_grant,
-    issue_authority_delegation, issue_host_license, issue_host_license_issuer_binding,
-    issue_service_identity_binding, verify_chain_account_sr25519_authority_proof,
+    claims_signing_input, issue_authority_delegation, issue_service_identity_binding,
+    verify_chain_account_sr25519_authority_proof,
 };
 pub use resolver::DidResolver;
 pub use server_request::{

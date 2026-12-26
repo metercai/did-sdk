@@ -260,8 +260,7 @@ impl PrincipalHostBinding {
     /// Whether the Host acceptance proof references the claims' HostKeyBinding pin.
     #[must_use]
     pub fn host_acceptance_matches_initial_hkb(&self) -> bool {
-        self.host_acceptance.host_key_binding_hash
-            == self.claims.initial_host_key_binding_hash
+        self.host_acceptance.host_key_binding_hash == self.claims.initial_host_key_binding_hash
     }
 
     /// Verify the built-in `did:key-ed25519-v1` authority proof over the claims.
@@ -408,9 +407,9 @@ fn validate_initial_pin(initial_hash: &str, reference_hash: &str) -> Result<(), 
 
 /// Have a Host accept a proposed PrincipalHostBinding claim set.
 ///
-/// The proof is signed with the Host's current HostKeyBinding. When the initial pin generation
-/// equals the current generation, its hash must match; older initial pins are allowed for refresh
-/// proofs but still require the bound HostID to match.
+/// The proof is signed with the Host's current HostKeyBinding. Its initial pin hash must equal the
+/// current HostKeyBinding hash; there is no generation or legacy-pin exception. The bound HostID
+/// must also match.
 pub fn accept_principal_host_binding(
     host: &HostContext,
     claims: &HostBindingClaims,

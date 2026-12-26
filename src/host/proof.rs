@@ -60,7 +60,7 @@ impl HostExecutionProof {
         HostRef::from_proof(self)
     }
 
-    /// Verify shape, payload digest and HostDID signature without an external HostKeyBinding.
+    /// Verify shape, payload digest and HostID signature without an external HostKeyBinding.
     ///
     /// This is useful when authority/currentness evidence already supplies the Host key reference.
     /// The caller must still check the Host reference against currentness/authority state.

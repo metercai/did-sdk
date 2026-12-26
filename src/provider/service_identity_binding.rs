@@ -322,7 +322,6 @@ mod tests {
     use crate::host::HostRuntime;
     use crate::host::runtime::test_support::initialize_test_main;
     use crate::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault, MemoryKeystore};
-    use crate::profile::HOST_LICENSE_PROFILE;
 
     struct TestSigner {
         vault: Arc<MemoryKeystore>,
@@ -434,7 +433,7 @@ mod tests {
             issued().await;
 
         let mut wrong_profile = binding.clone();
-        wrong_profile.profile = HOST_LICENSE_PROFILE.into();
+        wrong_profile.profile = "credential.host-license/v1".into();
         assert!(matches!(
             wrong_profile.verify_proofs(),
             Err(ProviderCredentialError::UnsupportedProfile(_))
@@ -502,7 +501,6 @@ mod tests {
         let host_ref = HostRef {
             host_id: "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP".into(),
             host_key_binding_hash: format!("blake2b:{}", "11".repeat(32)),
-            
         };
         let mut claims = ServiceIdentityBindingClaims {
             binding_id: "binding-1".into(),
