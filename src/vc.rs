@@ -137,6 +137,43 @@ pub trait CredentialAnchorProvider: Send + Sync {
         intent: &AnchorIntent,
         payload_hash: &str,
     ) -> Result<String, DidSdkError>;
+
+    /// Compensate (revoke/unpublish) an anchor that `create_anchor` already returned when the
+    /// credential could not be completed.
+    ///
+    /// Called only after `create_anchor` succeeded and before issuance returned success. An
+    /// implementation must make the anchor unusable; returning an error makes issuance surface
+    /// [`DidSdkError::AnchorCompensationFailed`] instead of the original signing error. The
+    /// default fails closed because an anchor provider that cannot compensate cannot guarantee
+    /// that a failed issuance leaves no active anchor behind.
+    async fn revoke_anchor(
+        &self,
+        intent: &AnchorIntent,
+        anchor_id: &str,
+    ) -> Result<(), DidSdkError> {
+        let _ = (intent, anchor_id);
+        Err(DidSdkError::Unsupported(
+            "credential anchor provider does not implement anchor compensation".into(),
+        ))
+    }
+}
+
+/// Turns a post-anchor-creation issuance failure into the error surfaced to the caller.
+///
+/// The Provider is asked to compensate the anchor it created. The original error is preserved
+/// when compensation succeeds; otherwise the combined failure is fail-closed.
+pub(crate) async fn compensate_anchor_failure(
+    provider: &dyn CredentialAnchorProvider,
+    intent: &AnchorIntent,
+    anchor_id: &str,
+    original: DidSdkError,
+) -> DidSdkError {
+    match provider.revoke_anchor(intent, anchor_id).await {
+        Ok(()) => original,
+        Err(compensation) => DidSdkError::AnchorCompensationFailed(format!(
+            "anchor {anchor_id} was created but credential issuance failed ({original}); compensation failed: {compensation}"
+        )),
+    }
 }
 
 /// Host-resolved credential status. The base never performs anchor/status

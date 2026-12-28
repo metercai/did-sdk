@@ -102,4 +102,8 @@ pub enum DidSdkError {
     /// Host execution proof 字段、签名或 HKB 绑定无效。
     #[error("Host execution proof is invalid: {0}")]
     HostProofInvalid(String),
+    /// Anchor creation succeeded but the credential could not be completed and compensating
+    /// (revoking) the created anchor also failed.
+    #[error("Anchor compensation failed: {0}")]
+    AnchorCompensationFailed(String),
 }

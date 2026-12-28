@@ -5,9 +5,10 @@
 //! therefore be recognized by verifiers. Profiles are registered by their exact wire profile
 //! string (including version); unknown profiles are not accepted.
 //!
-//! All eight owner-approved core profiles are implemented and accepted by [`ProfileRegistry::CORE`]:
+//! All ten owner-approved core profiles are implemented and accepted by [`ProfileRegistry::CORE`]:
 //! the three Host profiles, ServiceIdentityBinding, EmailBindingVC, the three host-grounded Anchor
-//! profiles and AuthorityDelegation v2. [`PLANNED_CORE_PROFILES`] is empty.
+//! profiles, AuthorityDelegation v2, PersonIdentityCredential and PersonServiceRelationshipVC.
+//! [`PLANNED_CORE_PROFILES`] is empty.
 //! Extension profiles need separate explicit registration and are not accepted by the core
 //! registry.
 
@@ -25,6 +26,10 @@ pub const EMAIL_BINDING_VC_PROFILE: &str = "credential.email-binding-vc/v1";
 pub const SERVICE_IDENTITY_BINDING_PROFILE: &str = "credential.service-identity-binding/v2";
 /// Frozen wire profile for the merged AuthorityDelegation v2.
 pub const AUTHORITY_DELEGATION_PROFILE: &str = "credential.authority-delegation/v2";
+/// Frozen wire profile for PersonIdentityCredential.
+pub const PERSON_IDENTITY_CREDENTIAL_PROFILE: &str = "credential.person-identity/v1";
+/// Frozen wire profile for PersonServiceRelationshipVC.
+pub const PERSON_SERVICE_RELATIONSHIP_PROFILE: &str = "credential.person-service-relationship/v1";
 
 /// Broad credential category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -61,6 +66,8 @@ pub enum CredentialSubjectKind {
     Service,
     /// The credential subject is a Participant principal.
     Participant,
+    /// The credential subject is a Person principal.
+    Person,
 }
 
 /// Kind of authority allowed to issue a credential profile.
@@ -78,6 +85,10 @@ pub enum CredentialIssuerAuthority {
     ChainOwnerAuthority,
     /// chain-owner governance authority.
     ChainOwnerGovernance,
+    /// A real-world identity Provider registered for Person identity.
+    PersonIdentityProvider,
+    /// A ServiceID acting as a Service authority.
+    Service,
 }
 
 /// Rule for a profile's subjectHost.
@@ -91,6 +102,8 @@ pub enum SubjectHostPolicy {
     Forbidden,
     /// The subject can act through any active HostBinding of its principal.
     AnyActiveHostBinding,
+    /// The profile binds a required `host_id` claim instead of a `subject_host` field.
+    HostIdClaim,
 }
 
 /// Semantic identity of one owner-approved core credential profile.
@@ -115,6 +128,10 @@ pub enum CredentialProfileKind {
     ServiceIdentityBinding,
     /// AuthorityDelegation Provider VC.
     AuthorityDelegation,
+    /// PersonIdentityCredential W3C VC.
+    PersonIdentityCredential,
+    /// PersonServiceRelationshipVC W3C VC.
+    PersonServiceRelationship,
 }
 
 /// Metadata for one owner-approved core credential profile, implemented or planned.
@@ -136,7 +153,7 @@ pub struct CredentialProfile {
     pub subject_host: SubjectHostPolicy,
 }
 
-static CORE_PROFILES: [CredentialProfile; 8] = [
+static CORE_PROFILES: [CredentialProfile; 10] = [
     CredentialProfile {
         profile: HOST_KEY_BINDING_PROFILE,
         kind: CredentialProfileKind::HostKeyBinding,
@@ -209,6 +226,24 @@ static CORE_PROFILES: [CredentialProfile; 8] = [
         issuer_authority: CredentialIssuerAuthority::ChainOwnerGovernance,
         subject_host: SubjectHostPolicy::AnyActiveHostBinding,
     },
+    CredentialProfile {
+        profile: PERSON_IDENTITY_CREDENTIAL_PROFILE,
+        kind: CredentialProfileKind::PersonIdentityCredential,
+        credential_kind: CredentialKind::Vc,
+        format: CredentialFormat::W3cVc,
+        subject: CredentialSubjectKind::Person,
+        issuer_authority: CredentialIssuerAuthority::PersonIdentityProvider,
+        subject_host: SubjectHostPolicy::HostIdClaim,
+    },
+    CredentialProfile {
+        profile: PERSON_SERVICE_RELATIONSHIP_PROFILE,
+        kind: CredentialProfileKind::PersonServiceRelationship,
+        credential_kind: CredentialKind::Vc,
+        format: CredentialFormat::W3cVc,
+        subject: CredentialSubjectKind::Person,
+        issuer_authority: CredentialIssuerAuthority::Service,
+        subject_host: SubjectHostPolicy::HostIdClaim,
+    },
 ];
 
 /// Reserved frozen core profiles that are not accepted yet. All current core profiles are
@@ -262,7 +297,7 @@ mod tests {
     #[test]
     fn core_registry_contains_only_implemented_profiles() {
         let profiles = ProfileRegistry::CORE.profiles();
-        assert_eq!(profiles.len(), 8);
+        assert_eq!(profiles.len(), 10);
 
         let host_key = ProfileRegistry::CORE
             .lookup(HOST_KEY_BINDING_PROFILE)
@@ -361,6 +396,32 @@ mod tests {
             delegation.subject_host,
             SubjectHostPolicy::AnyActiveHostBinding
         );
+
+        let person_identity = ProfileRegistry::CORE
+            .for_kind(CredentialProfileKind::PersonIdentityCredential)
+            .expect("PersonIdentityCredential profile");
+        assert_eq!(person_identity.profile, PERSON_IDENTITY_CREDENTIAL_PROFILE);
+        assert_eq!(person_identity.credential_kind, CredentialKind::Vc);
+        assert_eq!(person_identity.format, CredentialFormat::W3cVc);
+        assert_eq!(person_identity.subject, CredentialSubjectKind::Person);
+        assert_eq!(
+            person_identity.issuer_authority,
+            CredentialIssuerAuthority::PersonIdentityProvider
+        );
+        assert_eq!(person_identity.subject_host, SubjectHostPolicy::HostIdClaim);
+
+        let relationship = ProfileRegistry::CORE
+            .for_kind(CredentialProfileKind::PersonServiceRelationship)
+            .expect("PersonServiceRelationship profile");
+        assert_eq!(relationship.profile, PERSON_SERVICE_RELATIONSHIP_PROFILE);
+        assert_eq!(relationship.credential_kind, CredentialKind::Vc);
+        assert_eq!(relationship.format, CredentialFormat::W3cVc);
+        assert_eq!(relationship.subject, CredentialSubjectKind::Person);
+        assert_eq!(
+            relationship.issuer_authority,
+            CredentialIssuerAuthority::Service
+        );
+        assert_eq!(relationship.subject_host, SubjectHostPolicy::HostIdClaim);
     }
 
     #[test]
@@ -405,8 +466,8 @@ mod tests {
             profiles.push(entry);
         }
 
-        assert_eq!(profiles.len(), 8);
-        assert_eq!(ProfileRegistry::CORE.profiles().len(), 8);
+        assert_eq!(profiles.len(), 10);
+        assert_eq!(ProfileRegistry::CORE.profiles().len(), 10);
         assert_eq!(PLANNED_CORE_PROFILES.len(), 0);
 
         let expected_kinds = [
@@ -418,6 +479,8 @@ mod tests {
             CredentialProfileKind::EmailBindingVc,
             CredentialProfileKind::ServiceIdentityBinding,
             CredentialProfileKind::AuthorityDelegation,
+            CredentialProfileKind::PersonIdentityCredential,
+            CredentialProfileKind::PersonServiceRelationship,
         ];
         for kind in expected_kinds {
             assert!(kinds.contains(&kind), "missing kind {kind:?}");

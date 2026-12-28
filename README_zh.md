@@ -11,8 +11,8 @@
 > `did:key`。HostKeyBinding 为 `host.key-binding/v2`，HostExecutionProof 为
 > `host.execution-proof/v2`，HostRef 为 `{host_id, host_key_binding_hash}`，HostIdentityAnchor
 > 仅 initial。HostKeyAgreement（`host.key-agreement/v1`）与 `host.license-delivery/v1` 信封
-> 用于向 HostID 定向交付 HostLicense v2。核心 registry 共八个 profile；HostLicense v2 由
-> chain-sdk 定义，不是 did-sdk profile。
+> 用于向 HostID 定向交付 HostLicense v2。核心 registry 共十个 profile，包含第一阶段 Person
+> 核心 profile；HostLicense v2 由 chain-sdk 定义，不是 did-sdk profile。
 >
 > **v8 已退役：** Self Identity、ActorContext 验证、HostDID generation/rotation，以及 did-sdk
 > HostLicense v1 / HostLicenseIssuerBinding 接口。完整 API 见
@@ -41,8 +41,12 @@ profile VC 组装、链访问）由外部 SDK 提供，不在本仓库范围内�
   `did:key`、HostKeyBinding v2、HostExecutionProof v2 与 initial-only HostIdentityAnchor v2。
   HostKeyAgreement（`host.key-agreement/v1`）与 HostLicense delivery 信封
   （`host.license-delivery/v1`）由 Rust Host API 提供。不存在 HostDID generation 或 rotation。
-- **Credential profile**：`ProfileRegistry::CORE` 注册八个核心 profile。HostLicense v2 是
+- **Credential profile**：`ProfileRegistry::CORE` 注册十个核心 profile。HostLicense v2 是
   chain-sdk 的 profile；did-sdk 只提供其 HostKeyAgreement 与 delivery 边界。
+- **Person 核心（第一阶段）**：`did_sdk::person` 提供 `PersonId`/`Person`、typed
+  `credential.person-identity/v1` 与 `credential.person-service-relationship/v1` W3C VC helper、
+  Provider 策略输入、基于 `host.principal-binding/v2` 的 `PersonHostBinding`，以及组合式失败
+  关闭 Person 身份链验证 helper。具体 Provider 与 Provider Registry 仍在 did-sdk 之外。
 
 ## 确认处理器
 

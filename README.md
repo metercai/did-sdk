@@ -14,7 +14,8 @@ clients: **DID methods + VC wallet + selective disclosure + anchor evidence veri
 > `host.execution-proof/v2`, HostRef is `{host_id, host_key_binding_hash}`, and
 > HostIdentityAnchor is initial-only. HostKeyAgreement (`host.key-agreement/v1`) and the
 > `host.license-delivery/v1` envelope carry HostID-targeted HostLicense v2 delivery. The core
-> registry has eight profiles; HostLicense v2 is defined by chain-sdk, not did-sdk.
+> registry has ten profiles, including the Phase 1 Person core profiles; HostLicense v2 is defined
+> by chain-sdk, not did-sdk.
 >
 > **Retired in v8:** Self Identity, ActorContext verification, HostDID generation/rotation, and
 > the did-sdk HostLicense v1 / HostLicenseIssuerBinding surfaces. See the
@@ -51,9 +52,14 @@ assembly and chain access) are provided by outside SDKs and are outside this rep
   HostKeyAgreement (`host.key-agreement/v1`) and the sealed HostLicense delivery envelope
   (`host.license-delivery/v1`) are provided by the Rust Host API. There is no HostDID generation
   or rotation.
-- **Credential profiles**: eight core profiles are registered in `ProfileRegistry::CORE`.
+- **Credential profiles**: ten core profiles are registered in `ProfileRegistry::CORE`.
   HostLicense v2 is a chain-sdk profile; did-sdk provides only the HostKeyAgreement and delivery
   boundary for it.
+- **Person core (Phase 1)**: `did_sdk::person` provides `PersonId`/`Person`, typed
+  `credential.person-identity/v1` and `credential.person-service-relationship/v1` W3C VC helpers,
+  Provider policy inputs, `PersonHostBinding` over `host.principal-binding/v2`, and the combined
+  fail-closed Person identity chain verification helper. The concrete Provider and Provider
+  Registry stay outside did-sdk.
 
 ## Confirmation handler
 

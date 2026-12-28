@@ -12,6 +12,7 @@ pub mod email_binding_vc;
 pub mod error;
 pub mod host;
 pub mod keyvault_core;
+pub mod person;
 pub mod profile;
 pub mod provider;
 pub mod sd;
@@ -65,10 +66,25 @@ pub use host::{
     HOST_TRUST_ROOTS_DOCUMENT_KIND, HOST_TRUST_ROOTS_SCHEMA, TrustRootSource, host_initialized,
     host_trust_roots,
 };
+pub use person::{
+    PERSON_HOST_BINDING_SUBJECT_KIND, PERSON_ID_PREFIX, PERSON_IDENTITY_CREDENTIAL_TYPE,
+    PERSON_SERVICE_RELATIONSHIP_VC_TYPE, PHASE1_SIMPLE_ASSURANCE, Person, PersonAssurance,
+    PersonAuthorityBindingVerifier, PersonHostBinding, PersonHostBindingError, PersonId,
+    PersonIdentityCredential, PersonIdentityCredentialClaims, PersonIdentityCredentialError,
+    PersonIdentityCredentialIssueRequest, PersonIdentityProvider, PersonIdentityVerificationError,
+    PersonIdentityVerificationInput, PersonProviderIdentity, PersonProviderPolicy,
+    PersonProviderPolicyError, PersonRelationshipScope, PersonServiceRelationshipClaims,
+    PersonServiceRelationshipError, PersonServiceRelationshipVc,
+    PersonServiceRelationshipVerificationError, VerifiedPersonIdentity,
+    VerifiedPersonServiceRelationship, accept_person_host_binding, issue_person_host_binding,
+    issue_person_host_binding_from_claims, person_host_binding_claims,
+    validate_person_host_binding_claims, verify_person_host_binding_set,
+};
 pub use profile::{
     AUTHORITY_DELEGATION_PROFILE, CredentialFormat, CredentialIssuerAuthority, CredentialKind,
     CredentialProfile, CredentialProfileKind, CredentialSubjectKind, DOMAIN_CONTROL_PROFILE,
-    EMAIL_BINDING_PROFILE, EMAIL_BINDING_VC_PROFILE, PLANNED_CORE_PROFILES, ProfileRegistry,
+    EMAIL_BINDING_PROFILE, EMAIL_BINDING_VC_PROFILE, PERSON_IDENTITY_CREDENTIAL_PROFILE,
+    PERSON_SERVICE_RELATIONSHIP_PROFILE, PLANNED_CORE_PROFILES, ProfileRegistry,
     SERVICE_IDENTITY_BINDING_PROFILE, SubjectHostPolicy,
 };
 pub use provider::{
@@ -1480,13 +1496,63 @@ impl DidSdk {
             anchor_payload_hash = Some(payload_hash.clone());
         }
 
-        let signing_input = crate::vc::vc_signing_input(&credential)?;
-        let signature = issuer.sign_credential(&signing_input).await?;
-        if signature.0.len() != 64 {
-            return Err(DidSdkError::SigningFailed(
-                "issuer signer returned a non-Ed25519 signature".into(),
-            ));
-        }
+        let signing_input = match crate::vc::vc_signing_input(&credential) {
+            Ok(input) => input,
+            Err(error) => {
+                if let (Some(provider), Some((intent, _)), Some(anchor_id)) = (
+                    anchor.as_ref(),
+                    anchor_context.as_ref(),
+                    anchor_id.as_deref(),
+                ) {
+                    return Err(crate::vc::compensate_anchor_failure(
+                        provider.as_ref(),
+                        intent,
+                        anchor_id,
+                        error,
+                    )
+                    .await);
+                }
+                return Err(error);
+            }
+        };
+        let signature = match issuer.sign_credential(&signing_input).await {
+            Ok(signature) if signature.0.len() == 64 => signature,
+            Ok(_) => {
+                let failed = DidSdkError::SigningFailed(
+                    "issuer signer returned a non-Ed25519 signature".into(),
+                );
+                if let (Some(provider), Some((intent, _)), Some(anchor_id)) = (
+                    anchor.as_ref(),
+                    anchor_context.as_ref(),
+                    anchor_id.as_deref(),
+                ) {
+                    return Err(crate::vc::compensate_anchor_failure(
+                        provider.as_ref(),
+                        intent,
+                        anchor_id,
+                        failed,
+                    )
+                    .await);
+                }
+                return Err(failed);
+            }
+            Err(error) => {
+                if let (Some(provider), Some((intent, _)), Some(anchor_id)) = (
+                    anchor.as_ref(),
+                    anchor_context.as_ref(),
+                    anchor_id.as_deref(),
+                ) {
+                    return Err(crate::vc::compensate_anchor_failure(
+                        provider.as_ref(),
+                        intent,
+                        anchor_id,
+                        error,
+                    )
+                    .await);
+                }
+                return Err(error);
+            }
+        };
         credential.proof = Some(crate::vc::proof_for_method(
             issuer_did,
             &issuer.verification_method(),

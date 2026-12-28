@@ -2,7 +2,7 @@
 
 [English](DidSdk-Interface-Contract.md) · **简体中文**
 
-`did-sdk` 0.8.0 (v8) · 规范性 · 2026-12-26 · did-sdk 唯一接口契约。
+`did-sdk` 0.8.0 (v8) · 规范性 · 2026-12-28 · did-sdk 唯一接口契约（包含第一阶段 Person 核心修订）。
 
 `did-sdk` 是用于 DID、VC wallet、选择性披露和宿主提供 Anchor 证据验证的客户端信任引擎。它是库，不是服务器、链节点、网络守护进程或注册表客户端。
 
@@ -16,6 +16,8 @@
   HostSeed、Host 信任根、HostIdentityAnchor 与 Host 当前性验证；
 - HostKeyAgreement 和加密 HostLicense 交付信封；
 - 用于宿主提供 Anchor 证据的 `AnchorVerifier`、凭证 profile 定义和凭证哈希；
+- 第一阶段 Person 核心：稳定 `PersonId` / Person authority、`PersonIdentityCredential`、
+  Provider 验证/选择输入与策略、`PersonHostBinding` 和 `PersonServiceRelationshipVC`；
 - `KeyVault` 与凭证存储边界。
 
 宿主通过本契约定义的扩展点提供密钥保管、凭证存储、非原生 DID 解析、凭证状态解析和用户确认。
@@ -217,6 +219,77 @@ number、4 string、5 array、6 object。字符串使用原始 UTF-8，数字使
 `sha-256-v2`；其他值失败关闭。用于 `disclosures_hash`（SHA-256 hex）的 disclosure 数组是规范
 JSON。
 
+### 2.6 Person 身份、Provider 策略与 PersonHostBinding
+
+`did_sdk::person` 是第一阶段 Person 核心。`PersonId::generate()` 从 16 字节 CSPRNG 生成随机
+`person:<32 位小写 hex>` 标识符；App 持久化它，并在更换 Host、Address 或 Provider 时复用。该 id
+不透明，从不按 Provider 编号、证件号或 Address/Host 派生，也不引入新的密码学原语。`Person` 为
+`{person_id, person_authority}`；`person_authority` 是 Ed25519 `did:key`，必须与 HostID 不同。
+更换 HostKey 或 Person authority key 不创建新的 Person id。
+
+`PersonIdentityCredential` 是 W3C VC profile `credential.person-identity/v1`，credential type 为
+`PersonIdentityCredential`。其 `credentialSubject` 有 `profile`，以及必需的 `person_id`、
+`person_authority`（did:key）、`host_id`、`assurance` 和可选 `display_name`；允许额外 Provider
+属性。issuer 是实名 Provider，且必须不同于 `person_authority` 和 `host_id`（App 不得自签）。VC
+必须有顶层 `anchor_id`，指向既有 `IssuedVc` anchor 并使用既有 `anchor_payload_hash` 绑定；不新增
+AnchorType 或 AnchorSubject。`DidSdk::issue_person_identity_credential` 要求宿主提供
+`CredentialAnchorProvider`，走标准 `issue_service_vc(..., anchor: Some(...))` 确认/anchor/签名
+顺序。typed wrapper 保留额外 subject claims。同一 Person/Host 可有多张凭证，各自独立验证。
+
+`PersonIdentityProvider` 是 App 侧 Provider 接口，只提供元数据（`provider_id`、`issuer_did`、
+`assurance`）。具体 Provider（包括 `assurance = "phase1-simple"` 的第一阶段 Simple Provider）
+位于 did-sdk 之外，did-sdk 从不用 Provider key 签名。`PersonProviderIdentity` 是调用方解析出的
+Provider 验证/选择输入 `{provider_id, issuer_did, assurance}`。`PersonProviderPolicy` 是独立的
+Service 策略 `{accepted_provider_ids, minimum_assurance}`；`evaluate(provider)` 与
+`evaluate_provider(provider_id, assurance)`、`accepts(&dyn PersonIdentityProvider)` 要求
+provider id 被接受且 assurance 不低于最低值。第一阶段 assurance 量表中只有
+`phase1-simple`（rank 1）；其他标签没有 rank 并失败关闭。Provider Registry 查询和 Provider
+角色当前性从不由 did-sdk 执行。
+
+typed `PersonIdentityCredential` 验证（`try_from_credential` 与 serde）检查精确 profile、
+credential type、claim 形状、必需 `anchor_id`、非自签以及 authority/HostID 不相等。
+`DidSdk::verify_person_identity_chain` 是组合式失败关闭检查：输入 typed credential、经 proof 验证
+的 `VerifiedAnchor`、解析出的 `PersonProviderIdentity`、`PersonProviderPolicy`、
+`PersonHostBinding`、可选期望 HostRef 和 `now`。它检查 VC proof/日期、`IssuedVc` claim key、
+`verify_vc_anchor_binding`、`now` 的 anchor 当前性、Provider 策略、credential/Provider 的 issuer
+与 assurance 相等，然后验证完整 PersonHostBinding 及其与 credential 的
+`person_id`/`person_authority`/`host_id` 相等。调用方必须在 `AnchorVerifier` 注册
+`IssuedVcClaimVerifier`，并用该 credential 的 `AnchorClaimContext::IssuedVc` 验证得到
+`VerifiedAnchor`。Host key 当前性（HostIdentityAnchor 或状态）、Provider Registry 当前性和全局
+唯一性仍是调用方检查。
+
+`PersonHostBinding` 复用完全相同的 `host.principal-binding/v2` wire 结构与
+`HostPrincipalBinding-v2` 签名输入，`subject_kind = "person"`：`issuer` 是 Person authority
+did:key，`subject_id` 是 Person id，`host_id` 是当前 HostID，`role`/`scope`/`workspace` 缺省；
+`initial_host_key_binding_hash` 固定 HostKeyBinding；`issuer_host` 是 App Host 的 HostRef；
+`authority_proof` 由 Person authority key 签；`issuer_host_proof` 与 `host_acceptance` 都由 App
+HostKey 签，沿用 `did:key-ed25519-v1`、HostExecutionProof v2 及既有
+`host.principal-binding.issue`/`host.principal-binding.accept` purpose。
+`person_host_binding_claims` 是 offer，`accept_person_host_binding` 是 Host 接受，
+`issue_person_host_binding` / `issue_person_host_binding_from_claims` 完成签发，
+`verify_claims`/`verify_active`/`verify_matches_claims` 验证。wrapper 还要求 `issuer_host` 指向同一
+Host 与 HostKeyBinding pin。它是 did-sdk/App 作用域的：没有任何 did-sdk API 把它写入 chain-owner
+host_bindings 或 HostIdentityAnchor，AddressHostBinding 或 HostLicense 也不能替代它。did-sdk 没有
+Person 注册表；`verify_person_host_binding_set` 在调用方给出的完整候选集合上强制每个 Person 和
+每个 Host 至多一条 active binding（inactive binding 不算冲突）。
+
+`PersonServiceRelationshipVc` 是 W3C VC profile `credential.person-service-relationship/v1`，
+credential type 为 `PersonServiceRelationshipVC`。issuer 是当前 active ServiceID，且必须等于
+`claims.service_id`。subject claims 为 `service_id`、`person_id`、`relationship`、`scope`
+（`person` 或 `address`）、`request_id`、`confirmation_hash`、`host_id`、`confirmed_at`、
+`valid_until`，以及可选 `address`（所选 Address 引用/摘要，person scope 禁止）。顶层
+`anchor_id` 指向既有 `IssuedVc` anchor，绝不使用关系专用 AnchorType 或
+`credentialStatus.anchorId`。`DidSdk::issue_person_service_relationship_vc` 要求
+`CredentialAnchorProvider` 并走标准 anchored service VC 路径。
+`DidSdk::verify_person_service_relationship` 检查 VC proof/日期、`IssuedVc` claim key、anchor/VC
+绑定、anchor 当前性和 `now` 的 claim 有效期。Service 角色与 Service HostBinding 当前性、请求一次
+性及 `request_id` 幂等是 Service 职责；did-sdk 不做去重。
+
+Anchor 补偿：`CredentialAnchorProvider::revoke_anchor(intent, anchor_id)` 是补偿钩子（默认以
+`Unsupported` 失败关闭）。`create_anchor` 成功后若 issuer 签名或后续步骤失败，`issue_service_vc`
+调用它且绝不返回成功；补偿成功则返回原始错误，否则 `DidSdkError::AnchorCompensationFailed`。
+typed Person wrapper 在签发后 typed 验证失败时同样补偿。产生 anchor 的 Provider 必须实现补偿。
+
 ## 3. 按用途划分的公共契约
 
 ### 3.1 DidSdk：DID、凭证、出示与验证
@@ -250,7 +323,9 @@ VC 与 VP 方法：`issue_self_asserted_vc`、`issue_selective_vc`、`issue_serv
 `issue_service_vc` 使用宿主 `CredentialIssuer` 和可选 `CredentialAnchorProvider`：在调用
 `create_anchor` 之前，通过 `on_vc_issue` 确认（包括 `anchor_intent` 和
 `anchor_payload_hash`）；`anchor_id` 只在之后写入。因此，被拒绝或缺失的 handler 不会创建
-anchor。`issue_email_binding_vc` 需要 live issuer `HostContext`，并在之后附加 Host 证据。
+anchor。`create_anchor` 之后若签名或签发后步骤失败，会调用
+`CredentialAnchorProvider::revoke_anchor`；补偿失败报告为 `AnchorCompensationFailed` 且绝不
+返回成功。`issue_email_binding_vc` 需要 live issuer `HostContext`，并在之后附加 Host 证据。
 `CredentialStatusResolver` 只由显式 `check_credential_status` 调用，从不由 `verify_vc` 调用；
 `credentialStatus` 被保留并签名，但不是 VC 存在性的证明。
 
@@ -358,7 +433,7 @@ issuer authority、Host 当前性或 Address HostBinding 当前性；调用方�
 
 ### 3.4 Credential profile 注册表与 profile wire 不变量
 
-`ProfileRegistry::CORE` 是八个 core profile 的精确匹配目录。`profiles()`、
+`ProfileRegistry::CORE` 是十个 core profile 的精确匹配目录。`profiles()`、
 `lookup(profile)`、`for_kind(kind)` 和 `matches(profile, kind)` 拒绝未注册、错误版本和错误 kind
 的字符串；`PLANNED_CORE_PROFILES` 为空。Extension profile 需要显式注册的描述符和 verifier；未知
 profile 没有 fallback。
@@ -373,6 +448,8 @@ profile 没有 fallback。
 | `anchor.email-binding/v2` | EmailBinding | AnchorClaim / Address | GatewayService | BoundByHostBinding |
 | `anchor.domain-control/v1` | DomainControl | AnchorClaim / Resource | GatewayService | Forbidden |
 | `credential.authority-delegation/v2` | AuthorityDelegation | ProviderVc / HostedPrincipal | ChainOwnerGovernance | AnyActiveHostBinding |
+| `credential.person-identity/v1` | PersonIdentityCredential | W3cVc / Person | PersonIdentityProvider | HostIdClaim |
+| `credential.person-service-relationship/v1` | PersonServiceRelationship | W3cVc / Person | Service | HostIdClaim |
 
 Provider-format VC（`ServiceIdentityBinding`、`AuthorityDelegation`）使用通用信封
 `{profile, claims, authority_proof, issuer_host_proof}`。authority proof 与 Host execution proof
@@ -434,6 +511,11 @@ signer 必须等于 `claims.authority`。`AuthorityDelegation` v2 的 purpose �
 `host_proof` 的 purpose 是 `credential.email-binding-vc.issue`，覆盖 issuer 签名输入。
 两个 host-grounded Anchor profile 在 §3.3 定义。`HostLicense` 不是 did-sdk profile：
 `credential.host-license/v2` 及其 grant 是 chain-sdk 类型。
+
+两个 Person profile 是 W3C VC，不是 Provider-format 信封。`HostIdClaim` 表示 profile 绑定必需的
+`host_id` claim 而不是 `subject_host` 字段。`Person` 是新的 `CredentialSubjectKind`；
+`PersonIdentityProvider` 和 `Service` 是新的 `CredentialIssuerAuthority` 值。其 wire 与验证规则
+见 §2.6；`ProfileRegistry` 条目是元数据，不是权限或当前性检查。
 
 ### 3.5 KeyVaultCore 与存储边界
 
@@ -504,6 +586,23 @@ disclosures）或 `vp_v1`（无 disclosures）的 `Ed25519Signature2020` proof�
 - 熵失败、损坏存储、缺失状态和畸形编码是错误，而不是静默 fallback。未知或已退役的 profile
   identifier 被拒绝。
 - 每个 `AnchorProof` 和 Claim 失败都有类型；调用方不得把未验证或部分验证的证据对象视为已接受。
+- `PersonId` 由 did-sdk/App 生成一次，绝不以 Provider 编号、证件号或 Address/Host 派生。Person
+  authority 必须是不同于 HostID 的 `did:key`。did-sdk 不保存 Person 注册表或 Provider Registry，
+  也不为 Person 新增密码学原语。
+- `PersonIdentityCredential` 只能由 Provider 经既有 anchored service VC 路径签发，必须有顶层
+  `anchor_id` 与 `IssuedVc` anchor。未知 Provider id 或 assurance 标签失败关闭。`verify_vc` 仍不
+  检查 anchor；`verify_person_identity_chain` 重新检查 anchor 绑定/当前性以及完整的
+  PersonIdentityCredential → Provider 策略 → anchor → PersonHostBinding 链。
+- `PersonHostBinding` 不写入 chain-owner host bindings 或 HostIdentityAnchor，也不能由
+  AddressHostBinding 或 HostLicense 替代。有效 Host proof 本身绝不推导出 Person。一个 Person 同时
+  仅一个 active Host、一个 Host 同时仅一个 active Person，由调用方给出的完整候选集合检查；
+  inactive binding 不算冲突。
+- `PersonServiceRelationshipVC` 的顶层 `anchor_id` 始终指向既有 `IssuedVc` anchor；不接受关系专用
+  AnchorType、AnchorSubject 或 `credentialStatus.anchorId` 作为配对。请求一次性与 `request_id`
+  幂等由 Service 负责。
+- anchor 创建后若签名或签发后验证失败，必须通过
+  `CredentialAnchorProvider::revoke_anchor` 补偿；未完成 credential 绝不返回成功，未补偿失败以
+  `DidSdkError::AnchorCompensationFailed` 暴露。
 
 ## 5. 配置与分发
 
@@ -522,7 +621,9 @@ disclosures）或 `vp_v1`（无 disclosures）的 `Ed25519Signature2020` proof�
 的公共 surface。绑定暴露 DID/VC/wallet/SD/验证/授权操作、结构化 confirmation callback，以及 §3.2
 所述的 HostRuntime 子集。以下为 Rust-only：宿主 key、resolver 和 credential store 注入、
 `AnchorVerifier` 与 claim 注册、`issue_service_vc`、宿主 issuer/status-resolver 注入和凭证状态
-解析、HostKeyAgreement/delivery API 以及 HostRuntime 绑定未暴露的 HostContext 方法。Node 错误
+解析、HostKeyAgreement/delivery API 以及 HostRuntime 绑定未暴露的 HostContext 方法。第一阶段
+Person 核心 API（`did_sdk::person`，包括 Person 身份签发/验证、`PersonHostBinding` 和
+`PersonServiceRelationshipVc`）在本修订中也只有 Rust。Node 错误
 带稳定 `err.code`；Python 暴露具名 `DidSdkError` 子类。`ConfirmationUnavailable` 与
 `UserRejected` 不同，`NotFound`、`InvalidArgument`、`SigningFailed` 和 disclosure 错误在各
 绑定中保持各自命名语义。

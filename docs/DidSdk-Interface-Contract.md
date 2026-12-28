@@ -2,7 +2,8 @@
 
 **English** · [简体中文](DidSdk-Interface-Contract.zh-CN.md)
 
-`did-sdk` 0.8.0 (v8) · Normative · 2026-12-26 · the single did-sdk interface contract.
+`did-sdk` 0.8.0 (v8) · Normative · 2026-12-28 · the single did-sdk interface contract, including
+the Phase 1 Person core amendment.
 
 `did-sdk` is a client-side trust engine for DID, VC-wallet, selective-disclosure and Anchor
 evidence verification. It is a library, not a server, chain node, network daemon or registry client.
@@ -18,6 +19,9 @@ evidence verification. It is a library, not a server, chain node, network daemon
 - HostKeyAgreement and encrypted HostLicense delivery envelopes;
 - `AnchorVerifier` for host-supplied Anchor evidence, credential-profile definitions and
   credential hashing;
+- the Phase 1 Person core: stable `PersonId` / Person authority, `PersonIdentityCredential`,
+  Provider verification/selection inputs and policy, `PersonHostBinding`, and
+  `PersonServiceRelationshipVC`;
 - the `KeyVault` and credential-store boundaries.
 
 Hosts supply key custody, credential storage, non-native DID resolution, credential-status
@@ -230,6 +234,90 @@ JSON, and arrays/objects use compact canonical JSON with sorted object keys (arr
 `_sd` stores the base64url of the digest; `_sd_alg` must be `sha-256-v2`; other values fail
 closed. The disclosure array is the canonical JSON used for `disclosures_hash` (SHA-256 hex).
 
+### 2.6 Person identity, Provider policy and PersonHostBinding
+
+`did_sdk::person` is the Phase 1 Person core. `PersonId::generate()` creates a random
+`person:<32 lowercase hex>` identifier from 16 CSPRNG bytes; the App persists it and reuses it
+across Hosts, Addresses and Providers. The id is opaque, never Provider-scoped, never a document
+number and introduces no new cryptographic primitive. `Person` is
+`{person_id, person_authority}`; `person_authority` is an Ed25519 `did:key` and must differ from
+the HostID. Replacing the HostKey or Person authority key does not create a new Person id.
+
+`PersonIdentityCredential` is the W3C VC profile `credential.person-identity/v1` with credential
+type `PersonIdentityCredential`. Its `credentialSubject` has `profile` and the required
+`person_id`, `person_authority` (did:key), `host_id` and `assurance`, plus optional
+`display_name`; extra Provider attributes are allowed. The issuer is the real-name Provider and
+must differ from both `person_authority` and `host_id` (the App never self-issues it). The VC
+must have top-level `anchor_id` on the existing `IssuedVc` anchor with the existing
+`anchor_payload_hash` binding; no new AnchorType or AnchorSubject is introduced.
+`DidSdk::issue_person_identity_credential` requires a host-supplied `CredentialAnchorProvider`
+and uses the standard `issue_service_vc(..., anchor: Some(...))` confirmation/anchor/sign
+sequence. The typed wrapper preserves extra subject claims. Multiple credentials for the same
+Person/Host may coexist and are verified independently.
+
+`PersonIdentityProvider` is the App-side Provider interface supplying metadata only
+(`provider_id`, `issuer_did`, `assurance`). The concrete Provider (including the Phase 1 Simple
+Provider with `assurance = "phase1-simple"`) belongs outside did-sdk, and did-sdk never signs
+with a Provider key. `PersonProviderIdentity` is the caller-resolved Provider
+verification/selection input `{provider_id, issuer_did, assurance}`. `PersonProviderPolicy` is
+the independent Service policy `{accepted_provider_ids, minimum_assurance}`;
+`evaluate(provider)`, `evaluate_provider(provider_id, assurance)` and
+`accepts(&dyn PersonIdentityProvider)` require an accepted provider id and an assurance at least
+the minimum. The Phase 1 assurance scale recognizes only
+`phase1-simple` (rank 1); every other label has no rank and fails closed. Provider Registry
+lookup and Provider role currentness are never performed by did-sdk.
+
+Typed `PersonIdentityCredential` validation (`try_from_credential` and serde) checks the exact
+profile, credential type, claim shapes, required `anchor_id`, non-self-issuance and
+authority/HostID inequality. `DidSdk::verify_person_identity_chain` is the combined fail-closed
+check over the typed credential, a proof-verified `VerifiedAnchor`, the resolved
+`PersonProviderIdentity`, the `PersonProviderPolicy`, a `PersonHostBinding`, optional expected
+HostRef and `now`. It checks the VC proof/dates, the `IssuedVc` claim key,
+`verify_vc_anchor_binding`, anchor currentness at `now`, Provider policy, credential/Provider
+issuer and assurance equality, then the full PersonHostBinding and its equality with the
+credential's `person_id`/`person_authority`/`host_id`. Callers must register
+`IssuedVcClaimVerifier` on `AnchorVerifier` and use `AnchorClaimContext::IssuedVc` with the
+credential before passing the `VerifiedAnchor`. Host-key currentness (HostIdentityAnchor or
+status), Provider Registry currentness and global uniqueness remain caller checks.
+
+`PersonHostBinding` reuses the exact `host.principal-binding/v2` wire structure and
+`HostPrincipalBinding-v2` signing input with `subject_kind = "person"`: `issuer` is the Person
+authority did:key, `subject_id` is the Person id, `host_id` is the current HostID, and
+`role`/`scope`/`workspace` are absent; `initial_host_key_binding_hash` pins HostKeyBinding;
+`issuer_host` is the App Host's HostRef; `authority_proof` is signed by the Person authority
+key; and `issuer_host_proof` plus `host_acceptance` are both signed by the App HostKey using
+`did:key-ed25519-v1`, HostExecutionProof v2 and the existing
+`host.principal-binding.issue`/`host.principal-binding.accept` purposes.
+`person_host_binding_claims` is the offer, `accept_person_host_binding` is Host acceptance,
+`issue_person_host_binding` / `issue_person_host_binding_from_claims` finishes it, and
+`verify_claims`/`verify_active`/`verify_matches_claims` validate it. The wrapper also requires
+`issuer_host` to name the same Host and HostKeyBinding pin. It is did-sdk/App-scoped: no did-sdk
+API writes it to chain-owner host_bindings or HostIdentityAnchor, and AddressHostBinding or
+HostLicense never substitute for it. did-sdk has no Person registry;
+`verify_person_host_binding_set` enforces at most one active binding per Person and per Host
+over the complete candidate set supplied by the caller (inactive bindings do not conflict).
+
+`PersonServiceRelationshipVc` is the W3C VC profile
+`credential.person-service-relationship/v1` with credential type `PersonServiceRelationshipVC`.
+Its issuer is the current active ServiceID and must equal `claims.service_id`. The subject claims
+are `service_id`, `person_id`, `relationship`, `scope` (`person` or `address`), `request_id`,
+`confirmation_hash`, `host_id`, `confirmed_at`, `valid_until`, and optional `address`
+(selected Address reference/digest, forbidden for person scope). It has top-level `anchor_id`
+pointing to the existing `IssuedVc` anchor and never uses a relationship-specific AnchorType or
+`credentialStatus.anchorId`. `DidSdk::issue_person_service_relationship_vc` requires a
+`CredentialAnchorProvider` and uses the standard anchored service-VC path.
+`DidSdk::verify_person_service_relationship` checks the VC proof/dates, the `IssuedVc` claim key,
+anchor/VC binding, anchor currentness and the claim validity window at `now`. Service role and
+Service HostBinding currentness, request once-ness and `request_id` idempotency are Service-side
+duties; did-sdk performs no deduplication.
+
+Anchor compensation: `CredentialAnchorProvider::revoke_anchor(intent, anchor_id)` is the
+compensation hook (the default fails closed with `Unsupported`). If `create_anchor` succeeded
+but issuer signing or a subsequent step failed, `issue_service_vc` calls it and never returns
+success; if compensation succeeds the original error is returned, otherwise
+`DidSdkError::AnchorCompensationFailed`. The typed Person wrappers likewise compensate after a
+post-issuance typed validation failure. Anchor-creating Providers must implement compensation.
+
 ## 3. Public contract by purpose
 
 ### 3.1 DidSdk: DIDs, credentials, presentations and verification
@@ -266,8 +354,11 @@ disclosures in one `CredentialStore` bundle.
 `issue_service_vc` uses a host `CredentialIssuer` and optional `CredentialAnchorProvider`:
 it confirms the request through `on_vc_issue` (including `anchor_intent` and
 `anchor_payload_hash`) before calling `create_anchor`; `anchor_id` is written only afterward.
-A denied or missing handler therefore creates no anchor. `issue_email_binding_vc` requires a
-live issuer `HostContext` and attaches the Host evidence later. `CredentialStatusResolver` is
+After `create_anchor`, a signing or post-create failure calls
+`CredentialAnchorProvider::revoke_anchor`; failed compensation is reported as
+`AnchorCompensationFailed` and never returns success. A denied or missing handler therefore
+creates no anchor. `issue_email_binding_vc` requires a live issuer `HostContext` and attaches
+the Host evidence later. `CredentialStatusResolver` is
 invoked only by the explicit `check_credential_status` call, never by `verify_vc`; `credentialStatus`
 is preserved and signed but is not a proof that a VC exists.
 
@@ -384,7 +475,7 @@ those after a successful result.
 
 ### 3.4 Credential profile registry and profile wire invariants
 
-`ProfileRegistry::CORE` is the exact-match catalog of eight core profiles. `profiles()`,
+`ProfileRegistry::CORE` is the exact-match catalog of ten core profiles. `profiles()`,
 `lookup(profile)`, `for_kind(kind)` and `matches(profile, kind)` reject unregistered,
 wrong-version and wrong-kind strings; `PLANNED_CORE_PROFILES` is empty. Extension profiles need
 an explicit registered descriptor and verifier; there is no fallback for unknown profiles.
@@ -399,6 +490,8 @@ an explicit registered descriptor and verifier; there is no fallback for unknown
 | `anchor.email-binding/v2` | EmailBinding | AnchorClaim / Address | GatewayService | BoundByHostBinding |
 | `anchor.domain-control/v1` | DomainControl | AnchorClaim / Resource | GatewayService | Forbidden |
 | `credential.authority-delegation/v2` | AuthorityDelegation | ProviderVc / HostedPrincipal | ChainOwnerGovernance | AnyActiveHostBinding |
+| `credential.person-identity/v1` | PersonIdentityCredential | W3cVc / Person | PersonIdentityProvider | HostIdClaim |
+| `credential.person-service-relationship/v1` | PersonServiceRelationship | W3cVc / Person | Service | HostIdClaim |
 
 Provider-format VCs (`ServiceIdentityBinding`, `AuthorityDelegation`) use the common envelope
 `{profile, claims, authority_proof, issuer_host_proof}`. Both the authority proof and the Host
@@ -461,6 +554,12 @@ mapping and an active PrincipalHostBinding through `verify_with_context`.
 `host_proof` has purpose `credential.email-binding-vc.issue` over the issuer signing input.
 The two host-grounded Anchor profiles are defined in §3.3. `HostLicense` is not a did-sdk
 profile: `credential.host-license/v2` and its grant are chain-sdk types.
+
+The two Person profiles are W3C VCs, not Provider-format envelopes. `HostIdClaim` means the
+profile binds a required `host_id` claim rather than a `subject_host` field. `Person` is the
+new `CredentialSubjectKind`; `PersonIdentityProvider` and `Service` are the new
+`CredentialIssuerAuthority` values. Their wire and verification rules are in §2.6; the
+`ProfileRegistry` entry is metadata, not an authority or currentness check.
 
 ### 3.5 KeyVaultCore and the storage boundary
 
@@ -542,6 +641,26 @@ The following invariants are normative:
   than silent fallback. Unknown or retired profile identifiers are rejected.
 - Every `AnchorProof` and Claim failure is typed; callers must not treat an unverified or
   partially verified evidence object as accepted.
+- `PersonId` is generated once by did-sdk/App and is never Provider-scoped, document-number
+  based or derived from an Address/Host. The Person authority must be a `did:key` distinct from
+  the HostID. did-sdk keeps no Person registry or Provider Registry and adds no cryptographic
+  primitive for Person.
+- A `PersonIdentityCredential` is issued only by a Provider and only through the existing
+  anchored service-VC path with top-level `anchor_id` and an `IssuedVc` anchor. Unknown Provider
+  ids or assurance labels fail closed. `verify_vc` still does not check anchors;
+  `verify_person_identity_chain` re-checks anchor binding/currentness and the complete
+  PersonIdentityCredential → Provider policy → anchor → PersonHostBinding chain.
+- `PersonHostBinding` is never written to chain-owner host bindings or HostIdentityAnchor and
+  cannot be replaced by AddressHostBinding or HostLicense. A valid Host proof never by itself
+  derives a Person. One active Host per Person and one active Person per Host are checked over
+  the caller-supplied complete candidate set; inactive bindings do not conflict.
+- A `PersonServiceRelationshipVC` always has top-level `anchor_id` on an existing `IssuedVc`
+  anchor; no relationship-specific AnchorType, AnchorSubject or `credentialStatus.anchorId` is
+  accepted as that pairing. The Service owns request once-ness and `request_id` idempotency.
+- Anchor creation that is followed by a failed signing or post-issuance validation step must be
+  compensated through `CredentialAnchorProvider::revoke_anchor`; the call never returns success
+  without a completed credential, and uncompensated failures surface
+  `DidSdkError::AnchorCompensationFailed`.
 
 ## 5. Configuration and distribution
 
@@ -564,7 +683,9 @@ wallet/SD/verification/authorization operations, structured confirmation callbac
 of HostRuntime described in §3.2. The following are Rust-only: host key, resolver and credential
 store injection, `AnchorVerifier` and claim registration, `issue_service_vc`, host
 issuer/status-resolver injection and credential-status resolution, HostKeyAgreement/delivery APIs
-and HostContext methods not surfaced by the HostRuntime bindings. Node errors carry a stable
+and HostContext methods not surfaced by the HostRuntime bindings. The Phase 1 Person core API
+(`did_sdk::person`, including Person identity issuance/verification, `PersonHostBinding` and
+`PersonServiceRelationshipVc`) is also Rust-only in this revision. Node errors carry a stable
 `err.code`; Python exposes named `DidSdkError` subclasses. `ConfirmationUnavailable` is distinct from `UserRejected`, and
 `NotFound`, `InvalidArgument`, `SigningFailed` and disclosure errors retain their named
 semantics across bindings.
