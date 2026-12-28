@@ -546,20 +546,33 @@ signer 必须等于 `claims.authority`。`AuthorityDelegation` v2 的 purpose �
 
 `did_sdk::keyvault_core` 是内部模块，不是单独 crate。`KeyVault` trait 拥有 `generate`、`load`、
 `sign`、`public_key`、`list_keys`、`delete`、`sign_checked`、`derive_key`、`derive_x25519`、
-`x25519_agree`、`store_secret`、`load_secret` 和 `delete_secret`。内置实现是 `FileKeystore` 与
-`MemoryKeystore`。
+`ensure_address_key_agreement`、`x25519_agree`、`store_secret`、`load_secret` 和 `delete_secret`。
+内置实现是 `FileKeystore` 与 `MemoryKeystore`。
 
 Namespace 与 key-id prefix 为：`ChainAccount`（`chain-account/`，Sr25519）、`ParticipantDid`、
 `ClientDid`、`ServiceDid`、`IssuerDid`、`Attestation`（均 Ed25519）、`HostRoot`（仅 secret）和
-`AddressKeyAgreement`（X25519，仅派生）。`HostRoot` 不是签名 namespace：HostSeed 只通过
-`host-root/seed` 处的 secret API 存储。已移除的 `HostDid` namespace 不存在。`sign_checked`
-强制期望的 namespace 与算法；key 不会跨 namespace，X25519 key 不能签名。
+`AddressKeyAgreement`（X25519；内置 vault 由 seed 派生，或由平台 vault 提供）。`HostRoot` 不是
+签名 namespace：HostSeed 只通过 `host-root/seed` 处的 secret API 存储。已移除的 `HostDid`
+namespace 不存在。`sign_checked` 强制期望的 namespace 与算法；key 不会跨 namespace，X25519
+key 不能签名。
 
 `derive_key` 只接受 `ServiceDid`/Ed25519，并使用调用方 context 通过 HKDF-SHA-256 从该 seed 派生。
 `derive_x25519` 以 info `did-ddk/address-key-agreement/v1` 从 `ClientDid` key 派生
 `address-key-agreement/x25519_<hex>` 子 key；`x25519_agree` 拒绝非贡献 shared secret。
 HostKeyAgreement secret（§2.4）是从 HostKey seed 的独立固定派生，不是 Ed25519→X25519 转换。
 `DerivedSecret` 不透明、不可序列化且会清零。
+
+`KeyVault::ensure_address_key_agreement(address_key_id)` 是平台兼容的地址 key-agreement 入口。
+它返回经过校验的 `AddressKeyAgreementKey`，携带稳定 `KeyId`（位于 `address-key-agreement/`
+namespace）和 32 字节非零 X25519 公钥（`key_id()` / `public_key()`）；只返回公开数据，不返回
+seed 或私钥。默认实现调用 `derive_x25519(address_key_id)` 与 `public_key(&key_id)`，因此内置
+FileKeystore/MemoryKeystore 行为不变。不能导出或从不可导出 Ed25519 seed 派生的嵌入平台
+KeyVault（例如 Android Keystore，平台可用 `PURPOSE_AGREE_KEY` 创建不可导出 X25519 key）只需
+覆盖 `ensure_address_key_agreement`：创建/加载与该地址 key 绑定的 X25519 key，并返回其稳定
+KeyId/公钥。对同一 `address_key_id` 的重复调用必须返回相同的 pair，该 KeyId 必须能在
+`x25519_agree` 中使用，私钥必须留在平台 vault 内，并保持非贡献检查、清零与失败关闭规则。不能
+seed 派生的平台 vault 可以让 `derive_x25519` 继续返回 `Unsupported`。
+`AddressKeyAgreementKey::new` 校验 namespace 并拒绝全零公钥。
 
 `FileKeystore` 是单宿主本地文件 store，使用 Argon2id + ChaCha20-Poly1305 文件、持久
 `.index.lock`（有界 OS advisory locking）、metadata-invalidated 索引缓存，以及会根据索引重新
@@ -628,6 +641,10 @@ disclosures）或 `vp_v1`（无 disclosures）的 `Ed25519Signature2020` proof�
 - anchor 创建后若签名或签发后验证失败，必须通过
   `CredentialAnchorProvider::revoke_anchor` 补偿；未完成 credential 绝不返回成功，未补偿失败以
   `DidSdkError::AnchorCompensationFailed` 暴露。
+- 平台地址 key agreement 不得削弱 key 隔离：`ensure_address_key_agreement` 只返回公开数据；
+  平台覆盖必须把稳定 X25519 KeyId 与地址 key 绑定且不导出私钥材料；`x25519_agree` 必须继续拒绝
+  非贡献 shared secret，并清零返回的 `DerivedSecret` 字节。内置 seed 派生的 `derive_x25519`
+  行为不变。
 
 ## 5. 配置与分发
 

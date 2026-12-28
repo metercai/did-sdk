@@ -36,7 +36,10 @@ assembly and chain access) are provided by outside SDKs and are outside this rep
   single-key document and can be restored with `register_did_document`.
 - **Keys and local DIDs**: `keyvault-core` is an internal module exposed at
   `did_sdk::keyvault_core`; hosts inject a `KeyVault` (`FileKeystore` is POC only); one SDK with
-  multiple DIDs, explicit signer and attaching existing keys.
+  multiple DIDs, explicit signer and attaching existing keys. Bundled vaults seed-derive the
+  address X25519 child through `derive_x25519`; platform vaults without access to the Ed25519
+  seed may override `ensure_address_key_agreement` to supply a non-exportable X25519 key with a
+  stable KeyId/public key and use it through `x25519_agree`.
 - **VC wallet**: issue self-asserted/selective VCs, encrypted storage, lookup, removal and VP
   construction.
 - **Selective disclosure**: salted-hash attributes, selective presentation and verification.

@@ -237,6 +237,61 @@ pub enum PublicKey {
     X25519([u8; 32]),
 }
 
+/// Stable X25519 address key-agreement result from
+/// [`KeyVault::ensure_address_key_agreement`].
+///
+/// Carries only the key's [`KeyId`] and public key; private key bytes never leave the KeyVault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressKeyAgreementKey {
+    key_id: KeyId,
+    public_key: [u8; 32],
+}
+
+impl AddressKeyAgreementKey {
+    /// Constructs a validated address key-agreement result.
+    ///
+    /// `key_id` must live in [`KeyNamespace::AddressKeyAgreement`] and `public_key` must not be
+    /// the all-zero X25519 public key. Platform KeyVault implementations that override
+    /// [`KeyVault::ensure_address_key_agreement`] should build the result through this
+    /// constructor.
+    pub fn new(key_id: KeyId, public_key: [u8; 32]) -> Result<Self, KeyVaultError> {
+        let namespace = key_id.namespace().ok_or_else(|| {
+            KeyVaultError::InvalidKeyFormat(format!("missing namespace prefix: {}", key_id.0))
+        })?;
+        if namespace != KeyNamespace::AddressKeyAgreement {
+            return Err(KeyVaultError::NamespaceViolation {
+                key: key_id.0.clone(),
+                actual: namespace,
+                expected: KeyNamespace::AddressKeyAgreement,
+            });
+        }
+        if public_key.iter().all(|byte| *byte == 0) {
+            return Err(KeyVaultError::InvalidKeyFormat(
+                "address key-agreement public key must not be all-zero".into(),
+            ));
+        }
+        Ok(Self { key_id, public_key })
+    }
+
+    /// Stable KeyId in the `address-key-agreement/` namespace.
+    #[must_use]
+    pub fn key_id(&self) -> &KeyId {
+        &self.key_id
+    }
+
+    /// 32-byte X25519 public key.
+    #[must_use]
+    pub fn public_key(&self) -> &[u8; 32] {
+        &self.public_key
+    }
+
+    /// Consumes the value and returns the stable KeyId and public key.
+    #[must_use]
+    pub fn into_parts(self) -> (KeyId, [u8; 32]) {
+        (self.key_id, self.public_key)
+    }
+}
+
 /// 私钥对枚举。故意不实现 `Clone` / `Serialize` / `Debug`。
 pub enum Keypair {
     /// Ed25519 私钥。
@@ -383,10 +438,53 @@ pub trait KeyVault: Send + Sync {
     /// 存放在 `address-key-agreement/` namespace；Ed25519 seed 不离开 KeyVault。
     /// 同一地址 key 重复派生是幂等的，返回同一个 [`KeyId`]。
     ///
+    /// 包内 FileKeystore/MemoryKeystore 使用此 seed 派生路径。不能访问 Ed25519 seed 的平台
+    /// KeyVault（例如 Android Keystore）应覆盖 [`KeyVault::ensure_address_key_agreement`]
+    /// 提供平台不可导出 X25519 key，而不是伪造 seed 派生。
+    ///
     /// 默认实现返回 `Unsupported`。
     async fn derive_x25519(&self, address_key_id: &KeyId) -> Result<KeyId, KeyVaultError> {
         let _ = address_key_id;
         Err(KeyVaultError::Unsupported)
+    }
+
+    /// Ensure and return the stable X25519 address key-agreement key for an address Ed25519 key.
+    ///
+    /// Returns the stable [`KeyId`] (in [`KeyNamespace::AddressKeyAgreement`]) and the X25519
+    /// public key; no private key material is returned. Repeated calls for the same
+    /// `address_key_id` must return the same KeyId and public key until the agreement key is
+    /// deleted. The returned KeyId is used with [`KeyVault::x25519_agree`].
+    ///
+    /// The default implementation preserves the bundled FileKeystore/MemoryKeystore behavior:
+    /// it calls [`KeyVault::derive_x25519`] and reads the child public key through
+    /// [`KeyVault::public_key`]. An embedded platform KeyVault that cannot derive from a
+    /// non-exportable Ed25519 seed (for example Android Keystore, where the platform supplies a
+    /// non-exportable X25519 key) overrides this method to create/load such a key associated
+    /// with `address_key_id`. It must not export the private key and must implement
+    /// [`KeyVault::x25519_agree`] for the returned KeyId.
+    async fn ensure_address_key_agreement(
+        &self,
+        address_key_id: &KeyId,
+    ) -> Result<AddressKeyAgreementKey, KeyVaultError> {
+        let key_id = self.derive_x25519(address_key_id).await?;
+        let public_key = match self.public_key(&key_id).await? {
+            PublicKey::X25519(public_key) => public_key,
+            PublicKey::Ed25519(_) => {
+                return Err(KeyVaultError::AlgorithmMismatch {
+                    key: key_id.0.clone(),
+                    actual: KeyAlgorithm::Ed25519,
+                    expected: KeyAlgorithm::X25519,
+                });
+            }
+            PublicKey::Sr25519(_) => {
+                return Err(KeyVaultError::AlgorithmMismatch {
+                    key: key_id.0.clone(),
+                    actual: KeyAlgorithm::Sr25519,
+                    expected: KeyAlgorithm::X25519,
+                });
+            }
+        };
+        AddressKeyAgreementKey::new(key_id, public_key)
     }
 
     /// 用本地 X25519 key-agreement key 与对端公钥做 X25519，返回 32 字节共享秘密。

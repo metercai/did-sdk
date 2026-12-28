@@ -1,8 +1,10 @@
-//! X25519 address key-agreement primitives.
+//! X25519 address key-agreement primitives and the bundled seed-derived address key path.
 //!
-//! One address has one Ed25519 signing identity. Its X25519 child key is derived inside the
-//! KeyVault from the same Ed25519 seed with HKDF-SHA-256 and the frozen domain-separation label
-//! [`ADDRESS_KEY_AGREEMENT_INFO`]. The Ed25519 seed itself never leaves the KeyVault.
+//! Bundled FileKeystore/MemoryKeystore derive an X25519 child key inside the KeyVault from the
+//! address Ed25519 seed with HKDF-SHA-256 and the frozen domain-separation label
+//! [`ADDRESS_KEY_AGREEMENT_INFO`]. The Ed25519 seed itself never leaves the KeyVault. A platform
+//! KeyVault that cannot access the seed supplies a platform-protected X25519 key through
+//! `KeyVault::ensure_address_key_agreement` instead of using this HKDF helper.
 
 use hkdf::Hkdf;
 use sha2::Sha256;

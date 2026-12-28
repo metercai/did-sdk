@@ -2,15 +2,17 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use did_sdk::keyvault_core::crypto::{
     account_id_to_ss58, blake2::blake2b256, encode_did_key, ss58_to_account_id,
 };
 use did_sdk::keyvault_core::{
-    FileKeystore, KeyAlgorithm, KeyId, KeyNamespace, KeyVault, KeyVaultError, MemoryKeystore,
-    PasswordSource,
+    AddressKeyAgreementKey, DerivedSecret, FileKeystore, KeyAlgorithm, KeyId, KeyNamespace,
+    KeyVault, KeyVaultError, MemoryKeystore, PasswordSource, PublicKey, Signature,
 };
 use ed25519_dalek::Signer as _;
 use secrecy::SecretString;
@@ -1218,6 +1220,13 @@ async fn address_x25519_child_is_stable_and_seed_stays_inside_the_vault() {
     let PublicKey::X25519(agreement_public) = vault.public_key(&first).await.unwrap() else {
         panic!("expected an X25519 child key");
     };
+    let ensured = vault.ensure_address_key_agreement(&address).await.unwrap();
+    assert_eq!(ensured.key_id(), &first);
+    assert_eq!(ensured.public_key(), &agreement_public);
+    assert_eq!(
+        vault.ensure_address_key_agreement(&address).await.unwrap(),
+        ensured
+    );
     assert_ne!(
         agreement_public, ed_public,
         "the X25519 child is domain-separated from the Ed25519 signing key"
@@ -1320,6 +1329,12 @@ async fn file_keystore_x25519_child_survives_reopen() {
         reopened.public_key(&derived).await.unwrap(),
         PublicKey::X25519(agreement_public)
     );
+    let ensured = reopened
+        .ensure_address_key_agreement(&address)
+        .await
+        .unwrap();
+    assert_eq!(ensured.key_id(), &derived);
+    assert_eq!(ensured.public_key(), &agreement_public);
     assert_eq!(
         reopened
             .x25519_agree(&derived, &peer_public)
@@ -1330,6 +1345,273 @@ async fn file_keystore_x25519_child_survives_reopen() {
     );
     assert_eq!(
         reopened
+            .list_keys(Some(KeyNamespace::AddressKeyAgreement))
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn address_key_agreement_result_validates_key_namespace_and_public_key() {
+    let agreement_key = KeyId::new(KeyNamespace::AddressKeyAgreement, "platform_alias_1");
+    let valid = AddressKeyAgreementKey::new(agreement_key.clone(), [0x42; 32]).unwrap();
+    assert_eq!(valid.key_id(), &agreement_key);
+    assert_eq!(valid.public_key(), &[0x42; 32]);
+    let (key_id, public_key) = valid.clone().into_parts();
+    assert_eq!(key_id, agreement_key);
+    assert_eq!(public_key, [0x42; 32]);
+
+    assert!(matches!(
+        AddressKeyAgreementKey::new(KeyId::new(KeyNamespace::ClientDid, "address"), [0x42; 32]),
+        Err(KeyVaultError::NamespaceViolation { .. })
+    ));
+    assert!(matches!(
+        AddressKeyAgreementKey::new(KeyId("no-namespace".into()), [0x42; 32]),
+        Err(KeyVaultError::InvalidKeyFormat(_))
+    ));
+    assert!(matches!(
+        AddressKeyAgreementKey::new(agreement_key, [0; 32]),
+        Err(KeyVaultError::InvalidKeyFormat(_))
+    ));
+}
+
+/// A KeyVault model with the Android constraint: the Ed25519 address key is non-exportable, so
+/// seed-derived X25519 is unavailable. It instead creates and remembers a platform X25519 key
+/// for each address key, returning a stable KeyId/public key.
+struct PlatformLikeVault {
+    inner: MemoryKeystore,
+    agreement_keys: Mutex<HashMap<KeyId, KeyId>>,
+}
+
+impl PlatformLikeVault {
+    fn new() -> Self {
+        Self {
+            inner: MemoryKeystore::new(),
+            agreement_keys: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn record_address_agreement(
+        &self,
+        address_key_id: &KeyId,
+    ) -> Result<AddressKeyAgreementKey, KeyVaultError> {
+        let existing = self
+            .agreement_keys
+            .lock()
+            .unwrap()
+            .get(address_key_id)
+            .cloned();
+        if let Some(key_id) = existing {
+            let public_key = match self.inner.public_key(&key_id).await? {
+                PublicKey::X25519(public_key) => public_key,
+                _ => {
+                    return Err(KeyVaultError::InvalidKeyFormat(
+                        "stored address agreement key is not X25519".into(),
+                    ));
+                }
+            };
+            return AddressKeyAgreementKey::new(key_id, public_key);
+        }
+        let key_id = self
+            .inner
+            .generate(KeyNamespace::AddressKeyAgreement, KeyAlgorithm::X25519)
+            .await?;
+        let public_key = match self.inner.public_key(&key_id).await? {
+            PublicKey::X25519(public_key) => public_key,
+            _ => {
+                return Err(KeyVaultError::InvalidKeyFormat(
+                    "generated address agreement key is not X25519".into(),
+                ));
+            }
+        };
+        self.agreement_keys
+            .lock()
+            .unwrap()
+            .insert(address_key_id.clone(), key_id.clone());
+        AddressKeyAgreementKey::new(key_id, public_key)
+    }
+}
+
+#[async_trait]
+impl KeyVault for PlatformLikeVault {
+    async fn generate(
+        &self,
+        namespace: KeyNamespace,
+        algorithm: KeyAlgorithm,
+    ) -> Result<KeyId, KeyVaultError> {
+        self.inner.generate(namespace, algorithm).await
+    }
+
+    async fn load(&self, key_id: &KeyId) -> Result<(), KeyVaultError> {
+        self.inner.load(key_id).await
+    }
+
+    async fn sign(&self, key_id: &KeyId, payload: &[u8]) -> Result<Signature, KeyVaultError> {
+        self.inner.sign(key_id, payload).await
+    }
+
+    async fn public_key(&self, key_id: &KeyId) -> Result<PublicKey, KeyVaultError> {
+        self.inner.public_key(key_id).await
+    }
+
+    async fn list_keys(
+        &self,
+        namespace: Option<KeyNamespace>,
+    ) -> Result<Vec<KeyId>, KeyVaultError> {
+        self.inner.list_keys(namespace).await
+    }
+
+    async fn delete(&self, key_id: &KeyId) -> Result<(), KeyVaultError> {
+        self.inner.delete(key_id).await
+    }
+
+    async fn sign_checked(
+        &self,
+        key_id: &KeyId,
+        payload: &[u8],
+        expected_namespace: KeyNamespace,
+        expected_algorithm: KeyAlgorithm,
+    ) -> Result<Signature, KeyVaultError> {
+        self.inner
+            .sign_checked(key_id, payload, expected_namespace, expected_algorithm)
+            .await
+    }
+
+    async fn derive_key(
+        &self,
+        key_id: &KeyId,
+        expected_namespace: KeyNamespace,
+        context: &[u8],
+        length: usize,
+    ) -> Result<DerivedSecret, KeyVaultError> {
+        self.inner
+            .derive_key(key_id, expected_namespace, context, length)
+            .await
+    }
+
+    async fn derive_x25519(&self, address_key_id: &KeyId) -> Result<KeyId, KeyVaultError> {
+        let _ = address_key_id;
+        Err(KeyVaultError::Unsupported)
+    }
+
+    async fn ensure_address_key_agreement(
+        &self,
+        address_key_id: &KeyId,
+    ) -> Result<AddressKeyAgreementKey, KeyVaultError> {
+        let namespace = address_key_id.namespace().ok_or_else(|| {
+            KeyVaultError::InvalidKeyFormat(format!(
+                "missing namespace prefix: {}",
+                address_key_id.0
+            ))
+        })?;
+        if namespace != KeyNamespace::ClientDid {
+            return Err(KeyVaultError::NamespaceViolation {
+                key: address_key_id.0.clone(),
+                actual: namespace,
+                expected: KeyNamespace::ClientDid,
+            });
+        }
+        match self.inner.public_key(address_key_id).await? {
+            PublicKey::Ed25519(_) => {}
+            PublicKey::Sr25519(_) => {
+                return Err(KeyVaultError::AlgorithmMismatch {
+                    key: address_key_id.0.clone(),
+                    actual: KeyAlgorithm::Sr25519,
+                    expected: KeyAlgorithm::Ed25519,
+                });
+            }
+            PublicKey::X25519(_) => {
+                return Err(KeyVaultError::AlgorithmMismatch {
+                    key: address_key_id.0.clone(),
+                    actual: KeyAlgorithm::X25519,
+                    expected: KeyAlgorithm::Ed25519,
+                });
+            }
+        }
+        self.record_address_agreement(address_key_id).await
+    }
+
+    async fn x25519_agree(
+        &self,
+        key_id: &KeyId,
+        peer_public_key: &[u8; 32],
+    ) -> Result<DerivedSecret, KeyVaultError> {
+        self.inner.x25519_agree(key_id, peer_public_key).await
+    }
+
+    async fn store_secret(&self, key_id: &KeyId, secret: &[u8]) -> Result<(), KeyVaultError> {
+        self.inner.store_secret(key_id, secret).await
+    }
+
+    async fn load_secret(
+        &self,
+        key_id: &KeyId,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, KeyVaultError> {
+        self.inner.load_secret(key_id).await
+    }
+
+    async fn delete_secret(&self, key_id: &KeyId) -> Result<(), KeyVaultError> {
+        self.inner.delete_secret(key_id).await
+    }
+}
+
+#[tokio::test]
+async fn platform_keyvault_supplies_stable_non_derived_address_agreement_keys() {
+    let vault = PlatformLikeVault::new();
+    let address = vault
+        .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    assert!(matches!(
+        vault.derive_x25519(&address).await,
+        Err(KeyVaultError::Unsupported)
+    ));
+
+    let first = vault.ensure_address_key_agreement(&address).await.unwrap();
+    let second = vault.ensure_address_key_agreement(&address).await.unwrap();
+    assert_eq!(first, second, "platform agreement key must be stable");
+    assert_eq!(
+        first.key_id().namespace(),
+        Some(KeyNamespace::AddressKeyAgreement)
+    );
+    assert_ne!(first.key_id(), &address);
+    let PublicKey::X25519(stored_public) = vault.public_key(first.key_id()).await.unwrap() else {
+        panic!("expected an X25519 agreement key");
+    };
+    assert_eq!(first.public_key(), &stored_public);
+    assert!(vault.sign(first.key_id(), b"x").await.is_err());
+    assert!(matches!(
+        vault.ensure_address_key_agreement(first.key_id()).await,
+        Err(KeyVaultError::NamespaceViolation { .. })
+    ));
+
+    let peer_address = vault
+        .generate(KeyNamespace::ClientDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    let peer = vault
+        .ensure_address_key_agreement(&peer_address)
+        .await
+        .unwrap();
+    assert_ne!(peer.key_id(), first.key_id());
+    let shared_a = vault
+        .x25519_agree(first.key_id(), peer.public_key())
+        .await
+        .unwrap();
+    let shared_b = vault
+        .x25519_agree(peer.key_id(), first.public_key())
+        .await
+        .unwrap();
+    assert_eq!(shared_a.as_bytes(), shared_b.as_bytes());
+    assert_eq!(shared_a.len(), 32);
+    assert!(matches!(
+        vault.x25519_agree(first.key_id(), &[0u8; 32]).await,
+        Err(KeyVaultError::AgreementFailed(_))
+    ));
+    assert_eq!(
+        vault
             .list_keys(Some(KeyNamespace::AddressKeyAgreement))
             .await
             .unwrap()

@@ -593,12 +593,13 @@ new `CredentialSubjectKind`; `PersonIdentityProvider` and `Service` are the new
 
 `did_sdk::keyvault_core` is an internal module, not a separate crate. The `KeyVault` trait owns
 `generate`, `load`, `sign`, `public_key`, `list_keys`, `delete`, `sign_checked`, `derive_key`,
-`derive_x25519`, `x25519_agree`, `store_secret`, `load_secret` and `delete_secret`. Bundled
-implementations are `FileKeystore` and `MemoryKeystore`.
+`derive_x25519`, `ensure_address_key_agreement`, `x25519_agree`, `store_secret`, `load_secret`
+and `delete_secret`. Bundled implementations are `FileKeystore` and `MemoryKeystore`.
 
 Namespaces and key-id prefixes are: `ChainAccount` (`chain-account/`, Sr25519),
 `ParticipantDid`, `ClientDid`, `ServiceDid`, `IssuerDid`, `Attestation` (all Ed25519),
-`HostRoot` (secret only) and `AddressKeyAgreement` (X25519, derived only). `HostRoot` is not a
+`HostRoot` (secret only) and `AddressKeyAgreement` (X25519; seed-derived in the bundled vaults
+or supplied by a platform vault). `HostRoot` is not a
 signing namespace: HostSeed is stored only through the secret API at `host-root/seed`. The
 removed `HostDid` namespace does not exist. `sign_checked` enforces the expected namespace and
 algorithm; a key never crosses namespaces, and X25519 keys cannot sign.
@@ -609,6 +610,21 @@ caller's context. `derive_x25519` derives the `address-key-agreement/x25519_<hex
 non-contributory shared secret. The HostKeyAgreement secret (§2.4) is a separate fixed
 derivation from the HostKey seed, not an Ed25519→X25519 conversion. `DerivedSecret` is opaque,
 non-serializable and zeroizes.
+
+`KeyVault::ensure_address_key_agreement(address_key_id)` is the platform-compatible address
+agreement entry point. It returns a validated `AddressKeyAgreementKey` carrying the stable
+`KeyId` (in the `address-key-agreement/` namespace) and the 32-byte non-zero X25519 public key
+(`key_id()` / `public_key()`); it returns public data only and no seed or private key. The
+default implementation calls `derive_x25519(address_key_id)` and `public_key(&key_id)`, so
+bundled FileKeystore/MemoryKeystore behavior is unchanged. An embedded platform KeyVault that
+cannot export or derive from a non-exportable Ed25519 seed (for example Android Keystore, where
+the platform can create a non-exportable X25519 key with `PURPOSE_AGREE_KEY`) overrides only
+`ensure_address_key_agreement` to create/load an X25519 key bound to the address key and return
+its stable KeyId/public key. It must return the same pair for repeated calls for the same
+`address_key_id`, accept that KeyId in `x25519_agree`, keep the private key inside the platform
+vault, and preserve the non-contributory, zeroization and fail-closed rules. A platform vault
+that cannot seed-derive may leave `derive_x25519` returning `Unsupported`.
+`AddressKeyAgreementKey::new` validates the namespace and rejects an all-zero public key.
 
 `FileKeystore` is a single-host local-file store with Argon2id + ChaCha20-Poly1305 files, a
 persistent `.index.lock` (bounded OS advisory locking), a metadata-invalidated index cache and
@@ -689,6 +705,11 @@ The following invariants are normative:
   compensated through `CredentialAnchorProvider::revoke_anchor`; the call never returns success
   without a completed credential, and uncompensated failures surface
   `DidSdkError::AnchorCompensationFailed`.
+- Platform address key agreement must not weaken key isolation: `ensure_address_key_agreement`
+  returns only public data, a platform override must bind its stable X25519 KeyId to the address
+  key without exporting private material, and `x25519_agree` must keep rejecting
+  non-contributory shared secrets and zeroize returned `DerivedSecret` bytes. Bundled
+  seed-derived `derive_x25519` behavior is unchanged.
 
 ## 5. Configuration and distribution
 

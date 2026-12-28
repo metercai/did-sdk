@@ -30,6 +30,9 @@ profile VC 组装、链访问）由外部 SDK 提供，不在本仓库范围内�
   `did:peer:1` 文档必须是规范的单 key 文档，可通过 `register_did_document` 恢复。
 - **密钥与本地 DID**：`keyvault-core` 是内部模块，公开路径为 `did_sdk::keyvault_core`；宿主
   注入 `KeyVault`（内置 `FileKeystore` 仅 POC）；一 SDK 多 DID、显式 signer、已有 key 挂接。
+  内置 vault 通过 `derive_x25519` 从 seed 派生地址 X25519 子 key；无法访问 Ed25519 seed 的平台
+  vault 可覆盖 `ensure_address_key_agreement`，提供带稳定 KeyId/公钥的不可导出 X25519 key，并
+  通过 `x25519_agree` 使用。
 - **VC wallet**：自断言/选择性 VC 签发、加密存储、查询、移除、VP 构建。
 - **Selective disclosure**：加盐哈希属性、按需披露、校验。
 - **Verification**：VC/VP 签名、过期时间、challenge、disclosure 校验。

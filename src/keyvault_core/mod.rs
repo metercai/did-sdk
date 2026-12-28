@@ -22,6 +22,6 @@ pub use file_keystore::{
 };
 pub use memory_keystore::MemoryKeystore;
 pub use trait_::{
-    DerivedSecret, KeyAlgorithm, KeyId, KeyNamespace, KeyVault, KeyVaultError, Keypair, PublicKey,
-    Signature,
+    AddressKeyAgreementKey, DerivedSecret, KeyAlgorithm, KeyId, KeyNamespace, KeyVault,
+    KeyVaultError, Keypair, PublicKey, Signature,
 };
