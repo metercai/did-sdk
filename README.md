@@ -51,7 +51,9 @@ assembly and chain access) are provided by outside SDKs and are outside this rep
   fixed HostKey, HostKeyBinding v2, HostExecutionProof v2 and initial-only HostIdentityAnchor v2.
   HostKeyAgreement (`host.key-agreement/v1`) and the sealed HostLicense delivery envelope
   (`host.license-delivery/v1`) are provided by the Rust Host API. There is no HostDID generation
-  or rotation.
+  or rotation. Platforms without a built-in fingerprint chain (for example Android) inject
+  providers through `HostRuntime::initialize_main_with_app_providers[_and_trust_roots]` and
+  `HostRuntime::open_main_with_app_providers`.
 - **Credential profiles**: ten core profiles are registered in `ProfileRegistry::CORE`.
   HostLicense v2 is a chain-sdk profile; did-sdk provides only the HostKeyAgreement and delivery
   boundary for it.

@@ -125,6 +125,27 @@ is the separate `HostRoot` secret `host-root/seed`; it is never in HostState.
   An explicit file is used exclusively and any failure does not fall back to the compiled bundle.
 - `HostRuntime::open_main_with_store(host_home, store)` never creates or repairs a Host.
 
+The default store entry points above keep using the platform-built `default_provider_chain()` on
+macOS, Linux and Windows (the container hardware provider when containerized); that default-path
+behavior is unchanged. Platforms that must inject their own Host fingerprint provider (for
+example Android) use these always-compiled production entry points:
+
+```text
+HostRuntime::initialize_main_with_app_providers(host_home, providers, store)
+HostRuntime::initialize_main_with_app_providers_and_trust_roots(host_home, providers, store, source)
+HostRuntime::open_main_with_app_providers(host_home, providers, store)
+```
+
+where `providers: Vec<Arc<dyn HostFingerprintProvider>>`. Providers are tried in the supplied
+order for first bootstrap only; the selected provider id and fingerprint are recorded in
+HostKeyBinding and a later open must supply that recorded provider (there is no fallback to the
+platform default or to another provider). An empty list, all failing providers or a missing
+recorded provider fails closed with `HostFingerprintUnavailable`. These App-injected entry
+points do not consult `default_provider_chain()`, do not require the `test-host-provider`
+feature, and the `_and_trust_roots` form keeps the explicit `TrustRootSource::File` /
+`TrustRootSource::Compiled` first-provisioning semantics. The `test-host-provider` provider
+entry points are test/development aliases only and are not for production App use.
+
 The Host-signed `host-trust-roots/current` document (`did-ddk/host-trust-roots/v2`) has fields
 `host_id`, `root_dids` and `signature`. The HostID key signs `HostTrustRoots-v2\n{host_id}`
 followed by one `\n{root_did}` line per sorted root DID. This document is the single source of
@@ -407,10 +428,17 @@ helpers are:
 HostRuntime::initialize_main_with_store(host_home, &store)
 HostRuntime::initialize_main_with_store_and_trust_roots(host_home, &store, source)
 HostRuntime::open_main_with_store(host_home, &store)
+HostRuntime::initialize_main_with_app_providers(host_home, providers, &store)
+HostRuntime::initialize_main_with_app_providers_and_trust_roots(host_home, providers, &store, source)
+HostRuntime::open_main_with_app_providers(host_home, providers, &store)
 host_initialized(host_home, &store)
 host_trust_roots(host_home, &store)
 host_current_identity(host_home, &store)
 ```
+
+(`providers: Vec<Arc<dyn HostFingerprintProvider>>`.) `initialize_main_with_store` and
+`open_main_with_store` keep the platform default provider chain; the App-injected forms use only
+the supplied providers and fail closed on an empty list. See §2.2.
 
 `HostRuntime` exposes `host_id`, `host_home`, `is_main`, `current_host_key_binding`,
 `current_binding_hash`, `context`, `trust_roots().await`, `replace_trust_roots(roots).await`,
@@ -685,7 +713,8 @@ store injection, `AnchorVerifier` and claim registration, `issue_service_vc`, ho
 issuer/status-resolver injection and credential-status resolution, HostKeyAgreement/delivery APIs
 and HostContext methods not surfaced by the HostRuntime bindings. The Phase 1 Person core API
 (`did_sdk::person`, including Person identity issuance/verification, `PersonHostBinding` and
-`PersonServiceRelationshipVc`) is also Rust-only in this revision. Node errors carry a stable
+`PersonServiceRelationshipVc`) is also Rust-only in this revision, as is App-injected Host
+fingerprint provider injection. Node errors carry a stable
 `err.code`; Python exposes named `DidSdkError` subclasses. `ConfirmationUnavailable` is distinct from `UserRejected`, and
 `NotFound`, `InvalidArgument`, `SigningFailed` and disclosure errors retain their named
 semantics across bindings.

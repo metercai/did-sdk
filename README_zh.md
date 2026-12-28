@@ -41,6 +41,9 @@ profile VC 组装、链访问）由外部 SDK 提供，不在本仓库范围内�
   `did:key`、HostKeyBinding v2、HostExecutionProof v2 与 initial-only HostIdentityAnchor v2。
   HostKeyAgreement（`host.key-agreement/v1`）与 HostLicense delivery 信封
   （`host.license-delivery/v1`）由 Rust Host API 提供。不存在 HostDID generation 或 rotation。
+  没有内置 fingerprint chain 的平台（例如 Android）通过
+  `HostRuntime::initialize_main_with_app_providers[_and_trust_roots]` 与
+  `HostRuntime::open_main_with_app_providers` 注入 provider。
 - **Credential profile**：`ProfileRegistry::CORE` 注册十个核心 profile。HostLicense v2 是
   chain-sdk 的 profile；did-sdk 只提供其 HostKeyAgreement 与 delivery 边界。
 - **Person 核心（第一阶段）**：`did_sdk::person` 提供 `PersonId`/`Person`、typed

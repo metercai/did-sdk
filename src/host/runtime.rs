@@ -102,9 +102,11 @@ struct HostRuntimeInner {
 
 /// A running Host execution identity.
 ///
-/// Main runtimes are created with [`HostRuntime::initialize_main`] or opened with
-/// [`HostRuntime::open_main`]. Child processes are constructed from a [`HostChildSession`] and
-/// inherit the parent's current HostID and HostKey signing capability.
+/// Main runtimes are created with [`HostRuntime::initialize_main_with_store`] (or
+/// [`HostRuntime::initialize_main_with_app_providers` for an App-injected fingerprint provider
+/// chain) and opened with [`HostRuntime::open_main_with_store`] (or
+/// [`HostRuntime::open_main_with_app_providers`]). Child processes are constructed from a
+/// [`HostChildSession`] and inherit the parent's current HostID and HostKey signing capability.
 #[derive(Clone)]
 pub struct HostRuntime {
     inner: Arc<HostRuntimeInner>,
@@ -189,18 +191,25 @@ impl HostRuntime {
         .await
     }
 
-    /// Initialize a Host with explicitly injected providers and the Host scope store.
+    /// Create a new Host with an App-injected fingerprint provider chain.
     ///
-    /// This entry point is compiled only with the `test-host-provider` feature for test and
-    /// development adapters. Production Hosts must use
-    /// [`HostRuntime::initialize_main_with_store`].
-    #[cfg(feature = "test-host-provider")]
-    pub async fn initialize_main_with_providers(
+    /// This is the production extension point for a platform where the built-in platform
+    /// fingerprint chain cannot supply a fingerprint (for example Android). `providers`
+    /// is tried in the supplied order during first bootstrap only; an empty list or no valid
+    /// provider fails closed with [`DidSdkError::HostFingerprintUnavailable`]. The selected
+    /// provider id and fingerprint are recorded in HostKeyBinding, and later opens must supply
+    /// a provider with that same id. This entry point is always compiled and does not require
+    /// the `test-host-provider` feature.
+    ///
+    /// No trust-root source is specified, so first provisioning uses the compile-time
+    /// trust-root bundle. For a dedicated external first-provisioning file use
+    /// [`HostRuntime::initialize_main_with_app_providers_and_trust_roots`].
+    pub async fn initialize_main_with_app_providers(
         host_home: impl AsRef<Path>,
         providers: Vec<Arc<dyn HostFingerprintProvider>>,
         store: &DidStore,
     ) -> Result<Self, DidSdkError> {
-        Self::initialize_main_with_providers_and_trust_roots(
+        Self::initialize_main_with_app_providers_and_trust_roots(
             host_home,
             providers,
             store,
@@ -209,13 +218,14 @@ impl HostRuntime {
         .await
     }
 
-    /// Initialize a Host with explicitly injected providers and an explicit trust-root source.
+    /// Create a new Host with an App-injected fingerprint provider chain and trust-root source.
     ///
-    /// This entry point is compiled only with the `test-host-provider` feature for test and
-    /// development adapters. Production Hosts must use
-    /// [`HostRuntime::initialize_main_with_store_and_trust_roots`].
-    #[cfg(feature = "test-host-provider")]
-    pub async fn initialize_main_with_providers_and_trust_roots(
+    /// `providers` is tried in the supplied order during first bootstrap only; an empty list or
+    /// no valid provider fails closed. `trust_roots` has the same first-provisioning semantics
+    /// as [`HostRuntime::initialize_main_with_store_and_trust_roots`]: an explicit `File` source
+    /// never falls back to the compiled bundle. This entry point is always compiled and does not
+    /// require the `test-host-provider` feature.
+    pub async fn initialize_main_with_app_providers_and_trust_roots(
         host_home: impl AsRef<Path>,
         providers: Vec<Arc<dyn HostFingerprintProvider>>,
         store: &DidStore,
@@ -232,12 +242,13 @@ impl HostRuntime {
         .await
     }
 
-    /// Open a Host with explicitly injected providers and the Host scope store.
+    /// Open an existing Host with the App-injected fingerprint provider chain.
     ///
-    /// This entry point is compiled only with the `test-host-provider` feature for test and
-    /// development adapters. Production Hosts must use [`HostRuntime::open_main_with_store`].
-    #[cfg(feature = "test-host-provider")]
-    pub async fn open_main_with_providers(
+    /// The existing HostState records one provider id; it must be present in `providers` and
+    /// reproduce the same fingerprint. No platform default is consulted and no other provider
+    /// is tried as a fallback. A missing, empty or unmatched provider list fails closed. This
+    /// entry point is always compiled and does not require the `test-host-provider` feature.
+    pub async fn open_main_with_app_providers(
         host_home: impl AsRef<Path>,
         providers: Vec<Arc<dyn HostFingerprintProvider>>,
         store: &DidStore,
@@ -245,6 +256,53 @@ impl HostRuntime {
         let canonical_home = canonicalize_host_home(host_home.as_ref())?;
         validate_host_store_scope(&canonical_home, store)?;
         open_main_with_components(HostPaths::new(canonical_home), providers, store).await
+    }
+
+    /// Initialize a Host with explicitly injected providers and the Host scope store.
+    ///
+    /// This test/development entry point is compiled only with the `test-host-provider` feature.
+    /// Production Apps should use [`HostRuntime::initialize_main_with_app_providers`] instead.
+    #[cfg(feature = "test-host-provider")]
+    pub async fn initialize_main_with_providers(
+        host_home: impl AsRef<Path>,
+        providers: Vec<Arc<dyn HostFingerprintProvider>>,
+        store: &DidStore,
+    ) -> Result<Self, DidSdkError> {
+        Self::initialize_main_with_app_providers(host_home, providers, store).await
+    }
+
+    /// Initialize a Host with explicitly injected providers and an explicit trust-root source.
+    ///
+    /// This test/development entry point is compiled only with the `test-host-provider` feature.
+    /// Production Apps should use
+    /// [`HostRuntime::initialize_main_with_app_providers_and_trust_roots`] instead.
+    #[cfg(feature = "test-host-provider")]
+    pub async fn initialize_main_with_providers_and_trust_roots(
+        host_home: impl AsRef<Path>,
+        providers: Vec<Arc<dyn HostFingerprintProvider>>,
+        store: &DidStore,
+        trust_roots: TrustRootSource,
+    ) -> Result<Self, DidSdkError> {
+        Self::initialize_main_with_app_providers_and_trust_roots(
+            host_home,
+            providers,
+            store,
+            trust_roots,
+        )
+        .await
+    }
+
+    /// Open a Host with explicitly injected providers and the Host scope store.
+    ///
+    /// This test/development entry point is compiled only with the `test-host-provider` feature.
+    /// Production Apps should use [`HostRuntime::open_main_with_app_providers`] instead.
+    #[cfg(feature = "test-host-provider")]
+    pub async fn open_main_with_providers(
+        host_home: impl AsRef<Path>,
+        providers: Vec<Arc<dyn HostFingerprintProvider>>,
+        store: &DidStore,
+    ) -> Result<Self, DidSdkError> {
+        Self::open_main_with_app_providers(host_home, providers, store).await
     }
 
     /// Stable Host identifier.
@@ -1318,5 +1376,165 @@ mod v8_lifecycle_tests {
             .expect("replace trust roots");
         assert_eq!(runtime.trust_roots().await.expect("new roots"), replacement);
         assert_ne!(runtime.trust_roots().await.expect("new roots"), before);
+    }
+}
+
+#[cfg(test)]
+mod app_provider_entrypoint_tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+    use crate::keyvault_core::MemoryKeystore;
+    use crate::store::StoreConfig;
+    use secrecy::SecretString;
+
+    struct AppProvider {
+        id: &'static str,
+        value: &'static str,
+    }
+
+    impl HostFingerprintProvider for AppProvider {
+        fn provider_id(&self) -> &str {
+            self.id
+        }
+
+        fn read(&self) -> Result<String, DidSdkError> {
+            Ok(self.value.into())
+        }
+    }
+
+    struct FailingProvider;
+
+    impl HostFingerprintProvider for FailingProvider {
+        fn provider_id(&self) -> &str {
+            "app.failing-provider"
+        }
+
+        fn read(&self) -> Result<String, DidSdkError> {
+            Err(DidSdkError::HostFingerprintUnavailable(
+                "provider unavailable".into(),
+            ))
+        }
+    }
+
+    fn setup() -> (tempfile::TempDir, PathBuf, DidStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let password = SecretString::from("test-host-password".to_string());
+        let config = StoreConfig {
+            root: dir.path().join("store"),
+            scope: StoreScope::for_host_home(&home).unwrap(),
+        };
+        let store = DidStore::open_file_with_ports(
+            &config,
+            &password,
+            Some(Arc::new(MemoryKeystore::new())),
+            None,
+        )
+        .unwrap();
+        (dir, home, store)
+    }
+
+    fn app_providers() -> Vec<Arc<dyn HostFingerprintProvider>> {
+        vec![
+            Arc::new(FailingProvider),
+            Arc::new(AppProvider {
+                id: "app.android.host-fingerprint",
+                value: "app-injected-fingerprint",
+            }),
+        ]
+    }
+
+    #[tokio::test]
+    async fn app_injected_providers_initialize_and_reopen_without_test_feature() {
+        let (_dir, home, store) = setup();
+        let providers = app_providers();
+        let runtime =
+            HostRuntime::initialize_main_with_app_providers(&home, providers.clone(), &store)
+                .await
+                .expect("App provider initializes the Host");
+        assert!(runtime.is_main());
+        assert_eq!(
+            runtime.current_host_key_binding().host_fingerprint_provider,
+            "app.android.host-fingerprint"
+        );
+        let host_id = runtime.host_id().to_string();
+        let binding_hash = runtime.current_binding_hash();
+        drop(runtime);
+
+        let reopened = HostRuntime::open_main_with_app_providers(&home, providers, &store)
+            .await
+            .expect("App provider reopens the Host");
+        assert_eq!(reopened.host_id(), host_id);
+        assert_eq!(reopened.current_binding_hash(), binding_hash);
+    }
+
+    #[tokio::test]
+    async fn app_injected_providers_accept_an_explicit_first_provisioning_root_file() {
+        let (dir, home, store) = setup();
+        let root = host_id_from_key_seed(&[0x41; 32]);
+        let roots_file = dir.path().join("host-trust-roots.json");
+        std::fs::write(
+            &roots_file,
+            serde_json::to_vec(&[root.clone()]).expect("serialize roots"),
+        )
+        .expect("write roots file");
+        let providers = app_providers();
+        let runtime = HostRuntime::initialize_main_with_app_providers_and_trust_roots(
+            &home,
+            providers.clone(),
+            &store,
+            TrustRootSource::File(roots_file.clone()),
+        )
+        .await
+        .expect("App provider with explicit roots initializes the Host");
+        assert!(runtime.trust_roots().await.unwrap().contains(&root));
+        drop(runtime);
+
+        std::fs::remove_file(&roots_file).unwrap();
+        let reopened = HostRuntime::open_main_with_app_providers(&home, providers, &store)
+            .await
+            .expect("roots document is read from the Host store on open");
+        assert!(reopened.trust_roots().await.unwrap().contains(&root));
+    }
+
+    #[tokio::test]
+    async fn app_injected_providers_fail_closed_when_none_are_supplied() {
+        let (_dir, home, store) = setup();
+        let empty: Vec<Arc<dyn HostFingerprintProvider>> = Vec::new();
+        let error = HostRuntime::initialize_main_with_app_providers(&home, empty.clone(), &store)
+            .await
+            .expect_err("an empty provider list fails closed");
+        assert!(matches!(error, DidSdkError::HostFingerprintUnavailable(_)));
+        assert!(!host_initialized(&home, &store).await.unwrap());
+
+        let providers = app_providers();
+        let runtime = HostRuntime::initialize_main_with_app_providers(&home, providers, &store)
+            .await
+            .expect("App provider initializes the Host");
+        let host_id = runtime.host_id().to_string();
+        drop(runtime);
+
+        let error = HostRuntime::open_main_with_app_providers(&home, empty, &store)
+            .await
+            .expect_err("opening without the recorded provider fails closed");
+        assert!(matches!(error, DidSdkError::HostFingerprintUnavailable(_)));
+
+        let reopened = HostRuntime::open_main_with_app_providers(&home, app_providers(), &store)
+            .await
+            .expect("recorded App provider reopens the Host");
+        assert_eq!(reopened.host_id(), host_id);
+    }
+
+    #[tokio::test]
+    async fn app_injected_providers_fail_closed_when_every_provider_fails() {
+        let (_dir, home, store) = setup();
+        let providers: Vec<Arc<dyn HostFingerprintProvider>> = vec![Arc::new(FailingProvider)];
+        let error = HostRuntime::initialize_main_with_app_providers(&home, providers, &store)
+            .await
+            .expect_err("no valid fingerprint fails closed");
+        assert!(matches!(error, DidSdkError::HostFingerprintUnavailable(_)));
+        assert!(!host_initialized(&home, &store).await.unwrap());
     }
 }

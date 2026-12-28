@@ -43,7 +43,7 @@ pub struct HostFingerprint {
 ///
 /// Implementations must return a normalized identifier or a raw value that
 /// [`HostFingerprint::from_provider_value`] can normalize. Provider IDs are stable and are recorded
-/// in HostKeyBinding; the selection order is owned by [`default_provider_chain`].
+/// in HostKeyBinding; the selection order is owned by the platform default chain.
 pub trait HostFingerprintProvider: Send + Sync {
     /// Stable provider ID.
     fn provider_id(&self) -> &str;

@@ -116,6 +116,24 @@ HostState 中。
   使用，任何失败都不回退到编译期 bundle。
 - `HostRuntime::open_main_with_store(host_home, store)` 从不创建或修复 Host。
 
+上述默认 store 入口在 macOS、Linux 和 Windows 上继续使用平台内置的
+`default_provider_chain()`（容器中为 container hardware provider）；该默认路径行为不变。
+需要自行注入 Host fingerprint provider 的平台（例如 Android）使用以下始终编译的生产入口：
+
+```text
+HostRuntime::initialize_main_with_app_providers(host_home, providers, store)
+HostRuntime::initialize_main_with_app_providers_and_trust_roots(host_home, providers, store, source)
+HostRuntime::open_main_with_app_providers(host_home, providers, store)
+```
+
+其中 `providers: Vec<Arc<dyn HostFingerprintProvider>>`。provider 只在首次 bootstrap 时按提供顺序
+尝试；选中的 provider id 与 fingerprint 记入 HostKeyBinding，之后的 open 必须提供该已记录
+provider（不会回退到平台默认或其他 provider）。空列表、全部 provider 失败或缺少已记录 provider
+都会以 `HostFingerprintUnavailable` 失败关闭。这些 App 注入入口不查询
+`default_provider_chain()`，不要求 `test-host-provider` feature；`_and_trust_roots` 形式保持显式
+`TrustRootSource::File` / `TrustRootSource::Compiled` 首次配置语义。`test-host-provider` 的
+provider 入口只是测试/开发别名，不供生产 App 使用。
+
 Host 签名的 `host-trust-roots/current` 文档（`did-ddk/host-trust-roots/v2`）具有字段
 `host_id`、`root_dids` 和 `signature`。HostID 密钥对 `HostTrustRoots-v2\n{host_id}` 签名，之后
 每个排序后的 root DID 以一行 `\n{root_did}` 追加。该文档是 `AnchorProofRoots` 的唯一来源；
@@ -370,10 +388,17 @@ Host 身份位于 `did_sdk::host`，独立于 `DidSdk`。构造与只读 helper 
 HostRuntime::initialize_main_with_store(host_home, &store)
 HostRuntime::initialize_main_with_store_and_trust_roots(host_home, &store, source)
 HostRuntime::open_main_with_store(host_home, &store)
+HostRuntime::initialize_main_with_app_providers(host_home, providers, &store)
+HostRuntime::initialize_main_with_app_providers_and_trust_roots(host_home, providers, &store, source)
+HostRuntime::open_main_with_app_providers(host_home, providers, &store)
 host_initialized(host_home, &store)
 host_trust_roots(host_home, &store)
 host_current_identity(host_home, &store)
 ```
+
+（`providers: Vec<Arc<dyn HostFingerprintProvider>>`。）`initialize_main_with_store` 与
+`open_main_with_store` 保持平台默认 provider chain；App 注入形式只使用提供的 provider，空列表
+失败关闭。见 §2.2。
 
 `HostRuntime` 暴露 `host_id`、`host_home`、`is_main`、`current_host_key_binding`、
 `current_binding_hash`、`context`、`trust_roots().await`、`replace_trust_roots(roots).await`、
@@ -623,7 +648,8 @@ disclosures）或 `vp_v1`（无 disclosures）的 `Ed25519Signature2020` proof�
 `AnchorVerifier` 与 claim 注册、`issue_service_vc`、宿主 issuer/status-resolver 注入和凭证状态
 解析、HostKeyAgreement/delivery API 以及 HostRuntime 绑定未暴露的 HostContext 方法。第一阶段
 Person 核心 API（`did_sdk::person`，包括 Person 身份签发/验证、`PersonHostBinding` 和
-`PersonServiceRelationshipVc`）在本修订中也只有 Rust。Node 错误
+`PersonServiceRelationshipVc`）在本修订中也只有 Rust；App 注入 Host fingerprint provider 同样
+只有 Rust。Node 错误
 带稳定 `err.code`；Python 暴露具名 `DidSdkError` 子类。`ConfirmationUnavailable` 与
 `UserRejected` 不同，`NotFound`、`InvalidArgument`、`SigningFailed` 和 disclosure 错误在各
 绑定中保持各自命名语义。
