@@ -7,6 +7,7 @@
 
 pub mod grant;
 pub mod reissue;
+pub mod service_reissue;
 
 pub use grant::{
     MigrationGrantAction, MigrationGrantError, MigrationGrantSignatures, MigrationGrantSignerRole,
@@ -16,4 +17,8 @@ pub use grant::{
 pub use reissue::{
     PersonIdentityReissueDecision, PersonIdentityReissueError, PersonIdentityReissueInput,
     PersonIdentityReissuePlan,
+};
+pub use service_reissue::{
+    PersonServiceRelationshipReissueDecision, PersonServiceRelationshipReissueError,
+    PersonServiceRelationshipReissueInput, PersonServiceRelationshipReissuePlan,
 };

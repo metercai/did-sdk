@@ -444,6 +444,11 @@ Address 重绑 / Service 关系重签`。
   claim/有效期/replay，返回 typed
   `PersonIdentityReissueDecision::Issue(PersonIdentityReissuePlan { request, ... })`（或
   `AlreadyIssued`），不撤销、签名或签发。
+- `DidSdk::evaluate_person_service_relationship_reissue` 检查旧 relationship VC/anchor、旧
+  Host/PHB/grant 与新 PersonIdentityCredential/PHB/Provider 证据，返回
+  `PersonServiceRelationshipReissueDecision::Issue(PersonServiceRelationshipReissuePlan { claims,
+  ... })`（或 `AlreadyIssued`），保留旧 scope/address 并限制 `valid_until` 不超过旧剩余
+  有效期；不签名、不撤销、无 endpoint 或 UI 编排。
 
 具体 wire 注记：`identity` 使用 `ciphertext` 单个 XChaCha20-Poly1305 AEAD；`full` 使用有序
 `chunks`（`{index, ciphertext}`），并含 `nonce_prefix`、`chunk_size`、`chunk_count`。

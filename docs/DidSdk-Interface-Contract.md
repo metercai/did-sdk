@@ -800,6 +800,21 @@ This revision implements its did-sdk P1/P2 core in `did_sdk::backup` and `did_sd
   sign, issue or call any network. The request preserves `person_id`, `assurance`,
   `display_name` and the optional `recovery_authority`, uses the new host/authority, and caps
   `expiration_date` to the old remaining expiry and the optional `expiration_date_cap`.
+- `DidSdk::evaluate_person_service_relationship_reissue(&PersonServiceRelationshipReissueInput)`
+  is the Service-side relationship reissue validator (`did_sdk::migration::service_reissue`).
+  It checks the old relationship and its `IssuedVc` anchor via
+  `verify_person_service_relationship`, matches the grant person_id/old host and old
+  PersonHostBinding, validates grant signatures/expiry (using the optional old
+  PersonIdentityCredential's `recovery_authority` claim for a recovery-signed grant), checks the
+  current ServiceID and optional ServiceIdentityBinding, and calls `verify_person_identity_chain`
+  for the new PersonIdentityCredential, anchor, Provider policy and new PersonHostBinding. It
+  returns `PersonServiceRelationshipReissueDecision::Issue(PersonServiceRelationshipReissuePlan {
+  claims, ... })` or `AlreadyIssued` from the caller-supplied replay digest. `claims` preserves
+  the old ServiceID, Person, relationship, scope, address, request_id/confirmation_hash and
+  confirmed_at by default, changes host_id to the new Host, optionally accepts
+  `new_request_id`/`new_confirmation_hash`, and caps `valid_until` to the old remaining lifetime
+  and optional `valid_until_cap`. It does not revoke, sign, issue, call the Service endpoint or
+  decide `needs_user` policy.
 - The Person Backup Service, Provider/Gateway/Service migration endpoints, MigrationWorklist and
   App orchestration are outside did-sdk and are not implemented here.
 

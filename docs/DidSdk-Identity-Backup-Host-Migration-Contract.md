@@ -415,6 +415,11 @@ Implemented in this revision:
   recovery-authority claim/expiry/replay and returns a typed
   `PersonIdentityReissueDecision::Issue(PersonIdentityReissuePlan { request, ... })` (or
   `AlreadyIssued`) without revoking, signing or issuing.
+- `DidSdk::evaluate_person_service_relationship_reissue` checks the old relationship VC/anchor,
+  old Host/PHB/grant and new PersonIdentityCredential/PHB/Provider evidence, and returns
+  `PersonServiceRelationshipReissueDecision::Issue(PersonServiceRelationshipReissuePlan { claims,
+  ... })` (or `AlreadyIssued`) with old scope/address and capped `valid_until`; no signing,
+  revocation, endpoint or UI orchestration.
 
 Concrete wire notes: `identity` uses `ciphertext` with one XChaCha20-Poly1305 AEAD; `full`
 uses ordered `chunks` entries `{index, ciphertext}` with `nonce_prefix`, `chunk_size` and

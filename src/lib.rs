@@ -88,7 +88,9 @@ pub use migration::{
     MigrationNewHost, MigrationOldHost, PERSON_HOST_MIGRATION_GRANT_PROFILE,
     PERSON_HOST_MIGRATION_GRANT_SIGNING_DOMAIN, PersonHostMigrationGrant,
     PersonIdentityReissueDecision, PersonIdentityReissueError, PersonIdentityReissueInput,
-    PersonIdentityReissuePlan,
+    PersonIdentityReissuePlan, PersonServiceRelationshipReissueDecision,
+    PersonServiceRelationshipReissueError, PersonServiceRelationshipReissueInput,
+    PersonServiceRelationshipReissuePlan,
 };
 pub use person::{
     PERSON_HOST_BINDING_SUBJECT_KIND, PERSON_ID_PREFIX, PERSON_IDENTITY_CREDENTIAL_TYPE,

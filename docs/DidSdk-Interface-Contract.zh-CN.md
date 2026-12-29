@@ -733,6 +733,19 @@ profile 标记为必须配置策略。
   保留 `person_id`、`assurance`、`display_name` 与可选 `recovery_authority`，使用新
   host/authority，并把 `expiration_date` 限制为旧剩余有效期与可选 `expiration_date_cap`
   的更早者。
+- `DidSdk::evaluate_person_service_relationship_reissue(&PersonServiceRelationshipReissueInput)`
+  是 Service 侧关系重签验证辅助（`did_sdk::migration::service_reissue`）。它通过
+  `verify_person_service_relationship` 检查旧 relationship 及其 `IssuedVc` anchor，匹配 grant
+  的 person_id/old host 与旧 PersonHostBinding，验证 grant 签名/有效期（recovery 签名用可选旧
+  PersonIdentityCredential 的 `recovery_authority` claim），检查当前 ServiceID 与可选
+  ServiceIdentityBinding，并调用 `verify_person_identity_chain` 验证新
+  PersonIdentityCredential、anchor、Provider 策略与新 PersonHostBinding。返回
+  `PersonServiceRelationshipReissueDecision::Issue(PersonServiceRelationshipReissuePlan {
+  claims, ... })`，或由调用方 replay digest 得到 `AlreadyIssued`。`claims` 默认保留旧
+  ServiceID、Person、relationship、scope、address、request_id/confirmation_hash 与
+  confirmed_at，把 host_id 改为 new Host，可选用 `new_request_id`/`new_confirmation_hash`，
+  并把 `valid_until` 限制为旧剩余有效期与可选 `valid_until_cap` 的更早者。不撤销、签名、签发、
+  调用 Service endpoint 或决定 `needs_user` 策略。
 - Person Backup Service、Provider/Gateway/Service 迁移端点、MigrationWorklist 与 App 编排不在
   did-sdk 内，本修订未实现。
 
