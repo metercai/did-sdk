@@ -5,7 +5,7 @@
 `did-sdk` 0.8.0 · 规范性草案 · 2026-12-29 · **待评审，尚未实现**
 
 本文件是 did-sdk 的身份备份与 Host 迁移的规范性契约。它定义：Person 级加密备份的
-内容与格式、备份口令的边界、chain-owner 备份服务的抽象、`person_id` 保持不变的
+内容与格式、备份口令的边界、独立 Person 备份服务的抽象、`person_id` 保持不变的
 Host 迁移，以及旧 Host 仍有效的 VC / anchor 在新 Host 下的自动重签。
 
 本契约不修改 [DidSdk 接口契约](DidSdk-Interface-Contract.zh-CN.md) 的既有类型和语义；
@@ -24,7 +24,7 @@ Host 迁移，以及旧 Host 仍有效的 VC / anchor 在新 Host 下的自动�
 - 旧 Host 的 did-sdk store 中仍有效的 VC、anchor 和其他历史证据在新 Host 下的
   重签、重新绑定与迁移确认；
 - Person 级加密备份的两个 scope：`identity` 和个人数据全集 `full`；
-- chain-owner 上 Person 加密备份服务的协议边界。
+- 独立 Person 加密备份服务的协议边界。
 
 非范围：
 
@@ -42,6 +42,13 @@ Host 迁移，以及旧 Host 仍有效的 VC / anchor 在新 Host 下的自动�
   HostKey 和 HostID。旧 HostSeed / HostKey 不得作为新 Host 的当前主机密钥。
 - **Person authority**：Person 的 authority key。迁入时新 Host 必须生成**新的**
   Person authority key；`person_id` 不变。
+- **Person recovery authority**：Person 初始化时生成、专用于恢复/迁移的独立 Ed25519
+  did:key，记作 `recovery_authority`。它必须可备份（不是 Android Keystore 等
+  不可导出硬件密钥），私钥种子只受 recovery passphrase 加密保护；其公钥通过
+  Provider 签发的 `PersonIdentityCredential.credentialSubject.recovery_authority`
+  可选 claim 与 Person 绑定。它只可用于签 `PersonHostMigrationGrant` 和备份服务
+  授权，不得执行普通 Person 操作。旧 Host 丢失时 Provider 按版本化恢复策略验证
+  该 claim 后接受它签的 grant；新 Host 的新凭证必须继续携带该 claim（或按策略轮换）。
 - **迁移快照**：从备份解密出的旧 did-sdk store 数据。它只进入隔离的 recovery context，
   用于确认和签署迁移证据，不得被当作当前 HostRuntime 或新 Host 的凭证。
 - **迁移会话**：由 `migration_id` 标识的一次完整迁移授权、撤销和重签过程。
@@ -63,7 +70,8 @@ Host 迁移，以及旧 Host 仍有效的 VC / anchor 在新 Host 下的自动�
    EmailBindingVC、PersonServiceRelationshipVC 和对应 anchor 在迁移后仅是历史记录，
    不能作为新 Host 的当前凭证通过验证。
 4. **迁移需要 Person 授权。** 只有知道 `person_id` 不能迁移；必须由旧 Person
-   authority、旧 HostKey（按场景）或明确的 recovery authority 签署迁移授权。
+   authority、旧 HostKey（按场景）或 Provider 已在其凭证 claim 中绑定的
+   `recovery_authority` 签署迁移授权。
 5. **证据必须当时有效。** 使用某旧 VC/anchor 作为重签依据时，它必须在迁移当时
    仍 active、未撤销、未过期，并能关联到旧 Host。
 6. **不能借迁移延寿。** 重签 VC 的 `valid_until` 不得超过旧凭证的剩余期限和
@@ -73,15 +81,17 @@ Host 迁移，以及旧 Host 仍有效的 VC / anchor 在新 Host 下的自动�
 
 ## 4. 备份范围：两个级别与一个开关
 
-一份备份是一份整体 AEAD 密文，不分片、不拆密文、不引用另一份备份的明文。
-创建备份时用户显式选择 `BackupScope`：
+`identity` 备份是**一份整体单次 AEAD 密文**，不分块；`full` 备份是**同一份
+envelope 内的分块 AEAD（chunked AEAD）**，不拆成多份备份、不引用另一份备份的
+明文。创建备份时用户显式选择 `BackupScope`：
 
 - `identity`（默认）：第 1 层 + 第 2 层，即 Person 根和完整 did-sdk store；
 - `full`（可选，打开后即为全集）：第 1 层 + 第 2 层 + 第 3 层。
 
 ### 4.1 第 1 层：Person Recovery Root
 
-- `person_id`；Person authority 的 DID 和私钥（或 recovery authority）；
+- `person_id`；Person authority 的 DID 和可导出的 authority key 记录；
+- Person recovery authority 的私钥种子（以 recovery passphrase 加密）；
 - Provider / issuer 引用；
 - 旧 HostID、旧 credential / anchor 引用。
 
@@ -89,8 +99,11 @@ Host 迁移，以及旧 Host 仍有效的 VC / anchor 在新 Host 下的自动�
 
 必须包含该 Person 从初始到现在的全部 store 状态，不区分当前 Host 与历史 Host：
 
-- **KeyVault**：HostSeed、HostKey、Person authority key、Address
-  mail-signing/key-agreement key、DID key 以及全部 key 记录；
+- **KeyVault**：全部可导出的 HostSeed、HostKey、Person authority key、Address
+  mail-signing/key-agreement key、DID key 以及 key 记录；对于Android
+  Keystore/StrongBox 等**不可导出的硬件 key**，只保存 key id、public key、
+  algorithm 等元数据并明确标记 `exportable=false`；缺失私钥不得伪造；
+- **Person recovery authority** 的种子及其绑定材料（见 §2）；
 - **Credential store**：PersonIdentityCredential、EmailBindingVC、
   PersonServiceRelationshipVC、receipt 等；
 - **DID / document store**：DID document、本地 DID 记录、active identity 指针；
@@ -122,12 +135,12 @@ Host 迁移，以及旧 Host 仍有效的 VC / anchor 在新 Host 下的自动�
 ### 5.1 Recovery Passphrase
 
 **Recovery Passphrase 是 Person 专属的恢复口令，不落盘，只在创建备份和迁移/恢复时
-临时输入。** 它与 chain-owner 登录、设备锁屏密码、邮箱授权码无关。
+临时输入。** 它与 chain-owner 登录、备份服务账号、设备锁屏密码、邮箱授权码无关。
 
 - 任何组件都不得把口令或由它派生的密钥写入磁盘、KeyVault、SharedPreferences、
   日志、剪贴板或系统自动填充；不得出现在上传请求、错误信息或崩溃报告。
 - 口令只在当时的内存中使用；派生密钥用后必须 zeroize；不得提供“记住口令”。
-- chain-owner 不得请求、接收或保存口令或派生密钥。
+- Person Backup Service、chain-owner 及任何其他组件不得请求、接收或保存口令或派生密钥。
 - 忘记口令时不能由服务器解密；只能走 Provider 的显式重新核验路径（若其政策允许）。
 
 ### 5.2 加密要求
@@ -149,37 +162,60 @@ revision       = unsigned integer, monotonic per backup_id
 created_at     = RFC 3339 time
 scope          = "identity" | "full"
 kdf            = { alg: "argon2id", salt, m_cost, t_cost, p_cost }
-aead           = { alg, nonce }
-ciphertext     = encrypted canonical payload (base64/binary encoding defined by transport)
+aead           = { alg, mode: "single"|"chunked", nonce | nonce_prefix, chunk_size?, chunk_count? }
+ciphertext     = single ciphertext (identity) or ordered AEAD chunks (full)
 digest         = hash over the header/ciphertext
 owner_signature= signature by current Person authority or recovery authority
 ```
+
+`identity` 只用 single AEAD，一个 nonce、一个密文，不分块。`full` 必须使用
+chunked AEAD：同一 envelope/root key 下按 `chunk_size` 分块，每块独立 AEAD tag；
+每块的 AAD 绑定协议版本、`backup_id`、revision、scope、`chunk_index`、
+`chunk_count`、header digest。服务/客户端必须拒绝缺块、重排、重复、截断，
+不得把 `full` 降为 `identity` 或跳过任何块。分块不等于多份备份，也只有一个
+recovery passphrase。
 
 `ciphertext` 内的 `PersonBackupPayload` 至少含：`person_id`、`scope`、`created_at`、
 `person_authority`、did-sdk store snapshot；`scope=full` 时还含第 3 层数据。
 服务端不得解密、解析或索引里面的 VC 明文。
 
-## 6. chain-owner Person 备份服务
+## 6. Person Backup Service（独立服务）
 
-备份服务只保存不透明密文，不是 chain 状态的一部分，也不改变 anchor 的治理规则。
+Person Backup Service 是**独立部署**的密文存储服务：不属于 chain-owner 服务，
+不进入 chain 状态/hash/snapshot/anchor audit，也不读取或依赖 anchor 记录。它不改变
+anchor 治理规则。它只保存不透明密文和必要的传输元数据。
 
 - `PUT /person-backups/{backup_id}`：上传一个 revision。
-- `GET /person-backups/{backup_id}`：取回 envelope 和 revision 元数据。
+- `GET /person-backups/{backup_id}`：取回 envelope、revision 元数据。
 - `DELETE /person-backups/{backup_id}` 或 `retire`：按用户要求退役（可选保留历史）。
-- 可按 Person 查询 revision 列表；如果返回 `person_id`，应采用最小暴露方式，服务
-  不应要求明文 `person_id` 作为唯一寻址键，可用不透明 handle 或 blinded index。
+- 可按 Person 查询 revision 列表；服务不应要求明文 `person_id` 作为唯一寻址键，
+  可用不透明 handle 或 blinded index。
 - 每个 revision 不可变；新备份必须产生新的 `backup_id` 或更高 revision。
-- 写入/删除必须有当前 Person authority 或 recovery authority 的签名；签名必须绑定
-  `backup_id`、revision、digest 和 scope。服务必须验证签名后才能接受。
-- 服务只能看到密文和必要的传输元数据（长度/时间/版本）；不得记录派生密钥，
-  不得尝试解密。服务端访问风险由加密层承担。
-- 服务必须提供完整性校验；下载方在解密前必须验证 envelope digest 和签名。
+- **首次上传**必须验证 Person authority 对 `backup_id`、revision、scope、digest、
+  `recovery_authority` 公钥的签名，验证通过后把该 Person authority 固定为
+  `owner_authority`。服务没有 Person 账本，不查询 anchor；owner 的信任来自首次
+  签名和之后的记录固定。
+- **后续 revision**必须由同一 `owner_authority` 签，或由首次上传时登记（并已在
+  Provider 签发的 PersonIdentityCredential 中取得 claim）的 `recovery_authority`
+  签；签名必须绑定 `backup_id`、revision、digest、scope 和请求 nonce/time。服务
+  必须校验后才能接受，不能更换 owner。
+- **所有读取/list/删除/retire 都必须认证**，例如由 owner/recovery authority 对
+  请求 nonce/time/backup_id 的签名。**不允许无认证下载**；随机 backup_id 不是
+  认证替代品。
+- 服务只看到密文和必要传输元数据（长度/时间/版本）；不得记录派生密钥，不得尝试
+  解密。服务端访问风险由加密层承担。
+- 必须校验 envelope digest/signature；下载方在解密前也必须校验。
+- 配置默认值（可运维配置）：`max_identity_bytes`、`max_full_bytes`、
+  `max_revisions_per_backup`、`revision_retention` 等；超限拒绝。配置值不是
+  信任根，也不改变加密方案。
 
 ## 7. 迁移授权 `PersonHostMigrationGrant`
 
 迁移由一份一次性 grant 驱动。新 Host 已经完成 Host 初始化（有新 HostKey/HostID、
-新 HostIdentityAnchor、新 Person authority 公钥）后生成 offer；旧 Person authority
-（旧 Host 在线时）或恢复 context 中的旧 Person authority（旧 Host 丢失时）签授权。
+新 HostIdentityAnchor、新 Person authority 公钥）后生成 offer；旧 Host 在线时由
+旧 Person authority 授权。旧 Host 丢失时，用恢复出的 `recovery_authority`（其
+公钥已由 Provider 在仍有效的 PersonIdentityCredential claim 中绑定）授权；旧
+Person authority 的硬件不可导出 key 不得假装可恢复。
 
 规范字段至少包括：
 
@@ -192,13 +228,14 @@ new_host        = { host_id, host_key_binding_hash, person_authority, host_ident
 challenge       = one-time nonce
 issued_at, expires_at
 scope           = allowed migration actions (至少 provider/address/service reissue)
-signatures      = old_person_authority, optional old_host_key, new_host_key
+signatures      = (old_person_authority | recovery_authority), optional old_host_key, new_host_key
 ```
 
 - 签名必须覆盖以上全部字段，并用独立的签名域（domain separation）避免与普通
   请求混淆。
-- grant 由旧 Person authority 授权；如旧 Host 在线，旧 HostKey 的退出确认按
-  Provider 策略可选。新 HostKey 必须签署接受。
+- grant 由旧 Person authority 或 Provider-attested 的 recovery_authority 授权；
+  如旧 Host 在线，旧 HostKey 的退出确认按 Provider 策略可选。新 HostKey 必须
+  签署接受。
 - grant 只授权迁移确认，不自动授权任何 VC。每个 issuer 仍要检查自己的 anchor 记录、
   active 状态和版本化 issuance policy。
 - `migration_id` 对应唯一 `new_host`；过期作废；并发迁移必须互斥。
@@ -220,8 +257,9 @@ signatures      = old_person_authority, optional old_host_key, new_host_key
 1. 新 Host 按 §8.1 第 1 步初始化（仍必须生成新 HostKey 和新 Person authority）。
 2. 用户在新 Host 输入 recovery passphrase，下载 envelope，本地解密得到旧 snapshot，
    放在隔离 recovery context。
-3. 用 snapshot 中的旧 Person authority 签 grant（必要时旧 HostKey 也签）；旧 snapshot
-   不得装载为当前 HostRuntime。
+3. 用 recovery passphrase 解密得到的 `recovery_authority` 种子签 grant（必要时
+   旧 HostKey 也签）；旧 snapshot 不得装载为当前 HostRuntime。硬件 KeyVault 中
+   不可导出的旧 Person authority 不能用于此路径。
 4. 走与 §8.1 第 5 步相同的 MigrationWorklist。Provider 可基于风险要求额外恢复核验/
    冷却/通知；该要求写入其版本化 migration policy。
 5. 无备份且无法证明旧 authority/recovery authority 时，不许仅凭 `person_id`
@@ -253,10 +291,12 @@ Address 重绑 / Service 关系重签`。
 - 向旧 credential 对应的 Provider 提交 `migration_id`、grant、旧 credential/anchor id、
   新旧 host/authority 和新 HKB。
 - Provider 必须验证旧 `IssuedVc` anchor 在迁移时仍 active、旧 Person authority
-  授权有效、新 Host 证明有效。
+  授权有效（或旧 credential 的 `credentialSubject.recovery_authority` 与 grant
+  签名者一致）、新 Host 证明有效。
 - 验证通过后，在同一个 provider transaction 中：撤销本 Provider 给旧 Host 签发的
   全部 PersonIdentityCredential anchor → 为同一 `person_id` 签发绑定
   `new_host_id`、`new_person_authority` 的新凭证 → 创建新 IssuedVc anchor。
+  新凭证必须继续携带同一个 `recovery_authority` claim（或按版本化 policy 轮换）。
 - `valid_until` ≤ min(旧剩余期限, Provider migration policy 上限)。
 - 多个 Provider 的旧凭证必须分别撤销；新 Host 至少取得一张 Service 接受的新凭证。
 - 同一 migration_id 幂等，不能重签给另一个新 Host。
@@ -315,7 +355,7 @@ Address 重绑 / Service 关系重签`。
 ## 11. 安全、失败与生命周期
 
 - 威胁：密文被窃取、口令离线猜测、重放 grant、旧 Host 被重新启用、恶意 issuer
-  重复签发、回滚旧 backup、chain-owner 被攻破。 
+  重复签发、回滚旧 backup、Person Backup Service 被攻破。 
 - 必须：AEAD 完整性、一次性 challenge、expiry、migration_id 幂等、审计记录、
   rate limit、旧 anchor 先撤销、新 Host 证明、与旧 snapshot 的隔离。
 - 备份 revision 不能被覆盖；恢复方要选择正确的 revision 并验证 digest/signature。
@@ -328,13 +368,15 @@ Address 重绑 / Service 关系重签`。
 
 实现本契约必须验证下列条件：
 
-- [ ] `identity` 与 `full` 均能保存全部 did-sdk store（含旧 Host、KeyVault）；
-- [ ] `full` 严格是 `identity` 的超集，开关/提示存在且 scope 进入密文；
+- [ ] `identity` 与 `full` 均能保存全部可导出的 did-sdk store（含旧 Host、KeyVault），不可导出 key 只存元数据并按 recovery authority 方案处理；
+- [ ] `full` 严格是 `identity` 的超集；identity 单 AEAD、full 分块 AEAD，开关/提示存在且 scope 进入密文；
 - [ ] 口令永不落盘，客户端 KDF/AEAD/zeroize 与 AAD 绑定正确；
-- [ ] 备份服务只存密文，revision 不可变，签名校验有效；
+- [ ] 独立备份服务只存密文，revision 不可变，首次/revision/所有下载均验签，无匿名下载；
 - [ ] 新 Host 不导入旧 HostKey 作为当前 Host；旧 snapshot 只能进入 recovery context；
 - [ ] old anchor 在签发新 credential 前撤销，同一 migration_id 幂等；
 - [ ] Provider / Gateway / Service 的重签分类与 §9 相符；
 - [ ] 旧 host-independent anchor 与 host-bound VC 的行为区分正确；
 - [ ] 没有新的 CredentialKind 被引入；proof/reference 不是 Credential；
-- [ ] 所有 policy 决策记录 policy id/version，并有 fail-closed 测试。
+- [ ] 所有 policy 决策记录 policy id/version，并有 fail-closed 测试；
+- [ ] `recovery_authority` 的 Provider claim、grant 签名和备份授权路径符合 §2/§7/§8；
+- [ ] full 的分块重排/截断/缺块/降级 testing。

@@ -16,7 +16,7 @@ are normative targets; the current code does not yet implement them.
 
 Scope: migration of one `person_id` from an old Host to a new Host (new HostKey/HostID
 and new Person authority key); old Host online and old Host lost cases; encrypted Person
-backup with two scopes; reissue/re-binding of old-Host VCs and anchors; the chain-owner
+backup with two scopes; reissue/re-binding of old-Host VCs and anchors; the independent
 Person backup service boundary.
 
 Non-goals: no client-rebind; never install the old HostKey as the new current Host; no
@@ -37,6 +37,15 @@ encrypted backup includes.
 - **Migration session**: one lifecycle identified by `migration_id`.
 - **Issuer**: the Provider, Service or Gateway/address authority that signs a VC.
   chain-owner governs anchor issuance; it is not a VC issuer.
+- **Person recovery authority**: an independent Ed25519 did:key generated at Person
+  initialization for recovery/migration only, called `recovery_authority`. It MUST be
+  backup-able (not a non-exportable Android Keystore/StrongBox key) and its private seed
+  is protected only by the recovery passphrase. Its public key is bound to the Person via
+  the optional `credentialSubject.recovery_authority` claim in a Provider-issued
+  PersonIdentityCredential. It may sign only `PersonHostMigrationGrant` and backup-service
+  authorization, never ordinary Person operations. For a lost old Host, the Provider
+  verifies this claim under its versioned recovery policy and accepts the grant it signs;
+  the new Host's credential MUST carry this claim too (or rotate it by policy).
 - **Credential taxonomy**: `CredentialKind` has exactly two values, `Anchor` and `Vc`.
   A VC is either W3C VC (`W3cVc`) or non-W3C/native VC (`ProviderVc`). Proofs and
   references (HostExecutionProof, HostRef, anchor IDs, VC hashes) are not credentials
@@ -52,8 +61,8 @@ encrypted backup includes.
 3. Old PersonHostBinding, AddressHostBinding, EmailBindingVC, PersonServiceRelationshipVC
    and their anchors are history only; they MUST NOT pass as current new-Host credentials.
 4. Migration MUST be authorized by the old Person authority, old HostKey (where the
-   scenario requires it), or an explicit recovery authority. Knowing `person_id` alone
-   is never enough.
+   scenario requires it), or a `recovery_authority` that is bound by a Provider-issued
+   credential claim. Knowing `person_id` alone is never enough.
 5. A credential/anchor used as reissue evidence MUST be active, unrevoked, unexpired
    and tied to the old Host at migration time.
 6. Migration MUST NOT extend lifetime: new `valid_until` <= old remaining validity and
@@ -63,23 +72,28 @@ encrypted backup includes.
 
 ## 4. Backup scopes: two levels and one switch
 
-A backup is one whole AEAD ciphertext; it is never split into several ciphertexts or
-references to another backup. The user selects `BackupScope`:
+`identity` is one whole single-AEAD ciphertext, never chunked. `full` uses chunked AEAD
+inside the same envelope; it is never split into multiple backups and never references
+plaintext from another backup. The user selects `BackupScope`:
 
 - `identity` (default): Layer 1 + Layer 2;
 - `full` (opt-in, the complete set): Layer 1 + Layer 2 + Layer 3.
 
 ### 4.1 Layer 1: Person Recovery Root
 
-`person_id`; Person authority DID and private key (or recovery authority); Provider/issuer
+`person_id`; Person authority DID and any exportable authority-key record; the Person
+recovery authority seed (encrypted by the recovery passphrase); Provider/issuer
 references; old HostID and old credential/anchor references.
 
 ### 4.2 Layer 2: complete did-sdk store snapshot (required by both scopes)
 
 The complete store state for the Person, including all historical Hosts:
 
-- **KeyVault**: HostSeed, HostKey, Person authority key, Address mail-signing/key-agreement
-  key, DID keys and records;
+- **KeyVault**: all exportable HostSeed, HostKey, Person authority key, Address
+  mail-signing/key-agreement key, DID keys and records. For non-exportable hardware keys
+  (Android Keystore/StrongBox) save only key id, public key, algorithm and metadata and
+  mark `exportable=false`; never invent missing private keys;
+- the **Person recovery authority** seed and binding material (§2);
 - **Credential store**: PersonIdentityCredential, EmailBindingVC,
   PersonServiceRelationshipVC, receipts;
 - **DID/document store**: DID documents, local DID records, active identity pointers;
@@ -109,13 +123,13 @@ plaintext in any scope.
 
 The Recovery Passphrase is a Person-specific secret. **It MUST NOT be persisted; it is
 entered only for backup creation and migration/recovery.** It is unrelated to
-chain-owner login, the device lock or mailbox credentials.
+chain-owner login, any backup-service account, the device lock or mailbox credentials.
 
 No component may write the passphrase or a derived key to disk, KeyVault,
 SharedPreferences, logs, clipboard or autofill; it MUST NOT appear in requests, errors
 or crash reports. It is used only in memory and the derived key MUST be zeroized
-after use. There is no "remember me". chain-owner MUST NOT request or store the
-passphrase or derived key. If it is lost, only an explicit Provider re-verification
+after use. There is no "remember me". The Person Backup Service, chain-owner and any other component
+MUST NOT request or store the passphrase or derived key. If it is lost, only an explicit Provider re-verification
 policy can recover; no server-side decryption backdoor exists.
 
 ### 5.2 Encryption
@@ -134,20 +148,29 @@ revision = monotonic integer per backup_id
 created_at = RFC 3339
 scope = "identity" | "full"
 kdf = { alg: "argon2id", salt, m_cost, t_cost, p_cost }
-aead = { alg, nonce }
-ciphertext = encrypted canonical payload
+aead = { alg, mode: "single"|"chunked", nonce | nonce_prefix, chunk_size?, chunk_count? }
+ciphertext = single ciphertext (identity) or ordered AEAD chunks (full)
 digest = hash over header/ciphertext
 owner_signature = by current Person authority or recovery authority
 ```
+
+`identity` uses single AEAD with one nonce and one ciphertext and MUST NOT be chunked.
+`full` MUST use chunked AEAD under the same envelope/root key: chunks of `chunk_size`,
+each with its own AEAD tag. Each chunk's AAD binds protocol version, `backup_id`,
+revision, scope, `chunk_index`, `chunk_count` and the header digest. Missing, reordered,
+duplicated or truncated chunks MUST be rejected; `full` MUST NOT downgrade to `identity`
+or skip chunks. Chunking is not multiple backups and there is only one recovery passphrase.
 
 The encrypted `PersonBackupPayload` MUST contain `person_id`, `scope`, `created_at`,
 `person_authority` and the did-sdk store snapshot; for `full` it also contains Layer 3.
 The server MUST NOT decrypt, parse or index VC plaintext.
 
-## 6. chain-owner Person backup service
+## 6. Person Backup Service (independent service)
 
-The service stores opaque ciphertext only. It is not consensus state and does not change
-anchor governance.
+The Person Backup Service is an independently deployed ciphertext-storage service. It is
+not part of the chain-owner service, is not chain state/hash/snapshot/anchor audit, and
+does not read or depend on anchor records. It does not change anchor governance. It
+stores only opaque ciphertext and the necessary transport metadata.
 
 - `PUT /person-backups/{backup_id}` uploads a revision;
 - `GET /person-backups/{backup_id}` returns the envelope and revision metadata;
@@ -155,18 +178,35 @@ anchor governance.
 - revision lists may be queried per Person with an opaque handle or blinded index; the
   service SHOULD NOT require plaintext `person_id` as the only lookup key.
 
-Revisions MUST be immutable. Writes/deletes MUST be signed by the current Person
-authority or recovery authority, bound to backup_id, revision, digest and scope; the
-service verifies the signature. The service sees only ciphertext and minimum transport
-metadata, never derived keys, and MUST NOT log or attempt decryption. Downloads MUST
-verify digest and signature before decryption.
+- **First upload** MUST verify the Person authority signature over `backup_id`,
+  revision, scope, digest and the `recovery_authority` public key; after verification the
+  Person authority is pinned as `owner_authority`. The service has no Person ledger and
+  does not query anchors; owner trust comes from first signature plus record pinning.
+- **Subsequent revisions** MUST be signed by the same `owner_authority`, or by the
+  `recovery_authority` registered on first upload (and carried as a claim in a
+  Provider-issued PersonIdentityCredential). The signature MUST bind `backup_id`,
+  revision, digest, scope and request nonce/time. The service MUST verify it; the owner
+  cannot change.
+- **Every read/list/delete/retire MUST be authenticated**, for example with an
+  owner/recovery-authority signature over request nonce/time/backup_id. **Anonymous
+  downloads are forbidden**; a random backup_id is not authentication.
+- The service sees only ciphertext and minimum transport metadata (length/time/version);
+  it MUST NOT log keys or attempt decryption. Encrypted-layer protections carry the
+  server-side access risk.
+- It MUST verify envelope digest/signature; the downloader MUST also verify before
+  decryption.
+- Operational defaults (configurable): `max_identity_bytes`, `max_full_bytes`,
+  `max_revisions_per_backup`, `revision_retention`, etc.; oversized requests are rejected.
+  Config is not a trust root and does not alter the encryption scheme.
 
 ## 7. `PersonHostMigrationGrant`
 
 After the new Host is initialized (new HostKey/HostID, new HostIdentityAnchor, new
-Person authority public key), it creates an offer. The old Person authority signs a
-one-time grant; with an old-device loss the same key comes from the isolated recovered
-snapshot.
+Person authority public key), it creates an offer. When the old Host is online, the old
+Person authority signs the one-time grant. When it is lost, the recovered
+`recovery_authority` signs (its public key is bound by the Provider in a currently valid
+PersonIdentityCredential claim); non-exportable hardware Person authority keys MUST NOT be
+pretended to be recoverable.
 
 ```text
 profile = "did-ddk.person-host-migration-grant/v1"
@@ -177,11 +217,13 @@ new_host = { host_id, host_key_binding_hash, person_authority, host_identity_anc
 challenge
 issued_at, expires_at
 scope = allowed migration actions (at least provider/address/service reissue)
-signatures = old_person_authority, optional old_host_key, new_host_key
+signatures = (old_person_authority | recovery_authority), optional old_host_key, new_host_key
 ```
 
-Signatures MUST cover all fields with a dedicated signature domain. The grant only
-authorizes migration confirmation; every issuer MUST still check its own anchor records,
+Signatures MUST cover all fields with a dedicated signature domain. The grant is signed
+by the old Person authority or by the Provider-attested recovery_authority; where the old
+Host is online the old HostKey's retirement confirmation is optional per Provider policy.
+The new HostKey MUST sign acceptance. The grant only authorizes migration confirmation; every issuer MUST still check its own anchor records,
 active status and versioned issuance policy. A migration_id maps to one new Host;
 grants expire; concurrent migrations MUST be mutually exclusive. The grant never
 contains the recovery passphrase.
@@ -196,9 +238,11 @@ acceptance and runs the MigrationWorklist (§9).
 
 **Old Host lost:** New Host performs the same initialization. The user enters the
 recovery passphrase, downloads and decrypts the envelope, and puts the old snapshot in
-an isolated recovery context. The snapshot's old Person authority (and old HostKey if
-needed) signs the grant. The same worklist runs. Provider may require additional
-recovery verification/cooldown/notification under its versioned migration policy.
+an isolated recovery context. The `recovery_authority` seed decrypted with the passphrase
+signs the grant (with the old HostKey if needed); an old Person authority in a
+non-exportable hardware vault cannot be used for this path. The same worklist runs.
+Provider may require additional recovery verification/cooldown/notification under its
+versioned migration policy.
 Without a backup and without proof of the old/recovery authority, migration MUST NOT
 rely on `person_id` alone; only an explicit Provider recovery policy applies.
 
@@ -220,9 +264,12 @@ re-binding / Service relationship reissue.
 
 Submit grant, old credential/anchor id, old/new host/authority and new HKB to the old
 credential's Provider. It MUST verify the old IssuedVc anchor was active at migration
-time, the old Person authority's grant and new Host proof. In one transaction it revokes
-all old-Host PersonIdentityCredential anchors issued by this Provider and issues a new
-credential/anchor bound to the same `person_id`, `new_host_id`, `new_person_authority`.
+time, the old Person authority's grant (or that the grant signer equals the old
+credential's `credentialSubject.recovery_authority`) and new Host proof. In one transaction
+it revokes all old-Host PersonIdentityCredential anchors issued by this Provider and
+issues a new credential/anchor bound to the same `person_id`, `new_host_id`,
+`new_person_authority`. The new credential MUST carry the same `recovery_authority` claim
+(or rotate it by versioned policy).
 `valid_until <= min(old remaining lifetime, Provider migration policy cap)`. Multiple
 Providers each revoke their own old credentials; the new Host needs at least one new
 credential accepted by a Service. Idempotent per migration_id; never issued to another
@@ -275,7 +322,7 @@ still follow chain-owner's currently active anchor policy.
 ## 11. Security, failure and lifecycle
 
 Threats include ciphertext theft, offline passphrase guessing, grant replay, old Host
-reactivation, duplicate issuance, old-backup rollback and chain-owner compromise.
+reactivation, duplicate issuance, old-backup rollback and Person Backup Service compromise.
 Requirements: AEAD integrity, one-time challenge, expiry, idempotent migration_id,
 audit records, rate limits, revoke before issue, new-Host proof and snapshot isolation.
 Backup revisions are immutable; recovery verifies digest/signature and chooses the
@@ -286,13 +333,15 @@ retryable; two valid Hosts must never coexist.
 
 ## 12. Conformance checklist
 
-- [ ] Both `identity` and `full` save the full did-sdk store incl. KeyVault and all old Hosts;
-- [ ] `full` is a strict superset, switch is explicit, scope is inside the ciphertext;
+- [ ] Both `identity` and `full` save the exportable did-sdk store incl. KeyVault and all old Hosts; non-exportable keys store metadata only and use the recovery-authority design;
+- [ ] `full` is a strict superset, switch is explicit, scope is inside the ciphertext; identity is single AEAD and full is chunked AEAD;
 - [ ] passphrase is never persisted; KDF/AEAD/AAD/zeroize requirements hold;
-- [ ] backup service stores ciphertext only, revisions immutable, signatures verified;
+- [ ] independent backup service stores ciphertext only; revisions immutable; first/revision/all downloads verify signatures and anonymous downloads are rejected;
 - [ ] new Host never imports old HostKey as current; old snapshot is recovery context only;
 - [ ] old anchors revoked before new credential; migration_id is idempotent;
 - [ ] Provider/Gateway/Service reissue classes match §9;
 - [ ] host-independent anchors and host-bound VCs behave differently;
 - [ ] no new CredentialKind; proofs/references are not credentials;
-- [ ] every policy decision records policy id/version and has fail-closed tests.
+- [ ] every policy decision records policy id/version and has fail-closed tests;
+- [ ] recovery_authority Provider claim, grant signing and backup authorization paths follow §2/§7/§8;
+- [ ] truncated/reordered/missing chunks and full→identity downgrade are tested.
