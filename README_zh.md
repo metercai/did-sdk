@@ -142,3 +142,4 @@ VC 签发与加密存储、选择性披露与 VP 校验。说明见
 
 - [DidSdk Interface Contract](docs/DidSdk-Interface-Contract.md)
 - [Selective Disclosure Interoperability](docs/DidSdk-Interface-Contract.md#selective-disclosure)
+- [身份备份与 Host 迁移契约](docs/DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md)

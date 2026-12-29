@@ -172,3 +172,4 @@ Each release publishes all three languages for the same four targets:
 
 - [DidSdk Interface Contract](docs/DidSdk-Interface-Contract.md)
 - [Selective Disclosure Interoperability](docs/DidSdk-Interface-Contract.md#selective-disclosure)
+- [Identity Backup and Host Migration Contract](docs/DidSdk-Identity-Backup-Host-Migration-Contract.md)

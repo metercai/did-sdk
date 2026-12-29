@@ -2,8 +2,8 @@
 
 **English** · [简体中文](DidSdk-Interface-Contract.zh-CN.md)
 
-`did-sdk` 0.8.0 (v8) · Normative · 2026-12-28 · the single did-sdk interface contract, including
-the Phase 1 Person core amendment.
+`did-sdk` 0.8.0 (v8) · Normative · 2026-12-28 · core did-sdk interface contract, including
+the Phase 1 Person core amendment. See also: [Identity Backup and Host Migration Contract](DidSdk-Identity-Backup-Host-Migration-Contract.md).
 
 `did-sdk` is a client-side trust engine for DID, VC-wallet, selective-disclosure and Anchor
 evidence verification. It is a library, not a server, chain node, network daemon or registry client.
