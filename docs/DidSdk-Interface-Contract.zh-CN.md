@@ -347,7 +347,9 @@ VC 与 VP 方法：`issue_self_asserted_vc`、`issue_selective_vc`、`issue_serv
 `build_vp_selective`、`verify_vc`、`verify_vp`、`sign_issue_authorization` 和
 `sign_delegation_authorization`。VC 存储 key 是 `vc_hash`（64 个小写十六进制）；旧
 `anchor_id` key 查找不存在。存储 disclosures 会验证每个 disclosure 对 `_sd` 的匹配，拒绝重复、
-未匹配或与明文重叠的名称，并把 VC 与 disclosures 放在同一个 `CredentialStore` bundle 中。
+未匹配或与明文重叠的名称，并把 VC 与 disclosures 放在同一个 `CredentialStore` bundle 中。每个
+`issue_*` 入口都在签名前经过 issuer 侧、带版本的 VC 签发策略门（§3.6）；该门独立于且绝不替代
+proof、签名、anchor 或 status 检查。
 
 `issue_service_vc` 使用宿主 `CredentialIssuer` 和可选 `CredentialAnchorProvider`：在调用
 `create_anchor` 之前，通过 `on_vc_issue` 确认（包括 `anchor_intent` 和
@@ -598,6 +600,61 @@ seed 派生的平台 vault 可以让 `derive_x25519` 继续返回 `Unsupported`�
 内置本地加密实现。内置 store 通过统一 `DidStore` owner scope（`StoreScope`）打开。
 `did_sdk::store` 定义 `DocumentStore`、`DocumentKey`、`DocumentKind`、`StoreConfig`、`StoreScope`
 和带 scope 的 `DidStore`；HostState 与 trust-roots 文档是 document-store 条目。
+
+### 3.6 VC 签发策略门（issuer 侧）
+
+did-sdk 提供通用、带版本的 **VC 签发策略**扩展点，归属 VC issuer。它独立于 chain-owner 的
+anchor 签发治理（后者治理 anchor）以及核心签名/proof/anchor 检查；chain-owner 不是全局 VC
+策略权威。默认没有具体策略生效：没有 registry/活动策略时是兼容的 allow，除非 issuer 将某个
+profile 标记为必须配置策略。
+
+`did_sdk::issuance_policy`（crate 根重新导出）：
+
+- `IssuancePolicyRef { policy_id, version }` — 不可变的 `(policy_id, version)` 策略引用。
+- `IssuancePolicyContext { issuer, subject, profile, claims, attributes, requested_valid_until,
+  credential_kind, credential_format, credential_type }`。`profile` 为 W3C
+  `credentialSubject.profile`（缺失时取 credential type），或 native provider profile 精确值。
+  `claims` 为具体凭证 claim 对象；`subject` 取自 `subject_id`、`id`、`person_id`、`service_id`、
+  `host_id`、`delegate`、`address`、`user_id` 中首个存在者；`attributes` 是顶层字符串/数字/布尔
+  claim 字段的扁平 `BTreeMap<String, String>` 视图。已签发的 W3C VC 使用
+  `CredentialKind::Vc` + `CredentialFormat::W3cVc`；native Provider VC 使用
+  `CredentialKind::Vc` + `CredentialFormat::ProviderVc`。
+- `IssuancePolicy` trait：`policy_id()`、`version()`、`evaluate(&IssuancePolicyContext) ->
+  IssuancePolicyDecision`。
+- `IssuancePolicyDecision`：`Allow { max_valid_until: Option<u64> }` 或
+  `Deny { reason: String }`。allow cap 的有效期为 `min(requested_valid_until, max_valid_until)`
+  （请求没有有效期时直接取 cap）；被 cap 的值是最终签名并参与 anchor payload 哈希的值。
+- `IssuancePolicyRegistry`：`register(Arc<dyn IssuancePolicy>)`（`policy_id` 非空、version 为正、
+  拒绝重复）、`activate(profile, IssuancePolicyRef)`、`clear_active`、`require(profile)`、
+  `clear_requirement`、`active`、`evaluate`、`check`（Allow → 可选 cap，Deny → 错误）。活动策略按
+  精确的 `context.profile` 选择。活动引用未注册或定义的 policy id/version 不匹配时失败关闭
+  （`IssuancePolicyError::Unavailable`）；被 `require` 标记但没有活动策略也失败关闭；策略返回
+  `Deny` 是 `IssuancePolicyError::Denied`。策略错误以 `DidSdkError::IssuancePolicy` 暴露（native
+  provider-profile 错误包装同一错误类型）。
+
+接入位置（各路径都在结构校验之后、签名之前调用公共门）：
+
+- `DidSdk::issue_service_vc`（包括 `issue_email_binding_vc`、
+  `issue_person_identity_credential`、`issue_person_service_relationship_vc` 的后端路径）以及
+  `issue_self_asserted_vc` / `issue_selective_vc`：用
+  `DidSdk::set_issuance_policy_registry(Arc<IssuancePolicyRegistry>)` 安装 issuer 侧 registry；
+  `clear_issuance_policy_registry` 回到 legacy 无策略模式。W3C `expirationDate` 在用户确认、
+  anchor intent/payload 哈希与签名之前被 cap。
+- `issue_principal_host_binding`（`HostBindingAuthoritySigner`，也覆盖
+  `issue_person_host_binding` / `issue_person_host_binding_from_claims`）、
+  `issue_service_identity_binding`（`ServiceIdentityBindingAuthoritySigner`）与
+  `issue_authority_delegation`（`AuthorityDelegationAuthoritySigner`）：signer 通过默认 trait 方法
+  `issuance_policy_registry()` 返回可选 registry；默认 `None` 保持 legacy 无策略行为。
+  `ServiceIdentityBinding` 与 `AuthorityDelegation` 的 cap 会在签名前改写 `claims.valid_until`；
+  Principal/Person HostBinding 已有覆盖精确 claims 的 Host acceptance proof，若 cap 会改变
+  `valid_until` 则失败关闭——issuer 应在 Host acceptance 前应用 cap。
+- Provider、Service、Gateway issuer 自行提供进程内 registry：为其精确 profile 注册策略定义
+  （例如 `credential.person-identity/v1`、`credential.email-binding-vc/v1`、
+  `credential.person-service-relationship/v1`、`host.principal-binding/v2`、
+  `credential.service-identity-binding/v2`、`credential.authority-delegation/v2`，或通用
+  service VC 的 credential-type profile），激活所需版本，必要时 `require`，再安装到 issuer 的
+  `DidSdk` 或由 authority signer 返回。该 registry 位于 issuer 侧、进程本地，不意味着
+  chain-owner 全局 VC 注册表。默认无 registry 或无活动 profile 策略时保持全部既有签发行为。
 
 ## 4. 验证、安全不变量与失败关闭规则
 

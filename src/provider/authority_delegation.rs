@@ -298,13 +298,20 @@ pub trait AuthorityDelegationAuthoritySigner: Send + Sync {
         &self,
         signing_input: &[u8],
     ) -> Result<Vec<u8>, DidSdkError>;
+
+    /// Issuer-side VC issuance policy registry. `None` is legacy no-policy.
+    fn issuance_policy_registry(
+        &self,
+    ) -> Option<std::sync::Arc<crate::issuance_policy::IssuancePolicyRegistry>> {
+        None
+    }
 }
 
 /// Assemble and sign an AuthorityDelegation v2 credential.
 pub async fn issue_authority_delegation(
     authority_host: &HostContext,
     authority: &dyn AuthorityDelegationAuthoritySigner,
-    claims: AuthorityDelegationClaims,
+    mut claims: AuthorityDelegationClaims,
 ) -> Result<AuthorityDelegation, ProviderCredentialError> {
     claims.validate()?;
     if claims.issuer_host != authority_host.host_ref() {
@@ -315,6 +322,35 @@ pub async fn issue_authority_delegation(
             "issuer claim does not match authority signer".into(),
         ));
     }
+
+    // Issuer-side versioned VC issuance policy gate, before signing.
+    let policy_requested_valid_until = claims.valid_until.filter(|value| *value != 0);
+    let policy_claims = serde_json::to_value(&claims)
+        .map_err(|error| ProviderCredentialError::Serialization(error.to_string()))?;
+    let policy_context = crate::issuance_policy::IssuancePolicyContext::new(
+        claims.issuer.clone(),
+        AUTHORITY_DELEGATION_PROFILE,
+        AUTHORITY_DELEGATION_PROFILE,
+        policy_claims,
+        policy_requested_valid_until,
+        crate::CredentialKind::Vc,
+        crate::CredentialFormat::ProviderVc,
+    );
+    let policy_registry = authority.issuance_policy_registry();
+    if let Some(max_valid_until) = crate::issuance_policy::evaluate_optional_registry(
+        policy_registry.as_deref(),
+        &policy_context,
+    )? {
+        let effective = crate::issuance_policy::effective_valid_until(
+            policy_requested_valid_until,
+            Some(max_valid_until),
+        );
+        if effective != policy_requested_valid_until {
+            claims.valid_until = effective;
+            claims.validate()?;
+        }
+    }
+
     let input = claims.signing_input()?;
     let issuer_host_proof = authority_host
         .sign_execution(AUTHORITY_DELEGATION_ISSUE_PURPOSE, &input)

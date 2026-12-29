@@ -106,4 +106,7 @@ pub enum DidSdkError {
     /// (revoking) the created anchor also failed.
     #[error("Anchor compensation failed: {0}")]
     AnchorCompensationFailed(String),
+    /// The issuer-side VC issuance policy denied issuance or was unavailable.
+    #[error(transparent)]
+    IssuancePolicy(#[from] crate::issuance_policy::IssuancePolicyError),
 }

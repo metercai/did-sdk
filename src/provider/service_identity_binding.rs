@@ -267,6 +267,13 @@ pub trait ServiceIdentityBindingAuthoritySigner: Send + Sync {
         &self,
         signing_input: &[u8],
     ) -> Result<Vec<u8>, DidSdkError>;
+
+    /// Issuer-side VC issuance policy registry. `None` is legacy no-policy.
+    fn issuance_policy_registry(
+        &self,
+    ) -> Option<std::sync::Arc<crate::issuance_policy::IssuancePolicyRegistry>> {
+        None
+    }
 }
 
 /// Assemble and sign a ServiceIdentityBinding with authority Host evidence.
@@ -277,7 +284,7 @@ pub trait ServiceIdentityBindingAuthoritySigner: Send + Sync {
 pub async fn issue_service_identity_binding(
     authority_host: &HostContext,
     authority: &dyn ServiceIdentityBindingAuthoritySigner,
-    claims: ServiceIdentityBindingClaims,
+    mut claims: ServiceIdentityBindingClaims,
 ) -> Result<ServiceIdentityBinding, ProviderCredentialError> {
     claims.validate()?;
     if claims.issuer_host != authority_host.host_ref() {
@@ -288,6 +295,37 @@ pub async fn issue_service_identity_binding(
             "authority claim does not match authority signer".into(),
         ));
     }
+
+    // Issuer-side versioned VC issuance policy gate: evaluate before any
+    // signing; a denial/unavailable policy fails closed and a cap rewrites
+    // claims.valid_until before the canonical signing input is computed.
+    let policy_requested_valid_until = claims.valid_until.filter(|value| *value != 0);
+    let policy_claims = serde_json::to_value(&claims)
+        .map_err(|error| ProviderCredentialError::Serialization(error.to_string()))?;
+    let policy_context = crate::issuance_policy::IssuancePolicyContext::new(
+        claims.authority.clone(),
+        SERVICE_IDENTITY_BINDING_PROFILE,
+        SERVICE_IDENTITY_BINDING_PROFILE,
+        policy_claims,
+        policy_requested_valid_until,
+        crate::CredentialKind::Vc,
+        crate::CredentialFormat::ProviderVc,
+    );
+    let policy_registry = authority.issuance_policy_registry();
+    if let Some(max_valid_until) = crate::issuance_policy::evaluate_optional_registry(
+        policy_registry.as_deref(),
+        &policy_context,
+    )? {
+        let effective = crate::issuance_policy::effective_valid_until(
+            policy_requested_valid_until,
+            Some(max_valid_until),
+        );
+        if effective != policy_requested_valid_until {
+            claims.valid_until = effective;
+            claims.validate()?;
+        }
+    }
+
     let input = claims.signing_input()?;
     let issuer_host_proof = authority_host
         .sign_execution(SERVICE_IDENTITY_BINDING_ISSUE_PURPOSE, &input)
@@ -561,5 +599,103 @@ mod tests {
             json,
         )
         .unwrap();
+    }
+
+    struct FixedSvcPolicy {
+        decision: crate::issuance_policy::IssuancePolicyDecision,
+    }
+
+    impl crate::issuance_policy::IssuancePolicy for FixedSvcPolicy {
+        fn policy_id(&self) -> &str {
+            "svc-issuance-test"
+        }
+
+        fn version(&self) -> u64 {
+            1
+        }
+
+        fn evaluate(
+            &self,
+            _context: &crate::issuance_policy::IssuancePolicyContext,
+        ) -> crate::issuance_policy::IssuancePolicyDecision {
+            self.decision.clone()
+        }
+    }
+
+    struct PolicySigner {
+        inner: TestSigner,
+        registry: Arc<crate::issuance_policy::IssuancePolicyRegistry>,
+    }
+
+    #[async_trait]
+    impl ServiceIdentityBindingAuthoritySigner for PolicySigner {
+        fn authority(&self) -> &str {
+            self.inner.authority()
+        }
+
+        async fn sign_service_identity_binding_claims(
+            &self,
+            signing_input: &[u8],
+        ) -> Result<Vec<u8>, DidSdkError> {
+            self.inner
+                .sign_service_identity_binding_claims(signing_input)
+                .await
+        }
+
+        fn issuance_policy_registry(
+            &self,
+        ) -> Option<Arc<crate::issuance_policy::IssuancePolicyRegistry>> {
+            Some(self.registry.clone())
+        }
+    }
+
+    fn svc_policy_registry(
+        decision: crate::issuance_policy::IssuancePolicyDecision,
+    ) -> Arc<crate::issuance_policy::IssuancePolicyRegistry> {
+        let mut registry = crate::issuance_policy::IssuancePolicyRegistry::new();
+        registry
+            .register(Arc::new(FixedSvcPolicy { decision }))
+            .unwrap();
+        registry.activate(
+            SERVICE_IDENTITY_BINDING_PROFILE,
+            crate::issuance_policy::IssuancePolicyRef::new("svc-issuance-test", 1),
+        );
+        Arc::new(registry)
+    }
+
+    #[tokio::test]
+    async fn service_identity_binding_policy_caps_valid_until_and_denies() {
+        let (authority_runtime, _authority_dir) = initialize_test_main().await;
+        let authority_host = authority_runtime.context();
+        let signer = TestSigner::new().await;
+        let grant = PolicySigner {
+            inner: signer,
+            registry: svc_policy_registry(
+                crate::issuance_policy::IssuancePolicyDecision::allow_until(1_750_000_000),
+            ),
+        };
+        let wanted = claims(&authority_host, &grant.inner);
+        let binding = issue_service_identity_binding(&authority_host, &grant, wanted)
+            .await
+            .unwrap();
+        assert_eq!(binding.claims.valid_until, Some(1_750_000_000));
+        binding.verify_proofs().unwrap();
+
+        let deny = PolicySigner {
+            inner: TestSigner::new().await,
+            registry: svc_policy_registry(crate::issuance_policy::IssuancePolicyDecision::deny(
+                "not allowed",
+            )),
+        };
+        let denied_claims = claims(&authority_host, &deny.inner);
+        let error = issue_service_identity_binding(&authority_host, &deny, denied_claims)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ProviderCredentialError::IssuancePolicy(
+                crate::issuance_policy::IssuancePolicyError::Denied(_)
+            )
+        ));
     }
 }

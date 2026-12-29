@@ -11,6 +11,7 @@ pub mod config;
 pub mod email_binding_vc;
 pub mod error;
 pub mod host;
+pub mod issuance_policy;
 pub mod keyvault_core;
 pub mod person;
 pub mod profile;
@@ -65,6 +66,10 @@ pub use host::{
     HOST_STATE_DOCUMENT_ID, HOST_STATE_DOCUMENT_KIND, HOST_TRUST_ROOTS_DOCUMENT_ID,
     HOST_TRUST_ROOTS_DOCUMENT_KIND, HOST_TRUST_ROOTS_SCHEMA, TrustRootSource, host_initialized,
     host_trust_roots,
+};
+pub use issuance_policy::{
+    IssuancePolicy, IssuancePolicyContext, IssuancePolicyDecision, IssuancePolicyError,
+    IssuancePolicyRef, IssuancePolicyRegistry, effective_valid_until, evaluate_optional_registry,
 };
 pub use person::{
     PERSON_HOST_BINDING_SUBJECT_KIND, PERSON_ID_PREFIX, PERSON_IDENTITY_CREDENTIAL_TYPE,
@@ -132,6 +137,9 @@ pub struct DidSdk {
     pub(crate) active: StdRwLock<Option<ActiveIdentity>>,
     credential_status_resolver: StdRwLock<Option<Arc<dyn CredentialStatusResolver>>>,
     pub(crate) documents: Option<Arc<dyn DocumentStore>>,
+    /// Optional issuer-side, versioned VC issuance policy registry for this
+    /// DidSdk's W3C issue_* paths. `None` is the legacy no-policy mode.
+    pub(crate) issuance_policy_registry: StdRwLock<Option<Arc<IssuancePolicyRegistry>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -224,7 +232,47 @@ impl DidSdk {
             active: StdRwLock::new(None),
             credential_status_resolver: StdRwLock::new(None),
             documents: None,
+            issuance_policy_registry: StdRwLock::new(None),
         })
+    }
+
+    /// Install the issuer-side VC issuance policy registry for this DidSdk's
+    /// W3C `issue_*` paths. Replace it with another registry by calling again;
+    /// call `clear_issuance_policy_registry` to return to the legacy no-policy
+    /// (allow) mode.
+    pub fn set_issuance_policy_registry(&self, registry: Arc<IssuancePolicyRegistry>) {
+        *self
+            .issuance_policy_registry
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(registry);
+    }
+
+    /// Remove the per-SDK issuance policy registry (legacy no-policy mode).
+    pub fn clear_issuance_policy_registry(&self) {
+        *self
+            .issuance_policy_registry
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    /// Snapshot the installed issuance policy registry, if any.
+    #[must_use]
+    pub fn issuance_policy_registry(&self) -> Option<Arc<IssuancePolicyRegistry>> {
+        self.issuance_policy_registry
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Common gate for every DidSdk W3C issuance path: evaluate the installed
+    /// issuer-side registry and return its optional validity cap. No installed
+    /// registry is the explicit legacy no-policy allow (cap `None`).
+    pub(crate) fn check_issuance_policy(
+        &self,
+        context: &IssuancePolicyContext,
+    ) -> Result<Option<u64>, DidSdkError> {
+        let registry = self.issuance_policy_registry();
+        Ok(evaluate_optional_registry(registry.as_deref(), context)?)
     }
 
     /// Build a `DidSdk` over a unified store scope (keys, credentials, documents).
@@ -634,13 +682,42 @@ impl DidSdk {
             .as_ref()
             .ok_or_else(|| DidSdkError::Unsupported("no local signer".into()))?;
         let namespace = KeyNamespace::ClientDid;
-        let original_claims = claims.clone();
+        let mut original_claims = claims.clone();
         let (claims, disclosures) = if disclosable.is_empty() {
             (claims, Vec::new())
         } else {
             sd::split_selective_claims(claims, disclosable)?
         };
         let mut vc = vc::build_vc(&active.did, claims, None)?;
+        let policy_credential_type = vc
+            .types
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "SelfAssertedCredential".into());
+        let policy_profile = vc
+            .credential_subject
+            .get("profile")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(policy_credential_type.as_str())
+            .to_string();
+        let policy_context = IssuancePolicyContext::new(
+            &active.did,
+            policy_profile,
+            &policy_credential_type,
+            vc.credential_subject.clone(),
+            None,
+            CredentialKind::Vc,
+            CredentialFormat::W3cVc,
+        );
+        if let Some(max_valid_until) = self.check_issuance_policy(&policy_context)? {
+            vc.expiration_date = Some(vc::rfc3339_utc(max_valid_until));
+            if let Some(object) = original_claims.as_object_mut() {
+                object.insert(
+                    "expirationDate".into(),
+                    serde_json::Value::String(vc::rfc3339_utc(max_valid_until)),
+                );
+            }
+        }
         self.core
             .confirm_vc_issue(&VcIssueRequest {
                 issuer: &active.did,
@@ -1427,7 +1504,7 @@ impl DidSdk {
             crate::vc::parse_rfc3339_nanos(expiration)?;
         }
 
-        let original_claims = serde_json::json!({
+        let mut original_claims = serde_json::json!({
             "type": &request.credential_type,
             "credentialSubject": &request.credential_subject,
             "credentialStatus": &request.credential_status,
@@ -1460,6 +1537,46 @@ impl DidSdk {
             None,
             false,
         )?;
+
+        // Issuer-side, versioned VC issuance policy gate. It runs after the
+        // structural credential build and before user confirmation, anchor
+        // creation, signing-input computation or any signing. Deny/unavailable
+        // fails closed; an `Allow { max_valid_until }` caps expirationDate
+        // before it is covered by the anchor payload hash and issuer signature.
+        let policy_requested_valid_until = request
+            .expiration_date
+            .as_deref()
+            .map(crate::issuance_policy::requested_valid_until_from_rfc3339)
+            .transpose()?;
+        let policy_profile = request
+            .credential_subject
+            .get("profile")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(request.credential_type.as_str())
+            .to_string();
+        let policy_context = IssuancePolicyContext::new(
+            issuer_did,
+            policy_profile,
+            &request.credential_type,
+            credential.credential_subject.clone(),
+            policy_requested_valid_until,
+            CredentialKind::Vc,
+            CredentialFormat::W3cVc,
+        );
+        if let Some(max_valid_until) = self.check_issuance_policy(&policy_context)? {
+            let effective = crate::issuance_policy::effective_valid_until(
+                policy_requested_valid_until,
+                Some(max_valid_until),
+            );
+            if effective != policy_requested_valid_until {
+                credential.expiration_date = effective.map(crate::vc::rfc3339_utc);
+                original_claims["expirationDate"] = credential
+                    .expiration_date
+                    .as_ref()
+                    .map(|value| serde_json::Value::String(value.clone()))
+                    .unwrap_or(serde_json::Value::Null);
+            }
+        }
 
         let anchor_context = match anchor.as_ref() {
             Some(provider) => {

@@ -190,6 +190,9 @@ pub enum ProviderCredentialError {
     /// Host or authority signing failed.
     #[error("Provider credential signing failed: {0}")]
     SigningFailed(String),
+    /// The issuer-side VC issuance policy denied the credential or was unavailable.
+    #[error(transparent)]
+    IssuancePolicy(#[from] crate::issuance_policy::IssuancePolicyError),
 }
 
 /// Canonical bytes signed by both the authority proof and the issuer Host proof.

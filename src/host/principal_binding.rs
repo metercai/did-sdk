@@ -156,6 +156,9 @@ pub enum HostBindingError {
     /// Host execution proof or authority signing failed.
     #[error("HostBinding signing failed: {0}")]
     SigningFailed(String),
+    /// The issuer-side VC issuance policy denied the binding or was unavailable.
+    #[error(transparent)]
+    IssuancePolicy(#[from] crate::issuance_policy::IssuancePolicyError),
 }
 
 impl HostBindingClaims {
@@ -393,6 +396,15 @@ pub trait HostBindingAuthoritySigner: Send + Sync {
 
     /// Sign the canonical HostBinding claims input (`PrincipalHostBinding::signing_input`).
     async fn sign_host_binding_claims(&self, claims_input: &[u8]) -> Result<Vec<u8>, DidSdkError>;
+
+    /// Issuer-side VC issuance policy registry for this authority. `None` is
+    /// the legacy no-policy mode; an installed registry is evaluated before
+    /// signing (deny/unavailable fail closed).
+    fn issuance_policy_registry(
+        &self,
+    ) -> Option<std::sync::Arc<crate::issuance_policy::IssuancePolicyRegistry>> {
+        None
+    }
 }
 
 fn validate_initial_pin(initial_hash: &str, reference_hash: &str) -> Result<(), HostBindingError> {
@@ -474,6 +486,44 @@ pub async fn issue_principal_host_binding(
         &claims.initial_host_key_binding_hash,
         &host_acceptance.host_key_binding_hash,
     )?;
+
+    // Issuer-side, versioned VC issuance policy gate. The Host acceptance
+    // proof signs the exact claim set, so a policy validity cap that would
+    // change claims.valid_until cannot be applied silently after acceptance:
+    // fail closed; the issuer must apply the cap before asking the Host to
+    // accept the claims.
+    let policy_requested_valid_until = claims.valid_until.filter(|value| *value != 0);
+    let policy_claims =
+        serde_json::to_value(&claims).map_err(|error| HostBindingError::InvalidField {
+            field: "claims",
+            reason: error.to_string(),
+        })?;
+    let policy_context = crate::issuance_policy::IssuancePolicyContext::new(
+        claims.issuer.clone(),
+        HOST_PRINCIPAL_BINDING_PROFILE,
+        HOST_PRINCIPAL_BINDING_PROFILE,
+        policy_claims,
+        policy_requested_valid_until,
+        crate::CredentialKind::Vc,
+        crate::CredentialFormat::ProviderVc,
+    );
+    let policy_registry = authority.issuance_policy_registry();
+    if let Some(max_valid_until) = crate::issuance_policy::evaluate_optional_registry(
+        policy_registry.as_deref(),
+        &policy_context,
+    )? {
+        let effective = crate::issuance_policy::effective_valid_until(
+            policy_requested_valid_until,
+            Some(max_valid_until),
+        );
+        if effective != policy_requested_valid_until {
+            return Err(HostBindingError::IssuancePolicy(
+                crate::issuance_policy::IssuancePolicyError::Denied(format!(
+                    "issuance policy caps valid_until at {max_valid_until}; apply the cap before Host acceptance"
+                )),
+            ));
+        }
+    }
 
     let issuer_host_proof = authority_host
         .sign_execution(HOST_BINDING_ISSUE_PURPOSE, &input)

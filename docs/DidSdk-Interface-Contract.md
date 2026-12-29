@@ -382,7 +382,9 @@ VC and VP methods: `issue_self_asserted_vc`, `issue_selective_vc`, `issue_servic
 `sign_delegation_authorization`. VC store keys are `vc_hash` (64 lowercase hex); the old
 `anchor_id`-keyed lookup does not exist. Storing disclosures validates every disclosure against
 `_sd`, rejects duplicates, unmatched or plaintext-overlapping names, and keeps the VC and
-disclosures in one `CredentialStore` bundle.
+disclosures in one `CredentialStore` bundle. Every `issue_*` entry point runs the issuer-side,
+versioned VC issuance policy gate before signing (§3.6); the gate is separate from and never
+replaces proof, signature, anchor or status checks.
 
 `issue_service_vc` uses a host `CredentialIssuer` and optional `CredentialAnchorProvider`:
 it confirms the request through `on_vc_issue` (including `anchor_intent` and
@@ -653,6 +655,67 @@ implementation. The bundled stores are opened through the unified `DidStore` own
 `did_sdk::store` defines `DocumentStore`, `DocumentKey`, `DocumentKind`, `StoreConfig`, `StoreScope`
 and the scope-scoped `DidStore`; HostState and the trust-roots document are document-store
 entries.
+
+### 3.6 VC issuance policy gate (issuer-side)
+
+did-sdk has a generic, versioned **VC issuance policy** extension point owned by the VC issuer.
+It is separate from chain-owner anchor issuance governance (which governs anchors) and from core
+signature/proof/anchor checks; chain-owner is not a global VC policy authority. No concrete policy
+is active by default: a missing registry/active policy is the legacy allow unless the issuer marks
+the profile as requiring a policy.
+
+`did_sdk::issuance_policy` (re-exported at the crate root):
+
+- `IssuancePolicyRef { policy_id, version }` — immutable `(policy_id, version)` policy reference.
+- `IssuancePolicyContext { issuer, subject, profile, claims, attributes, requested_valid_until,
+  credential_kind, credential_format, credential_type }`. `profile` is the W3C
+  `credentialSubject.profile` (fallback: credential type), or the exact native provider profile.
+  `claims` is the credential-specific claim object; `subject` is derived from the first present
+  of `subject_id`, `id`, `person_id`, `service_id`, `host_id`, `delegate`, `address`, `user_id`;
+  `attributes` is a flat `BTreeMap<String, String>` view of top-level string/number/bool claim
+  fields. Issued W3C VCs use `CredentialKind::Vc` and `CredentialFormat::W3cVc`; native Provider
+  VCs use `CredentialKind::Vc` and `CredentialFormat::ProviderVc`.
+- `IssuancePolicy` trait: `policy_id()`, `version()`, and
+  `evaluate(&IssuancePolicyContext) -> IssuancePolicyDecision`.
+- `IssuancePolicyDecision`: `Allow { max_valid_until: Option<u64> }` or
+  `Deny { reason: String }`. An allow cap produces effective expiry
+  `min(requested_valid_until, max_valid_until)` (or the cap when the request has no expiry); the
+  capped value is what gets signed and included in anchor payload hashing.
+- `IssuancePolicyRegistry`: `register(Arc<dyn IssuancePolicy>)` (`policy_id` non-empty, positive
+  version, duplicates rejected), `activate(profile, IssuancePolicyRef)`, `clear_active`,
+  `require(profile)`, `clear_requirement`, `active`, `evaluate`, and `check` (Allow → optional cap,
+  Deny → error). Active selection is per exact `context.profile`. An active reference whose
+  definition is unregistered or whose policy id/version does not match fails closed
+  (`IssuancePolicyError::Unavailable`); a `require`-marked profile with no active policy also
+  fails closed; a policy `Deny` is `IssuancePolicyError::Denied`. Policy errors surface as
+  `DidSdkError::IssuancePolicy` (native provider-profile errors wrap the same error type).
+
+Wiring (all call the common gate after structural validation and before signing):
+
+- `DidSdk::issue_service_vc` (which also backs `issue_email_binding_vc`,
+  `issue_person_identity_credential` and `issue_person_service_relationship_vc`) and
+  `issue_self_asserted_vc` / `issue_selective_vc`: install the issuer-side registry with
+  `DidSdk::set_issuance_policy_registry(Arc<IssuancePolicyRegistry>)`; inspect or
+  `clear_issuance_policy_registry` to return to legacy no-policy. The W3C `expirationDate` is
+  capped **before** user confirmation, anchor-intent/payload hashing and signing.
+- `issue_principal_host_binding` (also `issue_person_host_binding` and
+  `issue_person_host_binding_from_claims` via `HostBindingAuthoritySigner`),
+  `issue_service_identity_binding` (`ServiceIdentityBindingAuthoritySigner`) and
+  `issue_authority_delegation` (`AuthorityDelegationAuthoritySigner`): a signer returns an
+  optional registry from the default trait method `issuance_policy_registry()`. Its default
+  `None` preserves legacy no-policy behavior. `ServiceIdentityBinding` and `AuthorityDelegation`
+  validity caps rewrite `claims.valid_until` before signing; Principal/Person HostBindings already
+  have a Host acceptance proof over the exact claims, so a cap that would change `valid_until`
+  fails closed — the issuer must apply the cap before Host acceptance.
+- Provider, Service and Gateway issuers supply their own in-process registry: register policy
+  definitions for their exact profiles (for example `credential.person-identity/v1`,
+  `credential.email-binding-vc/v1`, `credential.person-service-relationship/v1`,
+  `host.principal-binding/v2`, `credential.service-identity-binding/v2`,
+  `credential.authority-delegation/v2`, or their credential-type profile for generic service VCs),
+  activate the desired version, mark `require` where mandatory, and install it on their issuer
+  `DidSdk` / return it from their authority signer. It is issuer-side and process-local; no
+  chain-owner global VC registry is implied. Defaults (no registry or no active policy for a
+  profile) preserve all previous issuance behavior.
 
 ## 4. Verification, security invariants and fail-closed rules
 
