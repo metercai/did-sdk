@@ -92,7 +92,7 @@ All old-Host VCs and anchor evidence are encrypted because they are the basis fo
 migration confirmation, revocation and audit. Including them does not make them current
 new-Host credentials (§3).
 
-### 4.3 Layer 3: other local app data (only with `full`)
+### 4.3 Layer 3: Person's “other private data” (only with `full`)
 
 Mail bodies/attachments/drafts/cache; mail passwords/authorization codes; other service
 tokens and account credentials; unrelated local files; original identity photos/scans;
