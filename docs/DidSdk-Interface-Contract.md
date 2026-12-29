@@ -286,7 +286,12 @@ must have top-level `anchor_id` on the existing `IssuedVc` anchor with the exist
 `DidSdk::issue_person_identity_credential` requires a host-supplied `CredentialAnchorProvider`
 and uses the standard `issue_service_vc(..., anchor: Some(...))` confirmation/anchor/sign
 sequence. The typed wrapper preserves extra subject claims. Multiple credentials for the same
-Person/Host may coexist and are verified independently.
+Person/Host may coexist and are verified independently. For the backup/migration extension, an
+optional Provider-signed `credentialSubject.recovery_authority` (an Ed25519 did:key, distinct
+from the Person authority) binds a backup-able recovery authority used only for
+`PersonHostMigrationGrant` and by the independent Person Backup Service. Missing claim = that
+credential cannot use the lost-device recovery path; the offline old-Host path is unaffected.
+See [identity backup and Host migration](DidSdk-Identity-Backup-Host-Migration-Contract.md).
 
 `PersonIdentityProvider` is the App-side Provider interface supplying metadata only
 (`provider_id`, `issuer_did`, `assurance`). The concrete Provider (including the Phase 1 Simple

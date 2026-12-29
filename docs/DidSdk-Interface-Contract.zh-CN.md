@@ -263,7 +263,11 @@ JSON。
 必须有顶层 `anchor_id`，指向既有 `IssuedVc` anchor 并使用既有 `anchor_payload_hash` 绑定；不新增
 AnchorType 或 AnchorSubject。`DidSdk::issue_person_identity_credential` 要求宿主提供
 `CredentialAnchorProvider`，走标准 `issue_service_vc(..., anchor: Some(...))` 确认/anchor/签名
-顺序。typed wrapper 保留额外 subject claims。同一 Person/Host 可有多张凭证，各自独立验证。
+顺序。typed wrapper 保留额外 subject claims。同一 Person/Host 可有多张凭证，各自独立验证。为
+备份/迁移扩展，`credentialSubject` 可包含 Provider 签发的可选 `recovery_authority`（与 Person
+authority 不同的 Ed25519 did:key），它绑定可备份的 recovery authority，只能用于
+`PersonHostMigrationGrant` 和独立 Person Backup Service 的授权。缺少该 claim 的凭证不能走
+旧机丢失恢复路径，但不影响旧机在线路径。详见[身份备份与 Host 迁移契约](DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md)。
 
 `PersonIdentityProvider` 是 App 侧 Provider 接口，只提供元数据（`provider_id`、`issuer_did`、
 `assurance`）。具体 Provider（包括 `assurance = "phase1-simple"` 的第一阶段 Simple Provider）
