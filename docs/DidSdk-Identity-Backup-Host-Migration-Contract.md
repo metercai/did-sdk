@@ -153,10 +153,54 @@ created_at = RFC 3339
 scope = "identity" | "full"
 kdf = { alg: "argon2id", salt, m_cost, t_cost, p_cost }
 aead = { alg, mode: "single"|"chunked", nonce | nonce_prefix, chunk_size?, chunk_count? }
-ciphertext = single ciphertext (identity) or ordered AEAD chunks (full)
-digest = hash over header/ciphertext
-owner_signature = by current Person authority or recovery authority
+ciphertext = canonical base64url single AEAD ciphertext (identity; null/absent for full)
+chunks = ordered [{ index, ciphertext }] AEAD chunks (full; [] for identity)
+digest = "blake2b:" + lowercase hex BLAKE2b-256(canonical digest input)
+owner_authority = optional Ed25519 did:key that produced owner_signature
+recovery_authority = optional Ed25519 did:key, distinct from owner_authority
+owner_signature = optional 64-byte Ed25519 signature (lowercase hex) over owner_signing_input
 ```
+
+**Digest algorithm.** `canonical_json` is compact JSON with object keys sorted by Unicode code
+point and no insignificant whitespace (array order is preserved). `header_digest` is
+`blake2b:` + lowercase hex of BLAKE2b-256 over `canonical_json(header)` where `header` has
+exactly `profile`, `backup_id`, `revision` (number), `created_at`, `scope` (`identity` or
+`full`), `kdf` and `aead`; optional absent AEAD members are omitted. `digest` is `blake2b:` +
+lowercase hex of BLAKE2b-256 over the canonical JSON of
+`{ "header_digest": <header_digest string>, "ciphertext": <string or null>, "chunks": [ { "index": <u32>, "ciphertext": <string> }, ... ] }`.
+Both `ciphertext` and `chunks` are always present in this digest input (`chunks` is `[]` for
+identity and `ciphertext` is `null` for full). `recovery_authority` is optional in JSON;
+envelopes missing it remain valid and its signing-input line is `-`.
+
+**Owner signing input.** The exact UTF-8 bytes (keeping the domain line's existing trailing LF):
+
+```text
+PersonBackupEnvelope-v1-owner
+{profile}
+{backup_id}
+{revision}
+{scope}
+{digest}
+{owner_authority}
+{recovery_authority | -}
+```
+
+Each line, including the final one, ends with LF. `owner_authority` and a present
+`recovery_authority` are Ed25519 did:key values and MUST differ. The final line is `-` when
+`recovery_authority` is absent. `owner_signature` is an Ed25519 signature over these exact
+bytes by `owner_authority` (or the registered recovery authority) encoded as 64 lowercase hex
+characters. The digest, KDF/AEAD parameters, nonces/chunk data and owner/recovery authorities
+are therefore all bound without decrypting the payload; the independent service verifies
+digest and signature before any decryption. `owner_authority` and `owner_signature` are set
+together or both absent.
+
+`owner_signature` may be made by either `owner_authority` or the envelope's distinct
+`recovery_authority`. For a recovery-signed revision, `owner_authority` remains the pinned Person
+authority (it is NOT replaced by the recovery signer) and both keys verify the same
+`owner_signing_input(owner_authority)` bytes above. did-sdk's `verify_owner_signature()` is
+owner-only; `verify_owner_signature_with(authority)`,
+`verify_recovery_authority_signature()` and `verify_owner_or_recovery_signature()` verify the
+recovery-capable cases, and `open` accepts either signature.
 
 `identity` uses single AEAD with one nonce and one ciphertext and MUST NOT be chunked.
 `full` MUST use chunked AEAD under the same envelope/root key: chunks of `chunk_size`,
@@ -369,8 +413,10 @@ Implemented in this revision:
 
 Concrete wire notes: `identity` uses `ciphertext` with one XChaCha20-Poly1305 AEAD; `full`
 uses ordered `chunks` entries `{index, ciphertext}` with `nonce_prefix`, `chunk_size` and
-`chunk_count`. `owner_authority` (Ed25519 did:key) and `owner_signature` (lowercase hex) are
-optional metadata; `open` verifies a present signature. `BackupKeyVault` is separate from
+`chunk_count`. `owner_authority` (Ed25519 did:key), optional `recovery_authority` (Ed25519
+did:key, distinct from owner_authority) and `owner_signature` (lowercase hex) are optional
+metadata; the owner signing input ends with the `recovery_authority`-or-`-` line; `open`
+verifies a present signature. `BackupKeyVault` is separate from
 `KeyVault`; its default import is `Unsupported`. `DocumentStore::list_all` is an opt-in
 default-`Unsupported` extension implemented by `FileDocumentStore` for exporting all documents.
 

@@ -14,8 +14,9 @@ use did_sdk::backup::{
     PersonBackupPayloadV1, RecoveryContext, RecoveryPassphrase,
 };
 use did_sdk::host::host_id_from_key_seed;
+use did_sdk::keyvault_core::crypto::blake2::blake2b256;
 use did_sdk::keyvault_core::crypto::ed25519::sign_with_seed;
-use did_sdk::keyvault_core::sd::{base64url_decode, base64url_encode};
+use did_sdk::keyvault_core::sd::{base64url_decode, base64url_encode, canonical_json};
 use did_sdk::keyvault_core::{KeyNamespace, KeyVault, KeyVaultError, MemoryKeystore, PublicKey};
 use did_sdk::{
     AutoConfirmHandler, DidSdkConfig, MigrationGrantAction, MigrationGrantError,
@@ -75,6 +76,30 @@ fn identity_envelope_roundtrip_tamper_and_owner_signature() {
     assert!(envelope.chunks.is_empty());
     assert!(envelope.ciphertext.is_some());
     assert_eq!(envelope.open(&passphrase).unwrap(), plaintext);
+    let header_value = json!({
+        "profile": &envelope.profile,
+        "backup_id": &envelope.backup_id,
+        "revision": envelope.revision,
+        "created_at": &envelope.created_at,
+        "scope": &envelope.scope,
+        "kdf": &envelope.kdf,
+        "aead": &envelope.aead,
+    });
+    let expected_header_digest = format!(
+        "blake2b:{}",
+        hex::encode(blake2b256(canonical_json(&header_value).as_bytes()))
+    );
+    assert_eq!(envelope.header_digest().unwrap(), expected_header_digest);
+    let digest_value = json!({
+        "header_digest": expected_header_digest,
+        "ciphertext": &envelope.ciphertext,
+        "chunks": &envelope.chunks,
+    });
+    let expected_digest = format!(
+        "blake2b:{}",
+        hex::encode(blake2b256(canonical_json(&digest_value).as_bytes()))
+    );
+    assert_eq!(envelope.digest, expected_digest);
 
     let wrong = RecoveryPassphrase::new("wrong but long enough passphrase").unwrap();
     assert!(matches!(
@@ -86,6 +111,14 @@ fn identity_envelope_roundtrip_tamper_and_owner_signature() {
     let decoded: PersonBackupEnvelope = serde_json::from_slice(&wire).unwrap();
     assert_eq!(decoded, envelope);
     assert_eq!(decoded.open(&passphrase).unwrap(), plaintext);
+    let mut legacy_wire: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+    legacy_wire
+        .as_object_mut()
+        .unwrap()
+        .remove("recovery_authority");
+    let legacy: PersonBackupEnvelope = serde_json::from_value(legacy_wire).unwrap();
+    assert!(legacy.recovery_authority.is_none());
+    assert_eq!(legacy.open(&passphrase).unwrap(), plaintext);
 
     let mut tampered_ciphertext = envelope.clone();
     let mut ciphertext = tampered_ciphertext.ciphertext.take().unwrap().into_bytes();
@@ -139,11 +172,95 @@ fn identity_envelope_roundtrip_tamper_and_owner_signature() {
     let seed = [0x71; 32];
     let authority = host_id_from_key_seed(&seed);
     let signing_input = envelope.owner_signing_input(&authority).unwrap();
+    assert_eq!(
+        signing_input,
+        format!(
+            "PersonBackupEnvelope-v1-owner\n{}\n{}\n{}\n{}\n{}\n{}\n-\n",
+            envelope.profile,
+            envelope.backup_id,
+            envelope.revision,
+            envelope.scope.as_str(),
+            envelope.digest,
+            authority
+        )
+        .into_bytes()
+    );
     let signature = sign_with_seed(&seed, &signing_input);
     let mut signed = envelope.clone();
     signed.set_owner_signature(&authority, &signature).unwrap();
     signed.verify_owner_signature().unwrap();
     assert_eq!(signed.open(&passphrase).unwrap(), plaintext);
+
+    let recovery_seed = [0x72; 32];
+    let recovery_authority = host_id_from_key_seed(&recovery_seed);
+    let mut with_recovery = envelope.clone();
+    with_recovery.recovery_authority = Some(recovery_authority.clone());
+    let recovery_input = with_recovery.owner_signing_input(&authority).unwrap();
+    assert_eq!(
+        recovery_input,
+        format!(
+            "PersonBackupEnvelope-v1-owner\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            with_recovery.profile,
+            with_recovery.backup_id,
+            with_recovery.revision,
+            with_recovery.scope.as_str(),
+            with_recovery.digest,
+            authority,
+            recovery_authority
+        )
+        .into_bytes()
+    );
+    let recovery_signature = sign_with_seed(&seed, &recovery_input);
+    with_recovery
+        .set_owner_signature(&authority, &recovery_signature)
+        .unwrap();
+    with_recovery.verify_owner_signature().unwrap();
+    assert_eq!(with_recovery.open(&passphrase).unwrap(), plaintext);
+    let recovery_signed_input = with_recovery.owner_signing_input(&authority).unwrap();
+    let recovery_signed_signature = sign_with_seed(&recovery_seed, &recovery_signed_input);
+    let mut recovery_signed = with_recovery.clone();
+    recovery_signed
+        .set_owner_signature(&authority, &recovery_signed_signature)
+        .unwrap();
+    assert_eq!(
+        recovery_signed.owner_authority.as_deref(),
+        Some(authority.as_str())
+    );
+    assert_eq!(
+        recovery_signed.recovery_authority.as_deref(),
+        Some(recovery_authority.as_str())
+    );
+    assert!(recovery_signed.verify_owner_signature().is_err());
+    recovery_signed
+        .verify_owner_signature_with(&recovery_authority)
+        .unwrap();
+    recovery_signed
+        .verify_recovery_authority_signature()
+        .unwrap();
+    recovery_signed
+        .verify_owner_or_recovery_signature()
+        .unwrap();
+    assert_eq!(recovery_signed.open(&passphrase).unwrap(), plaintext);
+    let recovery_wire = serde_json::to_value(&with_recovery).unwrap();
+    assert_eq!(recovery_wire["recovery_authority"], recovery_authority);
+    let decoded_recovery: PersonBackupEnvelope = serde_json::from_value(recovery_wire).unwrap();
+    assert_eq!(decoded_recovery, with_recovery);
+
+    let mut changed_recovery = with_recovery.clone();
+    changed_recovery.recovery_authority = Some(host_id_from_key_seed(&[0x73; 32]));
+    assert!(matches!(
+        changed_recovery.open(&passphrase),
+        Err(BackupError::OwnerSignature(_))
+    ));
+    let mut same_as_owner = with_recovery.clone();
+    same_as_owner.recovery_authority = Some(authority.clone());
+    assert!(matches!(
+        same_as_owner.validate_structure(),
+        Err(BackupError::OwnerSignature(_))
+    ));
+    let mut invalid_recovery = with_recovery.clone();
+    invalid_recovery.recovery_authority = Some("did:web:not-a-did-key".into());
+    assert!(invalid_recovery.validate_structure().is_err());
 
     let mut bad_signature = signed.clone();
     bad_signature.owner_signature = Some("00".repeat(64));
@@ -260,6 +377,10 @@ fn backup_payload_scope_rules_and_full_private_data() {
     payload.recovery_authority = Some(recovery.clone());
     payload.validate().unwrap();
     let envelope = payload.seal("backup-payload", 1, &passphrase).unwrap();
+    assert_eq!(
+        envelope.recovery_authority.as_deref(),
+        Some(recovery.as_str())
+    );
     let opened = envelope.open_payload(&passphrase).unwrap();
     assert_eq!(opened, payload);
 

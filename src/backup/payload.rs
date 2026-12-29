@@ -114,14 +114,21 @@ impl PersonBackupPayloadV1 {
         self.validate()?;
         let bytes = serde_json::to_vec(self)
             .map_err(|error| BackupError::InvalidPayload(error.to_string()))?;
-        PersonBackupEnvelope::seal(
+        let mut envelope = PersonBackupEnvelope::seal(
             self.scope,
             backup_id,
             revision,
             &self.created_at,
             &bytes,
             passphrase,
-        )
+        )?;
+        // The envelope carries the same optional recovery authority so the independent backup
+        // service can verify recovery-authority-signed revisions without decrypting the payload.
+        envelope.recovery_authority = self.recovery_authority.clone();
+        if envelope.recovery_authority.is_some() {
+            envelope.validate_structure()?;
+        }
+        Ok(envelope)
     }
 }
 

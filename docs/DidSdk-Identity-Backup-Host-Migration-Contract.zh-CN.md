@@ -166,10 +166,50 @@ created_at     = RFC 3339 time
 scope          = "identity" | "full"
 kdf            = { alg: "argon2id", salt, m_cost, t_cost, p_cost }
 aead           = { alg, mode: "single"|"chunked", nonce | nonce_prefix, chunk_size?, chunk_count? }
-ciphertext     = single ciphertext (identity) or ordered AEAD chunks (full)
-digest         = hash over the header/ciphertext
-owner_signature= signature by current Person authority or recovery authority
+ciphertext     = canonical base64url single AEAD ciphertext (identity；full 时为 null/缺省)
+chunks         = 有序 [{ index, ciphertext }] AEAD chunks（full；identity 时为 []）
+digest         = "blake2b:" + 小写 hex(BLAKE2b-256(canonical digest input))
+owner_authority = 可选 Ed25519 did:key，产生 owner_signature 的 authority
+recovery_authority = 可选 Ed25519 did:key，必须不同于 owner_authority
+owner_signature = 可选 64 字节 Ed25519 签名（小写 hex），覆盖 owner_signing_input
 ```
+
+**摘要算法。** `canonical_json` 是对象 key 按 Unicode 码点排序、无多余空白的紧凑 JSON
+（数组顺序保持不变）。`header_digest` = `blake2b:` + 小写 hex(BLAKE2b-256(
+`canonical_json(header)`))，其中 `header` 恰有 `profile`、`backup_id`、`revision`（数字）、
+`created_at`、`scope`（`identity`/`full`）、`kdf`、`aead`；可选的缺省 AEAD 成员不出现。
+`digest` = `blake2b:` + 小写 hex(BLAKE2b-256(`canonical_json` of
+`{ "header_digest": <header_digest string>, "ciphertext": <string or null>, "chunks": [ { "index": <u32>, "ciphertext": <string> }, ... ] }`))。
+此 digest input 中 `ciphertext` 与 `chunks` 始终存在（identity 的 `chunks` 为 `[]`，full 的
+`ciphertext` 为 `null`）。`recovery_authority` 在 JSON 中可选；缺少它的旧 envelope 仍有效，
+其签名输入最后一行为 `-`。
+
+**Owner 签名输入。** 精确 UTF-8 字节（域行现有末尾 LF 保持不变）：
+
+```text
+PersonBackupEnvelope-v1-owner
+{profile}
+{backup_id}
+{revision}
+{scope}
+{digest}
+{owner_authority}
+{recovery_authority | -}
+```
+
+每一行（包括最后一行）都以 LF 结尾。`owner_authority` 与存在时的 `recovery_authority` 都是
+Ed25519 did:key，且必须不同。`recovery_authority` 缺省时最后一行为 `-`。`owner_signature`
+是 `owner_authority`（或已登记的 recovery authority）对上述精确字节的 Ed25519 签名，
+编码为 64 个小写 hex 字符。因此 digest、KDF/AEAD 参数、nonce/分块数据以及 owner/recovery
+authority 都在不解密 payload 的范围内被绑定；独立服务在解密前验证 digest 与签名。
+`owner_authority` 与 `owner_signature` 必须同时存在或同时缺省。
+
+`owner_signature` 可由 `owner_authority` 或 envelope 上与其不同的 `recovery_authority` 产生。
+recovery authority 签名的 revision 中，`owner_authority` 仍是已固定的 Person authority
+（不得替换为 recovery signer），两个 key 都验证上面同一份
+`owner_signing_input(owner_authority)` 字节。did-sdk 的 `verify_owner_signature()` 仅验证
+owner；`verify_owner_signature_with(authority)`、`verify_recovery_authority_signature()` 与
+`verify_owner_or_recovery_signature()` 支持 recovery 情形，`open` 接受任一种签名。
 
 `identity` 只用 single AEAD，一个 nonce、一个密文，不分块。`full` 必须使用
 chunked AEAD：同一 envelope/root key 下按 `chunk_size` 分块，每块独立 AEAD tag；
@@ -402,8 +442,10 @@ Address 重绑 / Service 关系重签`。
 
 具体 wire 注记：`identity` 使用 `ciphertext` 单个 XChaCha20-Poly1305 AEAD；`full` 使用有序
 `chunks`（`{index, ciphertext}`），并含 `nonce_prefix`、`chunk_size`、`chunk_count`。
-`owner_authority`（Ed25519 did:key）与 `owner_signature`（小写 hex）是可选元数据；存在时
-`open` 会验证。`BackupKeyVault` 独立于 `KeyVault`，默认 import 返回 `Unsupported`。
+`owner_authority`（Ed25519 did:key）、可选 `recovery_authority`（Ed25519 did:key，必须不同）
+与 `owner_signature`（小写 hex）是可选元数据；owner 签名输入最后一行为
+`recovery_authority` 或 `-`；存在时 `open` 会验证。`BackupKeyVault` 独立于 `KeyVault`，
+默认 import 返回 `Unsupported`。
 `DocumentStore::list_all` 是默认 `Unsupported` 的 opt-in 扩展，`FileDocumentStore` 已实现，
 用于导出全部文档。
 

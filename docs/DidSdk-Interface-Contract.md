@@ -738,11 +738,19 @@ This revision implements its did-sdk P1/P2 core in `did_sdk::backup` and `did_sd
   `kdf` (`BackupKdfParams`: random 16-byte salt; defaults 65536/3/1; safe lower bounds are
   enforced on open), XChaCha20-Poly1305 `aead` (`BackupAeadParams`: single nonce or
   nonce_prefix/chunk_size/chunk_count), `ciphertext` (identity) or ordered `chunks` (full),
-  a `blake2b:` digest and optional `owner_authority`/`owner_signature`.
+  a `blake2b:` digest and optional `owner_authority`/`recovery_authority`/`owner_signature`.
+  `owner_authority` and a present `recovery_authority` are Ed25519 did:keys and must differ;
+  missing `recovery_authority` is valid for old envelopes. The owner signing input is the
+  `PersonBackupEnvelope-v1-owner\n` domain followed by profile, backup_id, revision, scope,
+  digest, owner_authority and a final `recovery_authority`-or-`-` LF-terminated line; the exact
+  digest and signing-input definitions are in backup contract §5.3.
 - `PersonBackupEnvelope::seal` uses one single AEAD for identity and chunked AEAD for full
   (default 1 MiB chunks). `seal_full_chunked`, `open`, `header_digest`, `verify_digest`,
-  `validate_structure`, `owner_signing_input`, `set_owner_signature` and
-  `verify_owner_signature` are provided. `FullBackupSealer`/`FullBackupOpener` expose ordered
+  `validate_structure`, `owner_signing_input`, `set_owner_signature`,
+  `verify_owner_signature` (owner-only), `verify_owner_signature_with`,
+  `verify_recovery_authority_signature` and `verify_owner_or_recovery_signature` are provided
+  (the last three verify the same owner signing input for a recovery-authority signature).
+  `FullBackupSealer`/`FullBackupOpener` expose ordered
   streaming chunks with chunk_count/chunk_size fixed in the header. Identity must be single
   with one nonce/ciphertext; full must be chunked with exact 0..chunk_count chunk indices.
   AAD binds the envelope profile, header digest, backup_id, revision, scope and

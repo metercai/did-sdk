@@ -32,8 +32,9 @@ pub struct BackupChunk {
 ///
 /// `Identity` scope uses one single AEAD ciphertext and one nonce. `Full` scope uses ordered
 /// chunked AEAD in the same envelope. `digest` covers the header digest plus ciphertext/chunks;
-/// the optional owner signature covers profile, backup id, revision, scope, digest and owner
-/// authority. See the backup/migration contract for the field dictionary.
+/// the optional owner signature covers profile, backup id, revision, scope, digest, owner
+/// authority and the optional `recovery_authority` (`-` when absent). See the backup/migration
+/// contract for the field dictionary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersonBackupEnvelope {
@@ -62,6 +63,12 @@ pub struct PersonBackupEnvelope {
     /// Optional owner/authority Ed25519 did:key that produced `owner_signature`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_authority: Option<String>,
+    /// Optional backup/migration recovery authority Ed25519 did:key.
+    ///
+    /// This is bound by the owner signature (the final signing-input line is this value, or
+    /// `-` when absent). It must differ from `owner_authority` when both are present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_authority: Option<String>,
     /// Optional lowercase hex Ed25519 signature over `owner_signing_input`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_signature: Option<String>,
@@ -102,6 +109,7 @@ impl PersonBackupEnvelope {
                     chunks: Vec::new(),
                     digest: String::new(),
                     owner_authority: None,
+                    recovery_authority: None,
                     owner_signature: None,
                 };
                 let header_digest = envelope.header_digest()?;
@@ -179,7 +187,7 @@ impl PersonBackupEnvelope {
         self.validate_structure()?;
         self.verify_digest()?;
         if self.owner_signature.is_some() {
-            self.verify_owner_signature()?;
+            self.verify_owner_or_recovery_signature()?;
         }
         match self.scope {
             BackupScope::Identity => {
@@ -276,10 +284,34 @@ impl PersonBackupEnvelope {
         Ok(())
     }
 
+    fn validate_recovery_authority_field(
+        &self,
+        owner_authority: Option<&str>,
+    ) -> Result<(), BackupError> {
+        if let Some(recovery_authority) = &self.recovery_authority {
+            crate::validate_did_field("recovery_authority", recovery_authority)
+                .map_err(|error| BackupError::OwnerSignature(error.to_string()))?;
+            crate::keyvault_core::crypto::decode_did_key_pubkey(recovery_authority).map_err(
+                |error| {
+                    BackupError::OwnerSignature(format!(
+                        "recovery_authority is not an Ed25519 did:key: {error}"
+                    ))
+                },
+            )?;
+            if owner_authority == Some(recovery_authority.as_str()) {
+                return Err(BackupError::OwnerSignature(
+                    "recovery_authority must differ from owner_authority".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Validates envelope structure, scope/scope-mode agreement, digest format and owner
     /// metadata without performing the KDF or decryption.
     pub fn validate_structure(&self) -> Result<(), BackupError> {
         self.validate_header_fields()?;
+        self.validate_recovery_authority_field(self.owner_authority.as_deref())?;
         crate::validate_blake2b_hash_field("digest", &self.digest)
             .map_err(|error| BackupError::InvalidEnvelope(error.to_string()))?;
         match self.scope {
@@ -374,7 +406,8 @@ impl PersonBackupEnvelope {
     ///
     /// The caller signs these bytes with the Person authority or recovery authority key and sets
     /// `owner_authority`/`owner_signature` (hex). The input covers profile, backup id, revision,
-    /// scope, digest and owner authority.
+    /// scope, digest, owner authority and a final line with `recovery_authority` or `-` when the
+    /// optional field is absent.
     pub fn owner_signing_input(&self, owner_authority: &str) -> Result<Vec<u8>, BackupError> {
         crate::validate_did_field("owner_authority", owner_authority)
             .map_err(|error| BackupError::OwnerSignature(error.to_string()))?;
@@ -383,6 +416,7 @@ impl PersonBackupEnvelope {
                 "owner_authority is not an Ed25519 did:key: {error}"
             ))
         })?;
+        self.validate_recovery_authority_field(Some(owner_authority))?;
         let mut input = Vec::new();
         input.extend_from_slice(OWNER_SIGNATURE_DOMAIN);
         input.extend_from_slice(self.profile.as_bytes());
@@ -396,6 +430,8 @@ impl PersonBackupEnvelope {
         input.extend_from_slice(self.digest.as_bytes());
         input.push(b'\n');
         input.extend_from_slice(owner_authority.as_bytes());
+        input.push(b'\n');
+        input.extend_from_slice(self.recovery_authority.as_deref().unwrap_or("-").as_bytes());
         input.push(b'\n');
         Ok(input)
     }
@@ -418,9 +454,27 @@ impl PersonBackupEnvelope {
         Ok(())
     }
 
-    /// Verifies the optional owner signature over the current envelope.
+    /// Verifies the optional owner signature using the envelope's `owner_authority` only.
+    ///
+    /// Recovery-authority-signed revisions use the same signature input; use
+    /// [`Self::verify_recovery_authority_signature`] or
+    /// [`Self::verify_owner_or_recovery_signature`] for those.
     pub fn verify_owner_signature(&self) -> Result<(), BackupError> {
         let authority = self
+            .owner_authority
+            .as_deref()
+            .ok_or_else(|| BackupError::OwnerSignature("owner_authority is missing".into()))?;
+        self.verify_owner_signature_with(authority)
+    }
+
+    /// Verifies `owner_signature` using a supplied authority did:key.
+    ///
+    /// The signed bytes are always `owner_signing_input(owner_authority)` using the envelope's
+    /// pinned `owner_authority` field (never the supplied authority). Pass the registered
+    /// `recovery_authority` did:key to check a recovery-authority-signed revision; the recovery
+    /// signer does not replace `owner_authority`.
+    pub fn verify_owner_signature_with(&self, authority: &str) -> Result<(), BackupError> {
+        let owner_authority = self
             .owner_authority
             .as_deref()
             .ok_or_else(|| BackupError::OwnerSignature("owner_authority is missing".into()))?;
@@ -437,15 +491,44 @@ impl PersonBackupEnvelope {
             .map_err(|_| BackupError::OwnerSignature("owner_signature is not valid hex".into()))?;
         let public =
             crate::keyvault_core::crypto::decode_did_key_pubkey(authority).map_err(|error| {
-                BackupError::OwnerSignature(format!("invalid owner_authority: {error}"))
+                BackupError::OwnerSignature(format!("invalid signature authority: {error}"))
             })?;
-        let input = self.owner_signing_input(authority)?;
+        let input = self.owner_signing_input(owner_authority)?;
         if !crate::keyvault_core::crypto::ed25519::verify(&public, &input, &signature_bytes) {
             return Err(BackupError::OwnerSignature(
                 "signature does not verify over the envelope owner input".into(),
             ));
         }
         Ok(())
+    }
+
+    /// Verifies `owner_signature` against the envelope's `recovery_authority` field.
+    pub fn verify_recovery_authority_signature(&self) -> Result<(), BackupError> {
+        let authority = self
+            .recovery_authority
+            .as_deref()
+            .ok_or_else(|| BackupError::OwnerSignature("recovery_authority is missing".into()))?;
+        self.verify_owner_signature_with(authority)
+    }
+
+    /// Verifies `owner_signature` by either `owner_authority` or a present
+    /// `recovery_authority`.
+    ///
+    /// Both authorities verify the same `owner_signing_input(owner_authority)` bytes. `open`
+    /// uses this helper so a recovery-authority-signed revision can be opened without changing
+    /// the pinned owner-authority field.
+    pub fn verify_owner_or_recovery_signature(&self) -> Result<(), BackupError> {
+        match self.verify_owner_signature() {
+            Ok(()) => Ok(()),
+            Err(owner_error) => {
+                if let Some(recovery_authority) = self.recovery_authority.as_deref() {
+                    if self.verify_owner_signature_with(recovery_authority).is_ok() {
+                        return Ok(());
+                    }
+                }
+                Err(owner_error)
+            }
+        }
     }
 }
 
@@ -519,6 +602,7 @@ impl FullBackupSealer {
             chunks: Vec::new(),
             digest: String::new(),
             owner_authority: None,
+            recovery_authority: None,
             owner_signature: None,
         };
         envelope.validate_header_fields()?;
