@@ -764,13 +764,14 @@ Person 核心 API（`did_sdk::person`，包括 Person 身份签发/验证、`Per
 
 ## 7. 参考
 
-did-sdk 契约是五文档 core trust loop 的一员。跨文档概念（Principal、Key、Role、Credential、
+did-sdk 契约是六文档 core trust loop 的一员。跨文档概念（Principal、Key、Role、Credential、
 Anchor、VC 与 Proof）在那里定义；本文件对 did-sdk 接口有权威性：
 
 - [Trusted-Service-Environment.md](https://github.com/metercai/chain-owner/blob/main/docs/guides/Trusted-Service-Environment.md)
 - [CentralizedChain-Service-Contract.zh-CN.md](https://github.com/metercai/chain-owner/blob/main/docs/CentralizedChain-Service-Contract.zh-CN.md)
 - [ChainOwnerSdk-Interface-Contract.zh-CN.md](https://github.com/metercai/chain-owner/blob/main/docs/ChainOwnerSdk-Interface-Contract.zh-CN.md)
 - [ChainSdk-Interface-Contract.zh-CN.md](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.zh-CN.md)
+- [DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md](DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md)
 - 本 `DidSdk-Interface-Contract.zh-CN.md`
 
 基线出处：`2026-12-24-did-sdk-store-and-verification-foundation.md`（及其 v8 修订）。

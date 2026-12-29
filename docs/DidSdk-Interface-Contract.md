@@ -840,7 +840,7 @@ The following are removed and have no compatibility path:
 
 ## 7. References
 
-The did-sdk contract is one member of the five-document core trust loop. Cross-document concepts
+The did-sdk contract is one member of the six-document core trust loop. Cross-document concepts
 (Principal, Key, Role, Credential, Anchor, VC and Proof) are defined there; this document is
 authoritative for the did-sdk interface:
 
@@ -848,6 +848,7 @@ authoritative for the did-sdk interface:
 - [CentralizedChain-Service-Contract.md](https://github.com/metercai/chain-owner/blob/main/docs/CentralizedChain-Service-Contract.md)
 - [ChainOwnerSdk-Interface-Contract.md](https://github.com/metercai/chain-owner/blob/main/docs/ChainOwnerSdk-Interface-Contract.md)
 - [ChainSdk-Interface-Contract.md](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.md)
+- [DidSdk-Identity-Backup-Host-Migration-Contract.md](DidSdk-Identity-Backup-Host-Migration-Contract.md)
 - this `DidSdk-Interface-Contract.md`
 
 Baseline provenance: `2026-12-24-did-sdk-store-and-verification-foundation.md` (its v8 amendments).
