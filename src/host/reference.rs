@@ -9,6 +9,9 @@ use super::key_binding::HostKeyBinding;
 use super::proof::HostExecutionProof;
 
 /// A compact reference to a Host and its single HostKeyBinding.
+///
+/// This is a reference only; it is not a credential and has no
+/// [`crate::CredentialKind`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostRef {

@@ -221,6 +221,18 @@ public minimal Credential with lifecycle fields and optional host-grounded evide
 `issuer_host` (HostRef), `issuer_host_proof` (HostExecutionProof) and `subject_host` (HostID).
 An `AnchorProof` over an AnchorRecord is a Proof, not another Credential.
 
+**Credential taxonomy (normative).** `CredentialKind` is an exhaustive two-variant enum:
+`Anchor` (a public fact registered with an Anchor authority) and `Vc` (a verifiable, holder- or
+subject-facing credential). `Vc` includes both W3C Verifiable Credentials
+(`CredentialFormat::W3cVc`) and non-W3C/native Provider credentials
+(`CredentialFormat::ProviderVc`); `CredentialKind::Vc` alone never implies the W3C wire shape.
+Use `CredentialFormat` / `CredentialProfile.format`, or the helpers
+`CredentialFormat::is_w3c_vc()` / `is_non_w3c_vc()` and `CredentialProfile::is_w3c_vc()` /
+`is_non_w3c_vc()`, to distinguish them. There is no third `CredentialKind` for proofs or
+references: `HostExecutionProof` is a purpose-bound proof, `AnchorProof` is an attestation proof,
+and `HostRef` is a reference — none is a credential. The “Kind” column in the §3.4 table is the
+semantic `CredentialProfileKind`, not `CredentialKind`.
+
 `AnchorType` is `EmailBinding`, `DomainControl`, `IssuedVc` or `HostIdentityAnchor`.
 `AnchorType::profile_class()` returns `Core` for EmailBinding, DomainControl and
 HostIdentityAnchor, and `Extension` for IssuedVc. `AnchorProfileClass::Removed` is reserved;
@@ -507,6 +519,12 @@ those after a successful result.
 `lookup(profile)`, `for_kind(kind)` and `matches(profile, kind)` reject unregistered,
 wrong-version and wrong-kind strings; `PLANNED_CORE_PROFILES` is empty. Extension profiles need
 an explicit registered descriptor and verifier; there is no fallback for unknown profiles.
+
+Every core profile obeys the §2.5 taxonomy: `CredentialKind::Anchor` profiles use
+`CredentialFormat::AnchorClaim`, while `CredentialKind::Vc` profiles use either
+`CredentialFormat::W3cVc` or `CredentialFormat::ProviderVc` (the non-W3C/native form). Both VC
+formats are represented in the core catalog. Use `CredentialProfile::is_w3c_vc()` /
+`is_non_w3c_vc()` (or the `CredentialFormat` helpers) when the wire shape matters.
 
 | Exact profile | Kind | Format / subject | Issuer authority | subjectHost |
 |---|---|---|---|---|

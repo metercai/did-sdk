@@ -32,23 +32,79 @@ pub const PERSON_IDENTITY_CREDENTIAL_PROFILE: &str = "credential.person-identity
 pub const PERSON_SERVICE_RELATIONSHIP_PROFILE: &str = "credential.person-service-relationship/v1";
 
 /// Broad credential category.
+///
+/// The taxonomy is deliberately exhaustive with exactly **two** variants:
+///
+/// * [`CredentialKind::Anchor`] — an anchor: a public fact registered with an
+///   Anchor authority (an `AnchorRecord` / anchor claim).
+/// * [`CredentialKind::Vc`] — any verifiable, holder- or subject-facing
+///   credential. This includes **both** W3C Verifiable Credentials
+///   ([`CredentialFormat::W3cVc`]) and non-W3C/native Provider credentials
+///   ([`CredentialFormat::ProviderVc`]). `Vc` does not mean "W3C VC"; inspect
+///   [`CredentialFormat`] (or [`CredentialFormat::is_w3c_vc`] /
+///   [`CredentialFormat::is_non_w3c_vc`]) for the wire shape.
+///
+/// There is no third `CredentialKind` for proofs or references.
+/// `HostExecutionProof` is a purpose-bound proof, `HostRef` is a reference and
+/// `AnchorProof` is an attestation proof; none of them is a credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CredentialKind {
     /// A public fact registered with an Anchor authority.
     Anchor,
-    /// A verifiable, holder- or subject-facing credential.
+    /// A verifiable, holder- or subject-facing credential: either a W3C VC
+    /// ([`CredentialFormat::W3cVc`]) or a non-W3C/native Provider VC
+    /// ([`CredentialFormat::ProviderVc`]).
     Vc,
 }
 
+impl CredentialKind {
+    /// Whether this is the Anchor category.
+    #[must_use]
+    pub const fn is_anchor(self) -> bool {
+        matches!(self, Self::Anchor)
+    }
+
+    /// Whether this is a VC (W3C VC or non-W3C/native Provider VC).
+    #[must_use]
+    pub const fn is_vc(self) -> bool {
+        matches!(self, Self::Vc)
+    }
+}
+
 /// Credential representation format.
+///
+/// `W3cVc` and `ProviderVc` are the two forms that live under
+/// [`CredentialKind::Vc`]. `ProviderVc` is the non-W3C/native credential form;
+/// it is not a separate `CredentialKind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CredentialFormat {
-    /// Anchor type-level claim payload.
+    /// Anchor type-level claim payload (under [`CredentialKind::Anchor`]).
     AnchorClaim,
-    /// W3C Verifiable Credential JSON.
+    /// W3C Verifiable Credential JSON (a [`CredentialKind::Vc`] form).
     W3cVc,
-    /// Provider-defined credential body plus provider proof.
+    /// Provider-defined (non-W3C/native) credential body plus provider proof
+    /// (a [`CredentialKind::Vc`] form).
     ProviderVc,
+}
+
+impl CredentialFormat {
+    /// Whether this format is a W3C Verifiable Credential.
+    #[must_use]
+    pub const fn is_w3c_vc(self) -> bool {
+        matches!(self, Self::W3cVc)
+    }
+
+    /// Whether this format is a non-W3C/native Provider credential.
+    #[must_use]
+    pub const fn is_non_w3c_vc(self) -> bool {
+        matches!(self, Self::ProviderVc)
+    }
+
+    /// Whether this format is an Anchor type-level claim payload.
+    #[must_use]
+    pub const fn is_anchor_claim(self) -> bool {
+        matches!(self, Self::AnchorClaim)
+    }
 }
 
 /// Stable subject kind used by a credential profile.
@@ -254,6 +310,22 @@ pub static PLANNED_CORE_PROFILES: [CredentialProfile; 0] = [];
 #[derive(Debug, Clone, Copy)]
 pub struct ProfileRegistry {
     profiles: &'static [CredentialProfile],
+}
+
+impl CredentialProfile {
+    /// Whether this profile is a W3C Verifiable Credential
+    /// ([`CredentialKind::Vc`] with [`CredentialFormat::W3cVc`]).
+    #[must_use]
+    pub const fn is_w3c_vc(&self) -> bool {
+        self.credential_kind.is_vc() && self.format.is_w3c_vc()
+    }
+
+    /// Whether this profile is a non-W3C/native Provider VC
+    /// ([`CredentialKind::Vc`] with [`CredentialFormat::ProviderVc`]).
+    #[must_use]
+    pub const fn is_non_w3c_vc(&self) -> bool {
+        self.credential_kind.is_vc() && self.format.is_non_w3c_vc()
+    }
 }
 
 impl ProfileRegistry {
@@ -490,5 +562,60 @@ mod tests {
     #[test]
     fn planned_profiles_are_empty() {
         assert!(PLANNED_CORE_PROFILES.is_empty());
+    }
+
+    #[test]
+    fn credential_kind_is_exactly_anchor_or_vc_and_vc_covers_both_formats() {
+        // The taxonomy has exactly two categories; Vc is not synonymous with W3C VC.
+        let kinds = [CredentialKind::Anchor, CredentialKind::Vc];
+        assert_eq!(kinds.len(), 2);
+        assert!(CredentialKind::Anchor.is_anchor() && !CredentialKind::Anchor.is_vc());
+        assert!(CredentialKind::Vc.is_vc() && !CredentialKind::Vc.is_anchor());
+        assert!(CredentialFormat::W3cVc.is_w3c_vc());
+        assert!(!CredentialFormat::W3cVc.is_non_w3c_vc());
+        assert!(CredentialFormat::ProviderVc.is_non_w3c_vc());
+        assert!(!CredentialFormat::ProviderVc.is_w3c_vc());
+        assert!(CredentialFormat::AnchorClaim.is_anchor_claim());
+        assert!(!CredentialFormat::AnchorClaim.is_w3c_vc());
+        assert!(!CredentialFormat::AnchorClaim.is_non_w3c_vc());
+
+        let mut w3c_vcs = 0;
+        let mut native_vcs = 0;
+        for profile in CORE_PROFILES {
+            assert!(profile.credential_kind.is_anchor() || profile.credential_kind.is_vc());
+            match profile.credential_kind {
+                CredentialKind::Anchor => {
+                    assert_eq!(profile.format, CredentialFormat::AnchorClaim);
+                    assert!(!profile.is_w3c_vc() && !profile.is_non_w3c_vc());
+                }
+                CredentialKind::Vc => {
+                    assert!(profile.format.is_w3c_vc() || profile.format.is_non_w3c_vc());
+                    if profile.format.is_w3c_vc() {
+                        assert!(profile.is_w3c_vc() && !profile.is_non_w3c_vc());
+                        w3c_vcs += 1;
+                    } else {
+                        assert!(profile.is_non_w3c_vc() && !profile.is_w3c_vc());
+                        native_vcs += 1;
+                    }
+                }
+            }
+        }
+        assert!(w3c_vcs > 0, "Vc must include W3C VCs");
+        assert!(
+            native_vcs > 0,
+            "Vc must include non-W3C/native Provider VCs"
+        );
+        let host_key = ProfileRegistry::CORE
+            .for_kind(CredentialProfileKind::HostKeyBinding)
+            .expect("HostKeyBinding profile");
+        assert_eq!(host_key.credential_kind, CredentialKind::Vc);
+        assert!(host_key.is_non_w3c_vc());
+        assert!(!host_key.is_w3c_vc());
+        let email_vc = ProfileRegistry::CORE
+            .for_kind(CredentialProfileKind::EmailBindingVc)
+            .expect("EmailBindingVC profile");
+        assert_eq!(email_vc.credential_kind, CredentialKind::Vc);
+        assert!(email_vc.is_w3c_vc());
+        assert!(!email_vc.is_non_w3c_vc());
     }
 }

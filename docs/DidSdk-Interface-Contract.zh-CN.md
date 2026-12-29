@@ -203,6 +203,17 @@ host-grounded W3C profile 的独立 HostExecutionProof；它不在 issuer 签名
 `profile`、`issuer_host`（HostRef）、`issuer_host_proof`（HostExecutionProof）和
 `subject_host`（HostID）。AnchorRecord 上的 `AnchorProof` 是 Proof，不是另一个 Credential。
 
+**Credential 分类（规范性）。** `CredentialKind` 只有两个穷尽变体：`Anchor`（在 Anchor
+authority 注册的公开事实）和 `Vc`（可验证的、面向 holder 或 subject 的凭证）。`Vc` 同时包含
+W3C Verifiable Credential（`CredentialFormat::W3cVc`）和非 W3C/原生的 Provider credential
+（`CredentialFormat::ProviderVc`）；单独的 `CredentialKind::Vc` 不代表 W3C wire 形态。要区分二者，
+使用 `CredentialFormat` / `CredentialProfile.format`，或辅助方法
+`CredentialFormat::is_w3c_vc()` / `is_non_w3c_vc()` 与 `CredentialProfile::is_w3c_vc()` /
+`is_non_w3c_vc()`。不存在为 proof 或 reference 设置的第三种 `CredentialKind`：
+`HostExecutionProof` 是 purpose-bound proof，`AnchorProof` 是 attestation proof，`HostRef`
+是 reference，均不是 credential。§3.4 表中的 “Kind” 列是语义 `CredentialProfileKind`，不是
+`CredentialKind`。
+
 `AnchorType` 为 `EmailBinding`、`DomainControl`、`IssuedVc` 或 `HostIdentityAnchor`。
 `AnchorType::profile_class()` 对 EmailBinding、DomainControl 和 HostIdentityAnchor 返回
 `Core`，对 IssuedVc 返回 `Extension`。`AnchorProfileClass::Removed` 为保留项；已移除的 type
@@ -462,6 +473,12 @@ issuer authority、Host 当前性或 Address HostBinding 当前性；调用方�
 `lookup(profile)`、`for_kind(kind)` 和 `matches(profile, kind)` 拒绝未注册、错误版本和错误 kind
 的字符串；`PLANNED_CORE_PROFILES` 为空。Extension profile 需要显式注册的描述符和 verifier；未知
 profile 没有 fallback。
+
+每个 core profile 都遵守 §2.5 的分类：`CredentialKind::Anchor` 的 profile 使用
+`CredentialFormat::AnchorClaim`，`CredentialKind::Vc` 的 profile 使用
+`CredentialFormat::W3cVc` 或 `CredentialFormat::ProviderVc`（非 W3C/原生形态）。core 目录中两种
+VC 形态都有条目。需要判断 wire 形态时，使用 `CredentialProfile::is_w3c_vc()` /
+`is_non_w3c_vc()`（或 `CredentialFormat` 上的辅助方法）。
 
 | 精确 profile | Kind | Format / subject | Issuer authority | subjectHost |
 |---|---|---|---|---|

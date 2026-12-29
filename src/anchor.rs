@@ -125,7 +125,7 @@ mod tests {
     }
 }
 
-/// Anchor attestation proof.
+/// Anchor attestation proof (a Proof, not a credential).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnchorProof {
     /// Proof format version (currently 1).

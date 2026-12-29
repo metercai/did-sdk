@@ -13,11 +13,14 @@ use super::reference::HostRef;
 /// Provider profile ID for Host execution proofs.
 pub const HOST_EXECUTION_PROOF_PROFILE: &str = "host.execution-proof/v2";
 
-/// A Host execution proof.
+/// A Host execution proof (not a credential).
 ///
 /// It binds a purpose and exact payload digest to a HostID and its HostKeyBinding.
 /// HostID is the did:key (verification key); there is no separate host_did/generation.
 /// The caller must still check freshness/profile replay rules.
+///
+/// This is a purpose-bound proof, not a [`crate::CredentialKind`] member: it is
+/// neither `Anchor` nor `Vc` and must never be counted as a credential.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostExecutionProof {
