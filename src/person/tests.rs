@@ -274,22 +274,29 @@ async fn fixture() -> Fixture {
     let host = runtime.context();
     let now = unix_now();
     let provider = Arc::new(MockAnchorProvider::new(ANCHOR_ID));
+    let recovery_authority = crate::host::host_id_from_key_seed(&[0x99; 32]);
+    let mut request = PersonIdentityCredentialIssueRequest::new(
+        &person,
+        host.host_id(),
+        PersonAssurance::phase1_simple(),
+        Some("Alice".into()),
+    );
+    request.recovery_authority = Some(recovery_authority.clone());
     let credential = sdk
         .issue_person_identity_credential(
             Arc::new(TestIssuer {
                 sdk: sdk.clone(),
                 did: provider_did.clone(),
             }),
-            PersonIdentityCredentialIssueRequest::new(
-                &person,
-                host.host_id(),
-                PersonAssurance::phase1_simple(),
-                Some("Alice".into()),
-            ),
+            request,
             provider,
         )
         .await
         .unwrap();
+    assert_eq!(
+        credential.claims().recovery_authority.as_deref(),
+        Some(recovery_authority.as_str())
+    );
     let record = anchor_record_for(credential.credential(), 0, false);
     let verified_anchor = verify_anchor(credential.credential(), &record, now).unwrap();
     let authority = TestAuthoritySigner {

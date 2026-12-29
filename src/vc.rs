@@ -38,7 +38,7 @@ const INIT_RETRIES: u32 = 50;
 const INIT_RETRY_DELAY: Duration = Duration::from_millis(2);
 
 /// Stored credential bundle loaded from a [`CredentialStore`].
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StoredCredential {
     /// Signed credential body.
     pub vc: VerifiableCredential,

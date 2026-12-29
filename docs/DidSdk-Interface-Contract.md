@@ -288,7 +288,7 @@ and uses the standard `issue_service_vc(..., anchor: Some(...))` confirmation/an
 sequence. The typed wrapper preserves extra subject claims. Multiple credentials for the same
 Person/Host may coexist and are verified independently. For the backup/migration extension, an
 optional Provider-signed `credentialSubject.recovery_authority` (an Ed25519 did:key, distinct
-from the Person authority) binds a backup-able recovery authority used only for
+from the Person authority and HostID) binds a backup-able recovery authority used only for
 `PersonHostMigrationGrant` and by the independent Person Backup Service. Missing claim = that
 credential cannot use the lost-device recovery path; the offline old-Host path is unaffected.
 See [identity backup and Host migration](DidSdk-Identity-Backup-Host-Migration-Contract.md).
@@ -673,7 +673,9 @@ the profile as requiring a policy.
 
 - `IssuancePolicyRef { policy_id, version }` — immutable `(policy_id, version)` policy reference.
 - `IssuancePolicyContext { issuer, subject, profile, claims, attributes, requested_valid_until,
-  credential_kind, credential_format, credential_type }`. `profile` is the W3C
+  credential_kind, credential_format, credential_type, issuance_reason }`. `issuance_reason` is
+  `IssuanceReason::Ordinary` (default, all existing issuance paths) or
+  `IssuanceReason::HostMigrationReissue` via `with_issuance_reason`; `profile` is the W3C
   `credentialSubject.profile` (fallback: credential type), or the exact native provider profile.
   `claims` is the credential-specific claim object; `subject` is derived from the first present
   of `subject_id`, `id`, `person_id`, `service_id`, `host_id`, `delegate`, `address`, `user_id`;
@@ -721,6 +723,63 @@ Wiring (all call the common gate after structural validation and before signing)
   `DidSdk` / return it from their authority signer. It is issuer-side and process-local; no
   chain-owner global VC registry is implied. Defaults (no registry or no active policy for a
   profile) preserve all previous issuance behavior.
+
+### 3.7 Identity backup and Host migration core
+
+The normative backup/migration model is the
+[DidSdk Identity Backup and Host Migration Contract](DidSdk-Identity-Backup-Host-Migration-Contract.md).
+This revision implements its did-sdk P1/P2 core in `did_sdk::backup` and `did_sdk::migration`
+(re-exported at the crate root).
+
+- `BackupScope::{Identity, Full}` defaults to `Identity`. `RecoveryPassphrase` is a memory-only
+  zeroizing type with no `Debug`, `Display`, serde or `Clone`; `new`/`from_bytes` require at
+  least 16 bytes and non-whitespace-only input. `PersonBackupEnvelope` has profile
+  `did-ddk.person-backup-envelope/v1`, backup_id, revision, RFC3339 created_at, scope, Argon2id
+  `kdf` (`BackupKdfParams`: random 16-byte salt; defaults 65536/3/1; safe lower bounds are
+  enforced on open), XChaCha20-Poly1305 `aead` (`BackupAeadParams`: single nonce or
+  nonce_prefix/chunk_size/chunk_count), `ciphertext` (identity) or ordered `chunks` (full),
+  a `blake2b:` digest and optional `owner_authority`/`owner_signature`.
+- `PersonBackupEnvelope::seal` uses one single AEAD for identity and chunked AEAD for full
+  (default 1 MiB chunks). `seal_full_chunked`, `open`, `header_digest`, `verify_digest`,
+  `validate_structure`, `owner_signing_input`, `set_owner_signature` and
+  `verify_owner_signature` are provided. `FullBackupSealer`/`FullBackupOpener` expose ordered
+  streaming chunks with chunk_count/chunk_size fixed in the header. Identity must be single
+  with one nonce/ciphertext; full must be chunked with exact 0..chunk_count chunk indices.
+  AAD binds the envelope profile, header digest, backup_id, revision, scope and
+  chunk_index/chunk_count. Missing, duplicated, reordered or truncated chunks and
+  full→identity switches fail closed. `open` verifies structure, digest and a present owner
+  signature before decryption.
+- `PersonBackupPayloadV1` (profile `did-ddk.person-backup-payload/v1`) carries person_id,
+  scope, created_at, person_authority, optional recovery_authority, `BackupStoreSnapshot` and
+  optional `other_private_data` (identity scope forbids it). `seal`/`open_payload` bind
+  envelope and payload scope/created_at.
+- `BackupKeyVault` is a separate opt-in export/import extension and does not change existing
+  `KeyVault` implementors. `export_backup_entries()` returns `BackupKeyVaultEntry`s: exportable
+  keys carry namespace/algorithm/public key/base64url secret; non-exportable hardware keys
+  carry `exportable=false`, metadata and a reason, never a fabricated secret. Default
+  `import_backup_entry` is `Unsupported`. MemoryKeystore/FileKeystore implement it.
+  `DidSdk::export_backup_snapshot(&dyn BackupKeyVault)` exports KeyVault entries,
+  content-addressed credential bundles, all DocumentStore documents via the opt-in
+  `DocumentStore::list_all` default extension (FileDocumentStore implements it), DID documents,
+  local DID records/handles and active identity. `BackupStoreSnapshot` (profile
+  `did-ddk.person-backup-store-snapshot/v1`) validation checks uniqueness, credential content
+  hashes and secret/public-key consistency; non-exportable entries remain metadata-only.
+  `RecoveryContext::open`/`from_payload` validates and exposes only immutable views; it never
+  writes to or attaches to active DidSdk/Host state.
+- `did_sdk::migration` defines `PersonHostMigrationGrant` (profile
+  `did-ddk.person-host-migration-grant/v1`) with migration_id, person_id, old_host/new_host,
+  challenge, issued_at, expires_at, sorted `MigrationGrantAction` scope and role signatures.
+  `signing_input` is domain-separated
+  `PersonHostMigrationGrant-v1\n<canonical_json(all fields except signatures)>\n`;
+  `set_signature`, per-role verify helpers, `verify_authorized(recovery_authority)` (old Person
+  authority or Provider-attested recovery authority; required new HostKey acceptance; optional
+  old HostKey) and `verify_active(now, ...)` are provided. `new_host_binding_digest` binds
+  migration_id to one new Host tuple for caller-side replay storage; did-sdk is stateless and
+  does not store migration ids, challenges or a worklist. `IssuancePolicyContext.issuance_reason`
+  is `IssuanceReason::{Ordinary, HostMigrationReissue}` (default `Ordinary`) via
+  `with_issuance_reason`; existing issuance paths remain ordinary.
+- The Person Backup Service, Provider/Gateway/Service migration endpoints, MigrationWorklist and
+  App orchestration are outside did-sdk and are not implemented here.
 
 ## 4. Verification, security invariants and fail-closed rules
 

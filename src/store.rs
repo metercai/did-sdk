@@ -101,6 +101,16 @@ pub trait DocumentStore: Send + Sync {
     async fn delete(&self, key: &DocumentKey) -> Result<(), DidSdkError>;
     /// List documents of one kind.
     async fn list(&self, kind: &DocumentKind) -> Result<Vec<DocumentMeta>, DidSdkError>;
+
+    /// List metadata for every document in this store, across all kinds.
+    ///
+    /// The default returns `Unsupported` so existing injected DocumentStore implementations
+    /// keep compiling; backup export requires this explicit opt-in capability.
+    async fn list_all(&self) -> Result<Vec<DocumentMeta>, DidSdkError> {
+        Err(DidSdkError::Unsupported(
+            "document store does not support list_all".into(),
+        ))
+    }
 }
 
 /// An opaque store scope (64 lowercase hex characters).
@@ -578,6 +588,17 @@ impl DocumentStore for FileDocumentStore {
             .all()?
             .into_iter()
             .filter(|document| document.key.kind == kind.as_str())
+            .map(|document| DocumentMeta {
+                key: document.key,
+                len: document.payload.len(),
+            })
+            .collect())
+    }
+
+    async fn list_all(&self) -> Result<Vec<DocumentMeta>, DidSdkError> {
+        Ok(self
+            .all()?
+            .into_iter()
             .map(|document| DocumentMeta {
                 key: document.key,
                 len: document.payload.len(),

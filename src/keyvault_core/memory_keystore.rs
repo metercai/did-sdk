@@ -479,6 +479,93 @@ fn sign_with(
     }
 }
 
+#[async_trait]
+impl crate::backup::BackupKeyVault for MemoryKeystore {
+    async fn export_backup_entries(
+        &self,
+    ) -> Result<Vec<crate::backup::BackupKeyVaultEntry>, KeyVaultError> {
+        let mut entries = Vec::new();
+        {
+            let guard = self.keys.read().await;
+            for (key_id, (_, _, keypair)) in guard.iter() {
+                let (public_key, secret) = match keypair {
+                    Keypair::Ed25519(signing_key) => (
+                        PublicKey::Ed25519(signing_key.verifying_key().to_bytes()),
+                        signing_key.to_bytes().to_vec(),
+                    ),
+                    Keypair::Sr25519(secret_key) => (
+                        PublicKey::Sr25519(secret_key.to_public().to_bytes()),
+                        secret_key.to_bytes().to_vec(),
+                    ),
+                    Keypair::X25519(secret_key) => {
+                        let bytes = secret_key.to_bytes();
+                        (
+                            PublicKey::X25519(x25519_crypto::public_key(&bytes)),
+                            bytes.to_vec(),
+                        )
+                    }
+                };
+                entries.push(
+                    crate::backup::BackupKeyVaultEntry::exportable_key(
+                        key_id.clone(),
+                        public_key,
+                        &secret,
+                    )
+                    .map_err(map_backup_entry_error)?,
+                );
+            }
+        }
+        {
+            let guard = self.secrets.read().await;
+            for (key_id, secret) in guard.iter() {
+                entries.push(
+                    crate::backup::BackupKeyVaultEntry::exportable_secret(
+                        key_id.clone(),
+                        secret.as_slice(),
+                    )
+                    .map_err(map_backup_entry_error)?,
+                );
+            }
+        }
+        entries.sort_by(|left, right| left.key_id.cmp(&right.key_id));
+        Ok(entries)
+    }
+
+    async fn import_backup_entry(
+        &self,
+        entry: &crate::backup::BackupKeyVaultEntry,
+    ) -> Result<(), KeyVaultError> {
+        entry.validate().map_err(map_backup_entry_error)?;
+        if !entry.exportable {
+            return Err(KeyVaultError::Unsupported);
+        }
+        let key_id = KeyId(entry.key_id.clone());
+        if entry.namespace.is_secret() {
+            let secret = entry.decode_secret().map_err(map_backup_entry_error)?;
+            let mut guard = self.secrets.write().await;
+            if guard.contains_key(&key_id) {
+                return Err(KeyVaultError::KeyAlreadyExists(key_id.0));
+            }
+            guard.insert(key_id, secret);
+            return Ok(());
+        }
+        let algorithm = entry.algorithm.ok_or_else(|| {
+            KeyVaultError::InvalidKeyFormat("backup key entry has no algorithm".into())
+        })?;
+        let keypair = entry.to_keypair().map_err(map_backup_entry_error)?;
+        let mut guard = self.keys.write().await;
+        if guard.contains_key(&key_id) {
+            return Err(KeyVaultError::KeyAlreadyExists(key_id.0));
+        }
+        guard.insert(key_id, (entry.namespace, algorithm, keypair));
+        Ok(())
+    }
+}
+
+fn map_backup_entry_error(error: crate::backup::BackupError) -> KeyVaultError {
+    KeyVaultError::InvalidKeyFormat(error.to_string())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

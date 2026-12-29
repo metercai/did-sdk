@@ -65,6 +65,12 @@ assembly and chain access) are provided by outside SDKs and are outside this rep
   Provider policy inputs, `PersonHostBinding` over `host.principal-binding/v2`, and the combined
   fail-closed Person identity chain verification helper. The concrete Provider and Provider
   Registry stay outside did-sdk.
+- **Identity backup / Host migration core (P1/P2)**: `did_sdk::backup` provides the
+  Argon2id + XChaCha20-Poly1305 `PersonBackupEnvelope` (identity single AEAD / full chunked
+  AEAD), snapshots, the `BackupKeyVault` export extension and read-only `RecoveryContext`;
+  `did_sdk::migration` provides canonical `PersonHostMigrationGrant` signing/verification.
+  The Person IdentityCredential claims include optional `recovery_authority`. The backup
+  service and App/provider migration flows remain outside did-sdk.
 
 ## Confirmation handler
 

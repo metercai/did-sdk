@@ -5,8 +5,8 @@
 use did_sdk::{
     CredentialProfileKind, PERSON_HOST_BINDING_SUBJECT_KIND, PERSON_IDENTITY_CREDENTIAL_PROFILE,
     PERSON_SERVICE_RELATIONSHIP_PROFILE, Person, PersonAssurance, PersonIdentityCredentialClaims,
-    PersonIdentityProvider, PersonProviderIdentity, PersonProviderPolicy,
-    PersonServiceRelationshipClaims, ProfileRegistry,
+    PersonIdentityCredentialIssueRequest, PersonIdentityProvider, PersonProviderIdentity,
+    PersonProviderPolicy, PersonServiceRelationshipClaims, ProfileRegistry,
 };
 
 struct Provider {
@@ -62,7 +62,7 @@ fn person_core_types_are_public_and_policy_is_fail_closed() {
         .evaluate_provider("simple-provider", &PersonAssurance::phase1_simple())
         .unwrap();
 
-    let claims = PersonIdentityCredentialClaims::new(
+    let mut claims = PersonIdentityCredentialClaims::new(
         &person,
         did_sdk::host::host_id_from_key_seed(&[0x52; 32]),
         PersonAssurance::phase1_simple(),
@@ -70,6 +70,22 @@ fn person_core_types_are_public_and_policy_is_fail_closed() {
     );
     claims.validate().unwrap();
     assert!(serde_json::to_string(&claims).unwrap().contains("Alice"));
+    claims.recovery_authority = Some(did_sdk::host::host_id_from_key_seed(&[0x53; 32]));
+    claims.validate().unwrap();
+    assert!(
+        serde_json::to_string(&claims)
+            .unwrap()
+            .contains("recovery_authority")
+    );
+    let mut request = PersonIdentityCredentialIssueRequest::new(
+        &person,
+        did_sdk::host::host_id_from_key_seed(&[0x52; 32]),
+        PersonAssurance::phase1_simple(),
+        None,
+    );
+    assert!(request.recovery_authority.is_none());
+    request.recovery_authority = claims.recovery_authority.clone();
+    assert_eq!(request.recovery_authority, claims.recovery_authority);
 
     let unknown = PersonProviderIdentity::new(
         "simple-provider",

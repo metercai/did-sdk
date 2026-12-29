@@ -7,12 +7,14 @@ pub mod anchor;
 pub mod anchor_claim;
 pub mod anchor_host;
 pub mod anchor_verifier;
+pub mod backup;
 pub mod config;
 pub mod email_binding_vc;
 pub mod error;
 pub mod host;
 pub mod issuance_policy;
 pub mod keyvault_core;
+pub mod migration;
 pub mod person;
 pub mod profile;
 pub mod provider;
@@ -51,6 +53,15 @@ pub use anchor_verifier::{
     HostIdentityAnchorClaimVerifier, IssuedVcClaim, IssuedVcClaimVerifier, VerifiedAnchor,
     VerifiedHostIdentityAnchor, anchor_proof_v1_signing_input,
 };
+pub use backup::{
+    BACKUP_AEAD_ALG, BACKUP_DEFAULT_CHUNK_SIZE, BACKUP_KDF_ALG, BackupActiveIdentity,
+    BackupAeadMode, BackupAeadParams, BackupChunk, BackupCredentialEntry, BackupError,
+    BackupKdfParams, BackupKeyVault, BackupKeyVaultEntry, BackupScope, BackupStoreSnapshot,
+    FullBackupOpener, FullBackupSealer, MIN_RECOVERY_PASSPHRASE_BYTES,
+    PERSON_BACKUP_ENVELOPE_PROFILE, PERSON_BACKUP_PAYLOAD_PROFILE,
+    PERSON_BACKUP_STORE_SNAPSHOT_PROFILE, PersonBackupEnvelope, PersonBackupPayloadV1,
+    RecoveryContext, RecoveryPassphrase,
+};
 pub use config::{
     DidSdkConfig, build_did_sdk, build_did_sdk_with_vault,
     build_did_sdk_with_vault_and_credential_store, build_did_sdk_with_vault_and_resolver,
@@ -69,7 +80,13 @@ pub use host::{
 };
 pub use issuance_policy::{
     IssuancePolicy, IssuancePolicyContext, IssuancePolicyDecision, IssuancePolicyError,
-    IssuancePolicyRef, IssuancePolicyRegistry, effective_valid_until, evaluate_optional_registry,
+    IssuancePolicyRef, IssuancePolicyRegistry, IssuanceReason, effective_valid_until,
+    evaluate_optional_registry,
+};
+pub use migration::{
+    MigrationGrantAction, MigrationGrantError, MigrationGrantSignatures, MigrationGrantSignerRole,
+    MigrationNewHost, MigrationOldHost, PERSON_HOST_MIGRATION_GRANT_PROFILE,
+    PERSON_HOST_MIGRATION_GRANT_SIGNING_DOMAIN, PersonHostMigrationGrant,
 };
 pub use person::{
     PERSON_HOST_BINDING_SUBJECT_KIND, PERSON_ID_PREFIX, PERSON_IDENTITY_CREDENTIAL_TYPE,

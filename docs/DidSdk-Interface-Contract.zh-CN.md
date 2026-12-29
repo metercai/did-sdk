@@ -265,7 +265,7 @@ AnchorType 或 AnchorSubject。`DidSdk::issue_person_identity_credential` 要求
 `CredentialAnchorProvider`，走标准 `issue_service_vc(..., anchor: Some(...))` 确认/anchor/签名
 顺序。typed wrapper 保留额外 subject claims。同一 Person/Host 可有多张凭证，各自独立验证。为
 备份/迁移扩展，`credentialSubject` 可包含 Provider 签发的可选 `recovery_authority`（与 Person
-authority 不同的 Ed25519 did:key），它绑定可备份的 recovery authority，只能用于
+authority 和 HostID 不同的 Ed25519 did:key），它绑定可备份的 recovery authority，只能用于
 `PersonHostMigrationGrant` 和独立 Person Backup Service 的授权。缺少该 claim 的凭证不能走
 旧机丢失恢复路径，但不影响旧机在线路径。详见[身份备份与 Host 迁移契约](DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md)。
 
@@ -616,7 +616,9 @@ profile 标记为必须配置策略。
 
 - `IssuancePolicyRef { policy_id, version }` — 不可变的 `(policy_id, version)` 策略引用。
 - `IssuancePolicyContext { issuer, subject, profile, claims, attributes, requested_valid_until,
-  credential_kind, credential_format, credential_type }`。`profile` 为 W3C
+  credential_kind, credential_format, credential_type, issuance_reason }`。
+  `issuance_reason` 默认为 `IssuanceReason::Ordinary`（所有既有签发路径），可通过
+  `with_issuance_reason` 设为 `IssuanceReason::HostMigrationReissue`。`profile` 为 W3C
   `credentialSubject.profile`（缺失时取 credential type），或 native provider profile 精确值。
   `claims` 为具体凭证 claim 对象；`subject` 取自 `subject_id`、`id`、`person_id`、`service_id`、
   `host_id`、`delegate`、`address`、`user_id` 中首个存在者；`attributes` 是顶层字符串/数字/布尔
@@ -659,6 +661,59 @@ profile 标记为必须配置策略。
   service VC 的 credential-type profile），激活所需版本，必要时 `require`，再安装到 issuer 的
   `DidSdk` 或由 authority signer 返回。该 registry 位于 issuer 侧、进程本地，不意味着
   chain-owner 全局 VC 注册表。默认无 registry 或无活动 profile 策略时保持全部既有签发行为。
+
+### 3.7 身份备份与 Host 迁移核心
+
+备份/迁移的规范模型见
+[DidSdk 身份备份与 Host 迁移契约](DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md)。
+本修订在 `did_sdk::backup` 与 `did_sdk::migration` 中实现其 did-sdk P1/P2 核心（crate root
+重新导出）。
+
+- `BackupScope::{Identity, Full}` 默认 `Identity`。`RecoveryPassphrase` 是仅驻留内存并清零的
+  类型，不实现 `Debug`、`Display`、serde 或 `Clone`；`new`/`from_bytes` 要求至少 16 字节且
+  非全空白。`PersonBackupEnvelope` 的 profile 为 `did-ddk.person-backup-envelope/v1`，含
+  backup_id、revision、RFC3339 created_at、scope、Argon2id `kdf`（`BackupKdfParams`：随机
+  16 字节 salt，默认 65536/3/1，open 时强制安全下界）、XChaCha20-Poly1305 `aead`
+  （`BackupAeadParams`：single nonce 或 nonce_prefix/chunk_size/chunk_count）、
+  `ciphertext`（identity）或有序 `chunks`（full）、`blake2b:` digest 及可选
+  `owner_authority`/`owner_signature`。
+- `PersonBackupEnvelope::seal` 对 identity 使用单个 AEAD，对 full 使用分块 AEAD（默认 1 MiB
+  块）。另提供 `seal_full_chunked`、`open`、`header_digest`、`verify_digest`、
+  `validate_structure`、`owner_signing_input`、`set_owner_signature` 和
+  `verify_owner_signature`。`FullBackupSealer`/`FullBackupOpener` 按 chunk_count/chunk_size
+  以有序流式块工作。identity 必须是单 nonce/单密文；full 必须是块序号精确覆盖 0..chunk_count
+  的分块。AAD 绑定 envelope profile、header digest、backup_id、revision、scope 与
+  chunk_index/chunk_count。缺块、重复、重排、截断块和 full→identity 切换均失败关闭。`open`
+  在解密前校验结构、digest 以及存在时的 owner signature。
+- `PersonBackupPayloadV1`（profile `did-ddk.person-backup-payload/v1`）含 person_id、scope、
+  created_at、person_authority、可选 recovery_authority、`BackupStoreSnapshot` 和可选
+  `other_private_data`（identity 禁止）。`seal`/`open_payload` 绑定 envelope 与 payload 的
+  scope/created_at。
+- `BackupKeyVault` 是独立的显式 export/import 扩展，不改变既有 `KeyVault` 实现。
+  `export_backup_entries()` 返回 `BackupKeyVaultEntry`：可导出 key 含
+  namespace/algorithm/public key/base64url secret；不可导出硬件 key 含 `exportable=false`、
+  元数据和原因，绝不伪造 secret。默认 `import_backup_entry` 为 `Unsupported`；
+  MemoryKeystore/FileKeystore 已实现。`DidSdk::export_backup_snapshot(&dyn BackupKeyVault)`
+  导出 KeyVault 条目、内容寻址 credential bundle、通过显式 opt-in 的
+  `DocumentStore::list_all` 默认扩展（FileDocumentStore 已实现）取得的全部 DocumentStore
+  文档、DID 文档、本地 DID 记录/handle 和 active identity。`BackupStoreSnapshot`（profile
+  `did-ddk.person-backup-store-snapshot/v1`）校验唯一性、credential 内容哈希和
+  secret/公钥一致性；不可导出条目只保留元数据。`RecoveryContext::open`/`from_payload` 只
+  暴露校验后的不可变视图，从不写入或挂接到 active DidSdk/Host 状态。
+- `did_sdk::migration` 定义 `PersonHostMigrationGrant`（profile
+  `did-ddk.person-host-migration-grant/v1`），含 migration_id、person_id、old_host/new_host、
+  challenge、issued_at、expires_at、排序后的 `MigrationGrantAction` scope 与角色签名。
+  `signing_input` 为域分离的
+  `PersonHostMigrationGrant-v1\n<canonical_json(除 signatures 外全部字段)>\n`；提供
+  `set_signature`、各角色验证 helper、`verify_authorized(recovery_authority)`（旧 Person
+  authority 或 Provider-attested recovery authority；新 HostKey 接受签名必须存在；旧 HostKey
+  可选）和 `verify_active(now, ...)`。`new_host_binding_digest` 把 migration_id 绑定到唯一
+  new Host 元组，供调用方做 replay 存储；did-sdk 无状态，不保存 migration id、challenge 或
+  worklist。`IssuancePolicyContext.issuance_reason` 为
+  `IssuanceReason::{Ordinary, HostMigrationReissue}`（默认 `Ordinary`），通过
+  `with_issuance_reason` 设置；既有签发路径仍为 ordinary。
+- Person Backup Service、Provider/Gateway/Service 迁移端点、MigrationWorklist 与 App 编排不在
+  did-sdk 内，本修订未实现。
 
 ## 4. 验证、安全不变量与失败关闭规则
 
@@ -744,7 +799,7 @@ disclosures）或 `vp_v1`（无 disclosures）的 `Ed25519Signature2020` proof�
 解析、HostKeyAgreement/delivery API 以及 HostRuntime 绑定未暴露的 HostContext 方法。第一阶段
 Person 核心 API（`did_sdk::person`，包括 Person 身份签发/验证、`PersonHostBinding` 和
 `PersonServiceRelationshipVc`）在本修订中也只有 Rust；App 注入 Host fingerprint provider 同样
-只有 Rust。Node 错误
+只有 Rust；身份备份/迁移核心与 issuance reason 字段也只有 Rust。Node 错误
 带稳定 `err.code`；Python 暴露具名 `DidSdkError` 子类。`ConfirmationUnavailable` 与
 `UserRejected` 不同，`NotFound`、`InvalidArgument`、`SigningFailed` 和 disclosure 错误在各
 绑定中保持各自命名语义。

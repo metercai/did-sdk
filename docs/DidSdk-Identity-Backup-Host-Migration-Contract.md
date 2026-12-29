@@ -2,13 +2,17 @@
 
 **English** · [简体中文](DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md)
 
-`did-sdk` 0.8.0 · Normative draft · 2026-12-29 · **For review; not implemented**
+`did-sdk` 0.8.0 · Normative draft · 2026-12-29 · **did-sdk P1/P2 core implemented; App/service flows pending**
 
 This contract specifies Person-level encrypted backup, migration of a `person_id` to a
 new Host, and automatic reissuance of still-valid old-Host VCs and anchors. It is
 self-contained; where it conflicts with [DidSdk Interface Contract](DidSdk-Interface-Contract.md)
 on backup or migration, this contract prevails. The fields and operations named here
-are normative targets; the current code does not yet implement them.
+are normative targets. The did-sdk P1/P2 core (backup envelope/crypto, store snapshot and
+recovery context, the `recovery_authority` claim, `PersonHostMigrationGrant` and the issuance
+reason) is implemented in `src/backup` and `src/migration`; the independent Person Backup
+Service, Provider/Gateway/Service migration endpoints, MigrationWorklist execution and App
+orchestration remain outside this crate.
 
 ## 1. Normative language and scope
 
@@ -345,3 +349,33 @@ retryable; two valid Hosts must never coexist.
 - [ ] every policy decision records policy id/version and has fail-closed tests;
 - [ ] recovery_authority Provider claim, grant signing and backup authorization paths follow §2/§7/§8;
 - [ ] truncated/reordered/missing chunks and full→identity downgrade are tested.
+
+## 13. did-sdk implementation status (P1/P2)
+
+Implemented in this revision:
+
+- optional Provider-issued `credentialSubject.recovery_authority` on
+  `PersonIdentityCredential` (`PersonIdentityCredentialClaims`, typed serde and issuance request);
+  it must be an Ed25519 did:key distinct from `person_authority` and `host_id`, and a missing
+  claim stays valid;
+- `did_sdk::backup`: `BackupScope`, `RecoveryPassphrase`, `PersonBackupEnvelope`
+  (`seal`/`seal_full_chunked`/`open`, header/digest and owner-signature helpers),
+  `FullBackupSealer`/`FullBackupOpener`, `PersonBackupPayloadV1`, `BackupStoreSnapshot`,
+  `BackupKeyVault` export/import extension (`MemoryKeystore`/`FileKeystore` implement it),
+  `DidSdk::export_backup_snapshot`, and the read-only `RecoveryContext`;
+- `did_sdk::migration`: `PersonHostMigrationGrant`, old/new Host types, action scope,
+  signature/expiry/new-host-binding verification helpers;
+- `IssuancePolicyContext.issuance_reason` (`Ordinary` default or `HostMigrationReissue`).
+
+Concrete wire notes: `identity` uses `ciphertext` with one XChaCha20-Poly1305 AEAD; `full`
+uses ordered `chunks` entries `{index, ciphertext}` with `nonce_prefix`, `chunk_size` and
+`chunk_count`. `owner_authority` (Ed25519 did:key) and `owner_signature` (lowercase hex) are
+optional metadata; `open` verifies a present signature. `BackupKeyVault` is separate from
+`KeyVault`; its default import is `Unsupported`. `DocumentStore::list_all` is an opt-in
+default-`Unsupported` extension implemented by `FileDocumentStore` for exporting all documents.
+
+Not implemented in this crate (follow-up): the independent Person Backup Service endpoints,
+revision/auth policy and server signature checks; Provider/Gateway/Service migration reissue
+endpoints and issuance policies; MigrationWorklist execution; App UI/orchestration and the App
+Android KeyVault backup implementation. did-sdk is stateless: the caller must persist
+`migration_id` replay bindings, one-time challenges and revision ordering.

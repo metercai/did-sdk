@@ -29,6 +29,17 @@ use thiserror::Error;
 
 use crate::{CredentialFormat, CredentialKind};
 
+/// Why an issuer is evaluating a VC issuance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IssuanceReason {
+    /// Ordinary issuance (legacy behavior; the default for every pre-existing caller).
+    #[default]
+    Ordinary,
+    /// Reissue after a Host migration grant (Provider/Service/Gateway policy may differ).
+    HostMigrationReissue,
+}
+
 /// A reference to one immutable `(policy_id, version)` VC issuance policy.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct IssuancePolicyRef {
@@ -95,6 +106,10 @@ pub struct IssuancePolicyContext {
     /// Wire credential type string (for example PersonIdentityCredential) or
     /// the native profile string.
     pub credential_type: String,
+    /// Why this issuance is happening. Existing paths default to
+    /// [`IssuanceReason::Ordinary`]; migration reissue paths set
+    /// [`IssuanceReason::HostMigrationReissue`].
+    pub issuance_reason: IssuanceReason,
 }
 
 impl IssuancePolicyContext {
@@ -120,7 +135,16 @@ impl IssuancePolicyContext {
             credential_kind,
             credential_format,
             credential_type: credential_type.into(),
+            issuance_reason: IssuanceReason::Ordinary,
         }
+    }
+
+    /// Sets the issuance reason so issuer policies can distinguish ordinary issuance from a
+    /// host-migration reissue.
+    #[must_use]
+    pub fn with_issuance_reason(mut self, issuance_reason: IssuanceReason) -> Self {
+        self.issuance_reason = issuance_reason;
+        self
     }
 
     /// Read one derived flat attribute.
@@ -389,6 +413,8 @@ pub(crate) fn requested_valid_until_from_rfc3339(value: &str) -> Result<u64, cra
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
     use super::*;
 
     struct FixedPolicy {
@@ -537,5 +563,16 @@ mod tests {
             })),
             Err(IssuancePolicyError::Configuration(_))
         ));
+    }
+
+    #[test]
+    fn issuance_reason_defaults_to_ordinary_and_can_be_set_for_migration() {
+        let ctx = context();
+        assert_eq!(ctx.issuance_reason, IssuanceReason::Ordinary);
+        let migration = ctx.with_issuance_reason(IssuanceReason::HostMigrationReissue);
+        assert_eq!(
+            migration.issuance_reason,
+            IssuanceReason::HostMigrationReissue
+        );
     }
 }

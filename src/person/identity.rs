@@ -30,7 +30,8 @@ const ANCHOR_ID_MAX_LEN: usize = 512;
 /// The `credentialSubject.profile` member carries
 /// [`PERSON_IDENTITY_CREDENTIAL_PROFILE`]; the
 /// remaining required claims are `person_id`, `person_authority`, `host_id` and `assurance`, with
-/// optional `display_name`. Extra Provider-defined attributes are allowed on the wire and are
+/// optional `display_name` and backup/migration `recovery_authority`. Extra Provider-defined
+/// attributes are allowed on the wire and are
 /// preserved by the typed wrapper's credential.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +47,14 @@ pub struct PersonIdentityCredentialClaims {
     /// Optional human-readable display name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// Optional backup/migration recovery authority Ed25519 `did:key`.
+    ///
+    /// A Provider that signs this claim attests that this independent, backup-able recovery
+    /// authority may sign a `PersonHostMigrationGrant` for this Person when the old Host is
+    /// unavailable. Missing means the lost-device recovery path is unavailable for this
+    /// credential; the offline old-Host path is unaffected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_authority: Option<String>,
 }
 
 impl PersonIdentityCredentialClaims {
@@ -63,7 +72,15 @@ impl PersonIdentityCredentialClaims {
             host_id: host_id.into(),
             assurance,
             display_name,
+            recovery_authority: None,
         }
+    }
+
+    /// Sets the optional recovery authority claim (Ed25519 did:key).
+    #[must_use]
+    pub fn with_recovery_authority(mut self, recovery_authority: Option<String>) -> Self {
+        self.recovery_authority = recovery_authority;
+        self
     }
 
     /// Validates all typed claim fields without checking the credential envelope.
@@ -93,6 +110,28 @@ impl PersonIdentityCredentialClaims {
         if let Some(display_name) = &self.display_name {
             validate_text_claim(display_name, DISPLAY_NAME_MAX_LEN)
                 .map_err(|reason| invalid("credentialSubject.display_name", reason))?;
+        }
+        if let Some(recovery_authority) = &self.recovery_authority {
+            crate::keyvault_core::crypto::decode_did_key_pubkey(recovery_authority).map_err(
+                |error| {
+                    invalid(
+                        "credentialSubject.recovery_authority",
+                        format!("must be an Ed25519 did:key: {error}"),
+                    )
+                },
+            )?;
+            if recovery_authority == &self.person_authority {
+                return Err(invalid(
+                    "credentialSubject.recovery_authority",
+                    "must differ from person_authority",
+                ));
+            }
+            if recovery_authority == &self.host_id {
+                return Err(invalid(
+                    "credentialSubject.recovery_authority",
+                    "must differ from host_id",
+                ));
+            }
         }
         Ok(())
     }
@@ -262,12 +301,23 @@ fn parse_claims(
             ));
         }
     };
+    let recovery_authority = match subject.get("recovery_authority") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => {
+            return Err(invalid(
+                "credentialSubject.recovery_authority",
+                "must be a string when present",
+            ));
+        }
+    };
     Ok(PersonIdentityCredentialClaims {
         person_id,
         person_authority,
         host_id,
         assurance,
         display_name,
+        recovery_authority,
     })
 }
 
@@ -284,6 +334,8 @@ pub struct PersonIdentityCredentialIssueRequest {
     pub assurance: PersonAssurance,
     /// Optional display name.
     pub display_name: Option<String>,
+    /// Optional backup/migration recovery authority Ed25519 `did:key`.
+    pub recovery_authority: Option<String>,
     /// Optional RFC3339 expiration date of the credential.
     pub expiration_date: Option<String>,
 }
@@ -303,6 +355,7 @@ impl PersonIdentityCredentialIssueRequest {
             host_id: host_id.into(),
             assurance,
             display_name,
+            recovery_authority: None,
             expiration_date: None,
         }
     }
@@ -329,6 +382,7 @@ impl DidSdk {
             host_id: request.host_id,
             assurance: request.assurance,
             display_name: request.display_name,
+            recovery_authority: request.recovery_authority,
         };
         claims
             .validate()
@@ -360,6 +414,12 @@ impl DidSdk {
         );
         if let Some(display_name) = &claims.display_name {
             subject.insert("display_name".into(), Value::String(display_name.clone()));
+        }
+        if let Some(recovery_authority) = &claims.recovery_authority {
+            subject.insert(
+                "recovery_authority".into(),
+                Value::String(recovery_authority.clone()),
+            );
         }
         let generic_request = ServiceCredentialRequest {
             credential_type: PERSON_IDENTITY_CREDENTIAL_TYPE.into(),
@@ -407,6 +467,7 @@ mod tests {
             host_id: crate::host::identity::host_id_from_key_seed(&[0x22; 32]),
             assurance: PersonAssurance::phase1_simple(),
             display_name: None,
+            recovery_authority: None,
         };
         let value = serde_json::to_value(&claims).unwrap();
         assert!(value.get("display_name").is_none());
@@ -424,6 +485,7 @@ mod tests {
             host_id,
             assurance: PersonAssurance::phase1_simple(),
             display_name: None,
+            recovery_authority: None,
         };
         assert!(matches!(
             claims.validate(),
@@ -432,5 +494,49 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn recovery_authority_is_optional_and_must_be_a_distinct_did_key() {
+        let host_id = crate::host::identity::host_id_from_key_seed(&[0x22; 32]);
+        let authority = crate::host::identity::host_id_from_key_seed(&[0x21; 32]);
+        let recovery = crate::host::identity::host_id_from_key_seed(&[0x23; 32]);
+        let mut claims = PersonIdentityCredentialClaims {
+            person_id: PersonId::parse("person:abc").unwrap(),
+            person_authority: authority.clone(),
+            host_id: host_id.clone(),
+            assurance: PersonAssurance::phase1_simple(),
+            display_name: None,
+            recovery_authority: None,
+        };
+        assert!(
+            serde_json::to_value(&claims)
+                .unwrap()
+                .get("recovery_authority")
+                .is_none()
+        );
+        claims.validate().unwrap();
+
+        claims.recovery_authority = Some(recovery.clone());
+        claims.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&claims).unwrap()["recovery_authority"],
+            recovery
+        );
+        for (value, field) in [
+            (
+                "not-a-did".to_string(),
+                "credentialSubject.recovery_authority",
+            ),
+            (authority, "credentialSubject.recovery_authority"),
+            (host_id, "credentialSubject.recovery_authority"),
+        ] {
+            claims.recovery_authority = Some(value);
+            assert!(matches!(
+                claims.validate(),
+                Err(PersonIdentityCredentialError::InvalidField { field: failed, .. })
+                    if failed == field
+            ));
+        }
     }
 }

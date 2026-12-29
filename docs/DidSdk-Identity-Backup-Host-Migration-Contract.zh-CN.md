@@ -2,7 +2,7 @@
 
 [English](DidSdk-Identity-Backup-Host-Migration-Contract.md) · **简体中文**
 
-`did-sdk` 0.8.0 · 规范性草案 · 2026-12-29 · **待评审，尚未实现**
+`did-sdk` 0.8.0 · 规范性草案 · 2026-12-29 · **did-sdk P1/P2 核心已实现；App/服务流程待实现**
 
 本文件是 did-sdk 的身份备份与 Host 迁移的规范性契约。它定义：Person 级加密备份的
 内容与格式、备份口令的边界、独立 Person 备份服务的抽象、`person_id` 保持不变的
@@ -10,7 +10,10 @@ Host 迁移，以及旧 Host 仍有效的 VC / anchor 在新 Host 下的自动�
 
 本契约不修改 [DidSdk 接口契约](DidSdk-Interface-Contract.zh-CN.md) 的既有类型和语义；
 若与本文件冲突，以本文件对备份与迁移的规定为准。本文的字段、类型和操作名是规范
-目标，当前代码尚未实现这些接口。
+目标。did-sdk P1/P2 核心（备份 envelope/加密、store 快照与 recovery context、
+`recovery_authority` claim、`PersonHostMigrationGrant` 与 issuance reason）已在
+`src/backup` 与 `src/migration` 实现；独立 Person Backup Service、Provider/Gateway/Service
+迁移端点、MigrationWorklist 执行与 App 编排仍在本 crate 之外。
 
 ## 1. 规范性语言与范围
 
@@ -380,3 +383,31 @@ Address 重绑 / Service 关系重签`。
 - [ ] 所有 policy 决策记录 policy id/version，并有 fail-closed 测试；
 - [ ] `recovery_authority` 的 Provider claim、grant 签名和备份授权路径符合 §2/§7/§8；
 - [ ] full 的分块重排/截断/缺块/降级 testing。
+
+## 13. did-sdk 实现状态（P1/P2）
+
+本修订已实现：
+
+- `PersonIdentityCredential` 上 Provider 签发的可选 `credentialSubject.recovery_authority`
+  （`PersonIdentityCredentialClaims`、typed serde 与签发请求）；必须是不同于
+  `person_authority` 和 `host_id` 的 Ed25519 did:key，缺少该 claim 仍有效；
+- `did_sdk::backup`：`BackupScope`、`RecoveryPassphrase`、`PersonBackupEnvelope`
+  （`seal`/`seal_full_chunked`/`open`、header/digest 与 owner signature helper）、
+  `FullBackupSealer`/`FullBackupOpener`、`PersonBackupPayloadV1`、`BackupStoreSnapshot`、
+  `BackupKeyVault` export/import 扩展（`MemoryKeystore`/`FileKeystore` 已实现）、
+  `DidSdk::export_backup_snapshot` 与只读 `RecoveryContext`；
+- `did_sdk::migration`：`PersonHostMigrationGrant`、old/new Host 类型、action scope、
+  签名/过期/new-host 绑定验证 helper；
+- `IssuancePolicyContext.issuance_reason`（默认 `Ordinary`，或 `HostMigrationReissue`）。
+
+具体 wire 注记：`identity` 使用 `ciphertext` 单个 XChaCha20-Poly1305 AEAD；`full` 使用有序
+`chunks`（`{index, ciphertext}`），并含 `nonce_prefix`、`chunk_size`、`chunk_count`。
+`owner_authority`（Ed25519 did:key）与 `owner_signature`（小写 hex）是可选元数据；存在时
+`open` 会验证。`BackupKeyVault` 独立于 `KeyVault`，默认 import 返回 `Unsupported`。
+`DocumentStore::list_all` 是默认 `Unsupported` 的 opt-in 扩展，`FileDocumentStore` 已实现，
+用于导出全部文档。
+
+本 crate 未实现（后续）：独立 Person Backup Service 端点、revision/认证策略与服务端验签；
+Provider/Gateway/Service 迁移重签端点和签发策略；MigrationWorklist 执行；App UI/编排以及
+App 的 Android KeyVault 备份实现。did-sdk 无状态：调用方必须持久化 `migration_id` replay
+绑定、一次性 challenge 与 revision 顺序。

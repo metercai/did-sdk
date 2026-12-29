@@ -53,6 +53,11 @@ profile VC 组装、链访问）由外部 SDK 提供，不在本仓库范围内�
   `credential.person-identity/v1` 与 `credential.person-service-relationship/v1` W3C VC helper、
   Provider 策略输入、基于 `host.principal-binding/v2` 的 `PersonHostBinding`，以及组合式失败
   关闭 Person 身份链验证 helper。具体 Provider 与 Provider Registry 仍在 did-sdk 之外。
+- **身份备份 / Host 迁移核心（P1/P2）**：`did_sdk::backup` 提供 Argon2id +
+  XChaCha20-Poly1305 的 `PersonBackupEnvelope`（identity 单 AEAD / full 分块 AEAD）、快照、
+  `BackupKeyVault` 导出扩展与只读 `RecoveryContext`；`did_sdk::migration` 提供规范的
+  `PersonHostMigrationGrant` 签名/验证。PersonIdentityCredential claim 含可选
+  `recovery_authority`。备份服务与 App/Provider 迁移流程仍在 did-sdk 之外。
 
 ## 确认处理器
 
