@@ -6,9 +6,14 @@
 //! challenge decisions.
 
 pub mod grant;
+pub mod reissue;
 
 pub use grant::{
     MigrationGrantAction, MigrationGrantError, MigrationGrantSignatures, MigrationGrantSignerRole,
     MigrationNewHost, MigrationOldHost, PERSON_HOST_MIGRATION_GRANT_PROFILE,
     PERSON_HOST_MIGRATION_GRANT_SIGNING_DOMAIN, PersonHostMigrationGrant,
+};
+pub use reissue::{
+    PersonIdentityReissueDecision, PersonIdentityReissueError, PersonIdentityReissueInput,
+    PersonIdentityReissuePlan,
 };

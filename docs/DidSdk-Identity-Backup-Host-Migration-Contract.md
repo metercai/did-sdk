@@ -410,6 +410,11 @@ Implemented in this revision:
 - `did_sdk::migration`: `PersonHostMigrationGrant`, old/new Host types, action scope,
   signature/expiry/new-host-binding verification helpers;
 - `IssuancePolicyContext.issuance_reason` (`Ordinary` default or `HostMigrationReissue`).
+- `DidSdk::evaluate_person_identity_reissue` validates the old PersonIdentityCredential,
+  `IssuedVc` anchor, Provider policy, old PersonHostBinding and grant bindings/signatures/
+  recovery-authority claim/expiry/replay and returns a typed
+  `PersonIdentityReissueDecision::Issue(PersonIdentityReissuePlan { request, ... })` (or
+  `AlreadyIssued`) without revoking, signing or issuing.
 
 Concrete wire notes: `identity` uses `ciphertext` with one XChaCha20-Poly1305 AEAD; `full`
 uses ordered `chunks` entries `{index, ciphertext}` with `nonce_prefix`, `chunk_size` and

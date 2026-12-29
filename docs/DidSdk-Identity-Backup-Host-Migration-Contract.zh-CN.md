@@ -439,6 +439,11 @@ Address 重绑 / Service 关系重签`。
 - `did_sdk::migration`：`PersonHostMigrationGrant`、old/new Host 类型、action scope、
   签名/过期/new-host 绑定验证 helper；
 - `IssuancePolicyContext.issuance_reason`（默认 `Ordinary`，或 `HostMigrationReissue`）。
+- `DidSdk::evaluate_person_identity_reissue` 验证旧 PersonIdentityCredential、`IssuedVc`
+  anchor、Provider 策略、旧 PersonHostBinding 以及 grant 绑定/签名/recovery authority
+  claim/有效期/replay，返回 typed
+  `PersonIdentityReissueDecision::Issue(PersonIdentityReissuePlan { request, ... })`（或
+  `AlreadyIssued`），不撤销、签名或签发。
 
 具体 wire 注记：`identity` 使用 `ciphertext` 单个 XChaCha20-Poly1305 AEAD；`full` 使用有序
 `chunks`（`{index, ciphertext}`），并含 `nonce_prefix`、`chunk_size`、`chunk_count`。

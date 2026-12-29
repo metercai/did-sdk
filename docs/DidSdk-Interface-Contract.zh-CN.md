@@ -720,6 +720,19 @@ profile 标记为必须配置策略。
   worklist。`IssuancePolicyContext.issuance_reason` 为
   `IssuanceReason::{Ordinary, HostMigrationReissue}`（默认 `Ordinary`），通过
   `with_issuance_reason` 设置；既有签发路径仍为 ordinary。
+- `DidSdk::evaluate_person_identity_reissue(&PersonIdentityReissueInput)` 是 Provider 侧 Host
+  迁移重签验证辅助（`did_sdk::migration::reissue`）。它匹配 grant 的 `person_id` 与
+  `old_host`（`host_id`、`host_key_binding_hash`、`person_authority`）到旧 credential 和旧
+  `PersonHostBinding`，要求 new HostID/new Person authority 不同，要求 grant 的 recovery
+  authority 签名与旧 credential 的 `recovery_authority` claim 相符，验证 grant 签名与 `now`
+  时有效期，并调用 `verify_person_identity_chain` 检查旧 VC proof、`IssuedVc` anchor
+  绑定/当前性、Provider 策略与旧 PersonHostBinding。调用方提供的
+  `recorded_new_host_binding_digest` 使重试幂等（`AlreadyIssued`）或检测冲突；返回
+  `PersonIdentityReissueDecision::Issue(PersonIdentityReissuePlan { request, old_anchor_id,
+  old_vc_hash, new_host_binding_digest, ... })`，但不撤销、签名、签发或访问网络。request
+  保留 `person_id`、`assurance`、`display_name` 与可选 `recovery_authority`，使用新
+  host/authority，并把 `expiration_date` 限制为旧剩余有效期与可选 `expiration_date_cap`
+  的更早者。
 - Person Backup Service、Provider/Gateway/Service 迁移端点、MigrationWorklist 与 App 编排不在
   did-sdk 内，本修订未实现。
 

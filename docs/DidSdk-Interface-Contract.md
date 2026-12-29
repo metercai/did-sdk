@@ -786,6 +786,20 @@ This revision implements its did-sdk P1/P2 core in `did_sdk::backup` and `did_sd
   does not store migration ids, challenges or a worklist. `IssuancePolicyContext.issuance_reason`
   is `IssuanceReason::{Ordinary, HostMigrationReissue}` (default `Ordinary`) via
   `with_issuance_reason`; existing issuance paths remain ordinary.
+- `DidSdk::evaluate_person_identity_reissue(&PersonIdentityReissueInput)` is the Provider-side
+  Host-migration reissue validator (`did_sdk::migration::reissue`). It matches
+  `grant.person_id` and `old_host` (`host_id`, `host_key_binding_hash`, `person_authority`) to the
+  old credential and `PersonHostBinding`, requires a distinct new HostID/new Person authority,
+  requires a grant recovery-authority signature to match the old credential's
+  `recovery_authority` claim, verifies grant signatures/expiry at `now`, and calls
+  `verify_person_identity_chain` for the old VC proof, `IssuedVc` anchor binding/currentness,
+  Provider policy and old PersonHostBinding. The caller-supplied
+  `recorded_new_host_binding_digest` makes retries idempotent (`AlreadyIssued`) or detects
+  conflicts. It returns `PersonIdentityReissueDecision::Issue(PersonIdentityReissuePlan {
+  request, old_anchor_id, old_vc_hash, new_host_binding_digest, ... })`; it does not revoke,
+  sign, issue or call any network. The request preserves `person_id`, `assurance`,
+  `display_name` and the optional `recovery_authority`, uses the new host/authority, and caps
+  `expiration_date` to the old remaining expiry and the optional `expiration_date_cap`.
 - The Person Backup Service, Provider/Gateway/Service migration endpoints, MigrationWorklist and
   App orchestration are outside did-sdk and are not implemented here.
 
