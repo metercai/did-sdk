@@ -158,6 +158,7 @@ chunks = ordered [{ index, ciphertext }] AEAD chunks (full; [] for identity)
 digest = "blake2b:" + lowercase hex BLAKE2b-256(canonical digest input)
 owner_authority = optional Ed25519 did:key that produced owner_signature
 recovery_authority = optional Ed25519 did:key, distinct from owner_authority
+backup_access_authority = optional passphrase-derived read-only access Ed25519 did:key, distinct from owner_authority and recovery_authority
 owner_signature = optional 64-byte Ed25519 signature (lowercase hex) over owner_signing_input
 ```
 
@@ -169,8 +170,9 @@ exactly `profile`, `backup_id`, `revision` (number), `created_at`, `scope` (`ide
 lowercase hex of BLAKE2b-256 over the canonical JSON of
 `{ "header_digest": <header_digest string>, "ciphertext": <string or null>, "chunks": [ { "index": <u32>, "ciphertext": <string> }, ... ] }`.
 Both `ciphertext` and `chunks` are always present in this digest input (`chunks` is `[]` for
-identity and `ciphertext` is `null` for full). `recovery_authority` is optional in JSON;
-envelopes missing it remain valid and its signing-input line is `-`.
+identity and `ciphertext` is `null` for full). `recovery_authority` and
+`backup_access_authority` are optional in JSON; when either is absent its corresponding
+signing-input line is `-`.
 
 **Owner signing input.** The exact UTF-8 bytes (keeping the domain line's existing trailing LF):
 
@@ -183,16 +185,38 @@ PersonBackupEnvelope-v1-owner
 {digest}
 {owner_authority}
 {recovery_authority | -}
+{backup_access_authority | -}
 ```
 
-Each line, including the final one, ends with LF. `owner_authority` and a present
-`recovery_authority` are Ed25519 did:key values and MUST differ. The final line is `-` when
-`recovery_authority` is absent. `owner_signature` is an Ed25519 signature over these exact
-bytes by `owner_authority` (or the registered recovery authority) encoded as 64 lowercase hex
-characters. The digest, KDF/AEAD parameters, nonces/chunk data and owner/recovery authorities
-are therefore all bound without decrypting the payload; the independent service verifies
-digest and signature before any decryption. `owner_authority` and `owner_signature` are set
-together or both absent.
+Each line, including the final one, ends with LF. `owner_authority`, a present
+`recovery_authority` and a present `backup_access_authority` are Ed25519 did:key values and MUST
+all differ. The last two lines are `-` for each absent optional authority. `owner_signature` is
+an Ed25519 signature over these exact bytes by `owner_authority` (or the registered recovery
+authority) encoded as 64 lowercase hex characters. The digest, KDF/AEAD parameters, nonces/chunk
+data and owner/recovery/access authorities are therefore all bound without decrypting the
+payload; the independent service verifies digest and signature before any decryption.
+`owner_authority` and `owner_signature` are set together or both absent.
+
+**Read-only backup access authority.** `backup_access_authority` is the public DID of a
+deterministic Ed25519 read credential derived from the recovery passphrase and `backup_id`:
+
+```text
+salt = SHA-256("aimail.person-backup.access/v1\0" || backup_id-UTF8)
+seed = Argon2id(passphrase-raw-bytes, salt, m_cost=65536 KiB, t_cost=3, p_cost=1, output=32 bytes, Argon2id v0x13)
+did:key = Ed25519 public key derived from seed
+```
+
+The same passphrase and `backup_id` reproduce the same DID; a different `backup_id` produces a
+different key. The private seed is zeroizing, MUST NOT be serialized or logged and is not the
+Person authority. `PersonBackupEnvelope::seal`, `FullBackupSealer::new` and payload seal derive
+and set the public field automatically; did-sdk exposes `BackupAccessAuthority::derive`,
+`.did()`, `.sign()`/`.sign_hex()`, `backup_access_salt` and
+`verify_backup_access_signature`. The access authority may sign GET/list authentication only; it
+MUST NOT be accepted for PUT/DELETE/retire or as `owner_signature`. The Service pins it from the
+first owner-signed envelope, and that first owner signature covers it; later revisions MUST
+preserve the pinned value. Envelopes may omit the field; its signing-input line is then `-` and
+no read authority is pinned. The owner signing input is now canonical including that final line:
+owner signatures produced over the earlier shorter input do not verify and must be re-signed.
 
 `owner_signature` may be made by either `owner_authority` or the envelope's distinct
 `recovery_authority`. For a recovery-signed revision, `owner_authority` remains the pinned Person
@@ -226,18 +250,22 @@ stores only opaque ciphertext and the necessary transport metadata.
 - revision lists may be queried per Person with an opaque handle or blinded index; the
   service SHOULD NOT require plaintext `person_id` as the only lookup key.
 
-- **First upload** MUST verify the Person authority signature over `backup_id`,
-  revision, scope, digest and the `recovery_authority` public key; after verification the
-  Person authority is pinned as `owner_authority`. The service has no Person ledger and
-  does not query anchors; owner trust comes from first signature plus record pinning.
+- **First upload** MUST verify the Person authority signature over `backup_id`, revision,
+  scope, digest and the optional `recovery_authority` and `backup_access_authority` public keys;
+  after verification the Person authority is pinned as `owner_authority` and the optional
+  `backup_access_authority` is pinned for read authentication. The service has no Person ledger
+  and does not query anchors; owner trust comes from first signature plus record pinning.
 - **Subsequent revisions** MUST be signed by the same `owner_authority`, or by the
   `recovery_authority` registered on first upload (and carried as a claim in a
   Provider-issued PersonIdentityCredential). The signature MUST bind `backup_id`,
   revision, digest, scope and request nonce/time. The service MUST verify it; the owner
   cannot change.
-- **Every read/list/delete/retire MUST be authenticated**, for example with an
-  owner/recovery-authority signature over request nonce/time/backup_id. **Anonymous
-  downloads are forbidden**; a random backup_id is not authentication.
+- **Every read/list MUST be authenticated**, for example with a signature by the pinned
+  `backup_access_authority` over request nonce/time/backup_id. **Anonymous downloads are
+  forbidden**; a random backup_id is not authentication. `backup_access_authority` is read-only:
+  it MUST NOT be accepted for PUT/DELETE/retire (those remain owner/recovery-authority
+  authenticated) or as an `owner_signature`. For a legacy envelope without a pinned access
+  authority, the existing owner/recovery authentication path applies.
 - The service sees only ciphertext and minimum transport metadata (length/time/version);
   it MUST NOT log keys or attempt decryption. Encrypted-layer protections carry the
   server-side access risk.
@@ -424,9 +452,11 @@ Implemented in this revision:
 Concrete wire notes: `identity` uses `ciphertext` with one XChaCha20-Poly1305 AEAD; `full`
 uses ordered `chunks` entries `{index, ciphertext}` with `nonce_prefix`, `chunk_size` and
 `chunk_count`. `owner_authority` (Ed25519 did:key), optional `recovery_authority` (Ed25519
-did:key, distinct from owner_authority) and `owner_signature` (lowercase hex) are optional
-metadata; the owner signing input ends with the `recovery_authority`-or-`-` line; `open`
-verifies a present signature. `BackupKeyVault` is separate from
+did:key, distinct from owner_authority), optional `backup_access_authority` (passphrase-derived
+read-only Ed25519 did:key, distinct from both) and `owner_signature` (lowercase hex) are
+optional metadata; the owner signing input ends with the `recovery_authority`-or-`-` line then
+the `backup_access_authority`-or-`-` line; `open` verifies a present signature. The access
+authority is for GET/list authentication only, not writes or owner signatures. `BackupKeyVault` is separate from
 `KeyVault`; its default import is `Unsupported`. `DocumentStore::list_all` is an opt-in
 default-`Unsupported` extension implemented by `FileDocumentStore` for exporting all documents.
 

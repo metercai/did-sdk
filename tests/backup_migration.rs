@@ -9,9 +9,10 @@
 use std::sync::Arc;
 
 use did_sdk::backup::{
-    BackupAeadMode, BackupError, BackupKeyVault, BackupKeyVaultEntry, BackupScope,
-    BackupStoreSnapshot, FullBackupOpener, FullBackupSealer, PersonBackupEnvelope,
-    PersonBackupPayloadV1, RecoveryContext, RecoveryPassphrase,
+    BackupAccessAuthority, BackupAeadMode, BackupError, BackupKeyVault, BackupKeyVaultEntry,
+    BackupScope, BackupStoreSnapshot, FullBackupOpener, FullBackupSealer, PersonBackupEnvelope,
+    PersonBackupPayloadV1, RecoveryContext, RecoveryPassphrase, backup_access_salt,
+    verify_backup_access_signature,
 };
 use did_sdk::host::host_id_from_key_seed;
 use did_sdk::keyvault_core::crypto::blake2::blake2b256;
@@ -59,6 +60,41 @@ fn test_config(dir: &std::path::Path) -> DidSdkConfig {
 }
 
 #[test]
+fn backup_access_authority_derivation_is_deterministic_and_backup_scoped() {
+    let passphrase = passphrase();
+    let first = BackupAccessAuthority::derive(&passphrase, "backup-1").unwrap();
+    let again = BackupAccessAuthority::derive(&passphrase, "backup-1").unwrap();
+    let other_backup = BackupAccessAuthority::derive(&passphrase, "backup-2").unwrap();
+    let other_passphrase =
+        RecoveryPassphrase::new("another long enough recovery passphrase").unwrap();
+    let other_pass = BackupAccessAuthority::derive(&other_passphrase, "backup-1").unwrap();
+
+    assert_eq!(first.did(), again.did());
+    assert_ne!(first.did(), other_backup.did());
+    assert_ne!(first.did(), other_pass.did());
+    assert_eq!(
+        hex::encode(backup_access_salt("backup-1")),
+        "722718308c5426f2fd39a8622a2095735b0848a8f90a7e57106e339740541d5a"
+    );
+    assert_eq!(
+        hex::encode(backup_access_salt("backup-2")),
+        "9f7375f02d011c0694e3722cf6344c343fd8b6d5fa43dac1bfee47eae39bff44"
+    );
+
+    let message = b"GET /person-backups/backup-1";
+    let signature = first.sign(message);
+    assert_eq!(signature.len(), 64);
+    assert!(first.verify(message, &signature));
+    assert!(verify_backup_access_signature(
+        first.did(),
+        message,
+        &signature
+    ));
+    assert!(!first.verify(b"other request", &signature));
+    assert_eq!(first.sign_hex(message), hex::encode(signature));
+}
+
+#[test]
 fn identity_envelope_roundtrip_tamper_and_owner_signature() {
     let plaintext = b"person identity backup plaintext";
     let passphrase = passphrase();
@@ -76,6 +112,11 @@ fn identity_envelope_roundtrip_tamper_and_owner_signature() {
     assert!(envelope.chunks.is_empty());
     assert!(envelope.ciphertext.is_some());
     assert_eq!(envelope.open(&passphrase).unwrap(), plaintext);
+    let access_authority = BackupAccessAuthority::derive(&passphrase, &envelope.backup_id).unwrap();
+    assert_eq!(
+        envelope.backup_access_authority.as_deref(),
+        Some(access_authority.did())
+    );
     let header_value = json!({
         "profile": &envelope.profile,
         "backup_id": &envelope.backup_id,
@@ -116,9 +157,18 @@ fn identity_envelope_roundtrip_tamper_and_owner_signature() {
         .as_object_mut()
         .unwrap()
         .remove("recovery_authority");
-    let legacy: PersonBackupEnvelope = serde_json::from_value(legacy_wire).unwrap();
+    let legacy: PersonBackupEnvelope = serde_json::from_value(legacy_wire.clone()).unwrap();
     assert!(legacy.recovery_authority.is_none());
     assert_eq!(legacy.open(&passphrase).unwrap(), plaintext);
+    let mut legacy_without_access = legacy_wire;
+    legacy_without_access
+        .as_object_mut()
+        .unwrap()
+        .remove("backup_access_authority");
+    let legacy_no_access: PersonBackupEnvelope =
+        serde_json::from_value(legacy_without_access).unwrap();
+    assert!(legacy_no_access.backup_access_authority.is_none());
+    assert_eq!(legacy_no_access.open(&passphrase).unwrap(), plaintext);
 
     let mut tampered_ciphertext = envelope.clone();
     let mut ciphertext = tampered_ciphertext.ciphertext.take().unwrap().into_bytes();
@@ -175,13 +225,15 @@ fn identity_envelope_roundtrip_tamper_and_owner_signature() {
     assert_eq!(
         signing_input,
         format!(
-            "PersonBackupEnvelope-v1-owner\n{}\n{}\n{}\n{}\n{}\n{}\n-\n",
+            "PersonBackupEnvelope-v1-owner\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
             envelope.profile,
             envelope.backup_id,
             envelope.revision,
             envelope.scope.as_str(),
             envelope.digest,
-            authority
+            authority,
+            "-",
+            access_authority.did()
         )
         .into_bytes()
     );
@@ -199,14 +251,15 @@ fn identity_envelope_roundtrip_tamper_and_owner_signature() {
     assert_eq!(
         recovery_input,
         format!(
-            "PersonBackupEnvelope-v1-owner\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            "PersonBackupEnvelope-v1-owner\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
             with_recovery.profile,
             with_recovery.backup_id,
             with_recovery.revision,
             with_recovery.scope.as_str(),
             with_recovery.digest,
             authority,
-            recovery_authority
+            recovery_authority,
+            access_authority.did()
         )
         .into_bytes()
     );
@@ -262,6 +315,31 @@ fn identity_envelope_roundtrip_tamper_and_owner_signature() {
     invalid_recovery.recovery_authority = Some("did:web:not-a-did-key".into());
     assert!(invalid_recovery.validate_structure().is_err());
 
+    let mut invalid_access = envelope.clone();
+    invalid_access.backup_access_authority = Some("did:web:not-a-did-key".into());
+    assert!(invalid_access.validate_structure().is_err());
+
+    let mut access_same_as_owner = signed.clone();
+    access_same_as_owner.backup_access_authority = Some(authority.clone());
+    assert!(matches!(
+        access_same_as_owner.validate_structure(),
+        Err(BackupError::OwnerSignature(_))
+    ));
+
+    let mut access_same_as_recovery = with_recovery.clone();
+    access_same_as_recovery.backup_access_authority = Some(recovery_authority.clone());
+    assert!(matches!(
+        access_same_as_recovery.validate_structure(),
+        Err(BackupError::OwnerSignature(_))
+    ));
+
+    let mut tampered_access = signed.clone();
+    tampered_access.backup_access_authority = Some(host_id_from_key_seed(&[0x74; 32]));
+    assert!(matches!(
+        tampered_access.open(&passphrase),
+        Err(BackupError::OwnerSignature(_))
+    ));
+
     let mut bad_signature = signed.clone();
     bad_signature.owner_signature = Some("00".repeat(64));
     assert!(matches!(
@@ -288,6 +366,11 @@ fn full_chunked_envelope_roundtrip_streaming_and_layout_rejection() {
     assert_eq!(envelope.aead.mode, BackupAeadMode::Chunked);
     assert_eq!(envelope.chunks.len(), 3);
     assert_eq!(envelope.open(&passphrase).unwrap(), expected);
+    let full_access = BackupAccessAuthority::derive(&passphrase, "backup-full").unwrap();
+    assert_eq!(
+        envelope.backup_access_authority.as_deref(),
+        Some(full_access.did())
+    );
 
     let mut opener = FullBackupOpener::new(&envelope, &passphrase).unwrap();
     assert_eq!(opener.chunk_count(), 3);
@@ -305,6 +388,11 @@ fn full_chunked_envelope_roundtrip_streaming_and_layout_rejection() {
     }
     let streamed_envelope = sealer.finish().unwrap();
     assert_eq!(streamed_envelope.open(&passphrase).unwrap(), expected);
+    assert!(streamed_envelope.backup_access_authority.is_some());
+    assert_ne!(
+        streamed_envelope.backup_access_authority,
+        envelope.backup_access_authority
+    );
 
     let mut missing = envelope.clone();
     missing.chunks.remove(1);
@@ -380,6 +468,11 @@ fn backup_payload_scope_rules_and_full_private_data() {
     assert_eq!(
         envelope.recovery_authority.as_deref(),
         Some(recovery.as_str())
+    );
+    let payload_access = BackupAccessAuthority::derive(&passphrase, "backup-payload").unwrap();
+    assert_eq!(
+        envelope.backup_access_authority.as_deref(),
+        Some(payload_access.did())
     );
     let opened = envelope.open_payload(&passphrase).unwrap();
     assert_eq!(opened, payload);

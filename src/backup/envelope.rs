@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use super::access::BackupAccessAuthority;
 use super::crypto::{
     BACKUP_NONCE_LEN, BACKUP_NONCE_PREFIX_LEN, BACKUP_TAG_LEN, BackupAeadParams, BackupKdfParams,
     RecoveryPassphrase, aead_aad, chunk_nonce, decode_b64, decrypt_aead, encrypt_aead,
@@ -33,8 +34,8 @@ pub struct BackupChunk {
 /// `Identity` scope uses one single AEAD ciphertext and one nonce. `Full` scope uses ordered
 /// chunked AEAD in the same envelope. `digest` covers the header digest plus ciphertext/chunks;
 /// the optional owner signature covers profile, backup id, revision, scope, digest, owner
-/// authority and the optional `recovery_authority` (`-` when absent). See the backup/migration
-/// contract for the field dictionary.
+/// authority, the optional `recovery_authority` and the optional `backup_access_authority`
+/// (each `-` when absent). See the backup/migration contract for the field dictionary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersonBackupEnvelope {
@@ -69,6 +70,14 @@ pub struct PersonBackupEnvelope {
     /// `-` when absent). It must differ from `owner_authority` when both are present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_authority: Option<String>,
+    /// Optional passphrase-derived, read-only backup access authority Ed25519 did:key.
+    ///
+    /// [`Self::seal`] and [`FullBackupSealer::new`] derive it from
+    /// [`BackupAccessAuthority::derive`] (recovery passphrase + `backup_id`). It may sign
+    /// GET/list authentication only and is not the Person authority. The owner signature binds
+    /// it as the final `owner_signing_input` line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_access_authority: Option<String>,
     /// Optional lowercase hex Ed25519 signature over `owner_signing_input`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_signature: Option<String>,
@@ -93,6 +102,8 @@ impl PersonBackupEnvelope {
         validate_envelope_metadata(scope, &backup_id, revision, &created_at)?;
         match scope {
             BackupScope::Identity => {
+                let backup_access_authority =
+                    BackupAccessAuthority::derive(passphrase, &backup_id)?;
                 let kdf = BackupKdfParams::generate()?;
                 let mut nonce = [0u8; BACKUP_NONCE_LEN];
                 getrandom::fill(&mut nonce)
@@ -110,6 +121,7 @@ impl PersonBackupEnvelope {
                     digest: String::new(),
                     owner_authority: None,
                     recovery_authority: None,
+                    backup_access_authority: Some(backup_access_authority.did().to_string()),
                     owner_signature: None,
                 };
                 let header_digest = envelope.header_digest()?;
@@ -307,11 +319,40 @@ impl PersonBackupEnvelope {
         Ok(())
     }
 
+    fn validate_backup_access_authority_field(
+        &self,
+        owner_authority: Option<&str>,
+    ) -> Result<(), BackupError> {
+        if let Some(backup_access_authority) = &self.backup_access_authority {
+            crate::validate_did_field("backup_access_authority", backup_access_authority)
+                .map_err(|error| BackupError::OwnerSignature(error.to_string()))?;
+            crate::keyvault_core::crypto::decode_did_key_pubkey(backup_access_authority).map_err(
+                |error| {
+                    BackupError::OwnerSignature(format!(
+                        "backup_access_authority is not an Ed25519 did:key: {error}"
+                    ))
+                },
+            )?;
+            if owner_authority == Some(backup_access_authority.as_str()) {
+                return Err(BackupError::OwnerSignature(
+                    "backup_access_authority must differ from owner_authority".into(),
+                ));
+            }
+            if self.recovery_authority.as_deref() == Some(backup_access_authority.as_str()) {
+                return Err(BackupError::OwnerSignature(
+                    "backup_access_authority must differ from recovery_authority".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Validates envelope structure, scope/scope-mode agreement, digest format and owner
     /// metadata without performing the KDF or decryption.
     pub fn validate_structure(&self) -> Result<(), BackupError> {
         self.validate_header_fields()?;
         self.validate_recovery_authority_field(self.owner_authority.as_deref())?;
+        self.validate_backup_access_authority_field(self.owner_authority.as_deref())?;
         crate::validate_blake2b_hash_field("digest", &self.digest)
             .map_err(|error| BackupError::InvalidEnvelope(error.to_string()))?;
         match self.scope {
@@ -406,8 +447,8 @@ impl PersonBackupEnvelope {
     ///
     /// The caller signs these bytes with the Person authority or recovery authority key and sets
     /// `owner_authority`/`owner_signature` (hex). The input covers profile, backup id, revision,
-    /// scope, digest, owner authority and a final line with `recovery_authority` or `-` when the
-    /// optional field is absent.
+    /// scope, digest, owner authority, `recovery_authority` and `backup_access_authority`,
+    /// with `-` for either optional authority when absent. Both optional-authority lines end in LF.
     pub fn owner_signing_input(&self, owner_authority: &str) -> Result<Vec<u8>, BackupError> {
         crate::validate_did_field("owner_authority", owner_authority)
             .map_err(|error| BackupError::OwnerSignature(error.to_string()))?;
@@ -417,6 +458,7 @@ impl PersonBackupEnvelope {
             ))
         })?;
         self.validate_recovery_authority_field(Some(owner_authority))?;
+        self.validate_backup_access_authority_field(Some(owner_authority))?;
         let mut input = Vec::new();
         input.extend_from_slice(OWNER_SIGNATURE_DOMAIN);
         input.extend_from_slice(self.profile.as_bytes());
@@ -432,6 +474,13 @@ impl PersonBackupEnvelope {
         input.extend_from_slice(owner_authority.as_bytes());
         input.push(b'\n');
         input.extend_from_slice(self.recovery_authority.as_deref().unwrap_or("-").as_bytes());
+        input.push(b'\n');
+        input.extend_from_slice(
+            self.backup_access_authority
+                .as_deref()
+                .unwrap_or("-")
+                .as_bytes(),
+        );
         input.push(b'\n');
         Ok(input)
     }
@@ -586,6 +635,7 @@ impl FullBackupSealer {
             ));
         }
         validate_envelope_metadata(BackupScope::Full, &backup_id, revision, &created_at)?;
+        let backup_access_authority = BackupAccessAuthority::derive(passphrase, &backup_id)?;
         let kdf = BackupKdfParams::generate()?;
         let mut nonce_prefix = [0u8; BACKUP_NONCE_PREFIX_LEN];
         getrandom::fill(&mut nonce_prefix)
@@ -603,6 +653,7 @@ impl FullBackupSealer {
             digest: String::new(),
             owner_authority: None,
             recovery_authority: None,
+            backup_access_authority: Some(backup_access_authority.did().to_string()),
             owner_signature: None,
         };
         envelope.validate_header_fields()?;

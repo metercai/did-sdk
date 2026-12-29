@@ -69,8 +69,10 @@ assembly and chain access) are provided by outside SDKs and are outside this rep
   Argon2id + XChaCha20-Poly1305 `PersonBackupEnvelope` (identity single AEAD / full chunked
   AEAD), snapshots, the `BackupKeyVault` export extension and read-only `RecoveryContext`;
   `did_sdk::migration` provides canonical `PersonHostMigrationGrant` signing/verification.
-  The Person IdentityCredential claims include optional `recovery_authority`. The backup
-  service and App/provider migration flows remain outside did-sdk.
+  The Person IdentityCredential claims include optional `recovery_authority`. Backups also expose
+  a passphrase-derived read-only `BackupAccessAuthority` for GET/list authentication (never
+  writes or the Person authority). The backup service and App/provider migration flows remain
+  outside did-sdk.
 
 ## Confirmation handler
 

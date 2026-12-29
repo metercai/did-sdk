@@ -171,6 +171,7 @@ chunks         = 有序 [{ index, ciphertext }] AEAD chunks（full；identity �
 digest         = "blake2b:" + 小写 hex(BLAKE2b-256(canonical digest input))
 owner_authority = 可选 Ed25519 did:key，产生 owner_signature 的 authority
 recovery_authority = 可选 Ed25519 did:key，必须不同于 owner_authority
+backup_access_authority = 可选 passphrase 派生的只读访问 Ed25519 did:key，必须不同于 owner_authority 和 recovery_authority
 owner_signature = 可选 64 字节 Ed25519 签名（小写 hex），覆盖 owner_signing_input
 ```
 
@@ -181,8 +182,8 @@ owner_signature = 可选 64 字节 Ed25519 签名（小写 hex），覆盖 owner
 `digest` = `blake2b:` + 小写 hex(BLAKE2b-256(`canonical_json` of
 `{ "header_digest": <header_digest string>, "ciphertext": <string or null>, "chunks": [ { "index": <u32>, "ciphertext": <string> }, ... ] }`))。
 此 digest input 中 `ciphertext` 与 `chunks` 始终存在（identity 的 `chunks` 为 `[]`，full 的
-`ciphertext` 为 `null`）。`recovery_authority` 在 JSON 中可选；缺少它的旧 envelope 仍有效，
-其签名输入最后一行为 `-`。
+`ciphertext` 为 `null`）。`recovery_authority` 与 `backup_access_authority` 在 JSON 中可选；
+任一缺省时其对应签名输入行为 `-`。
 
 **Owner 签名输入。** 精确 UTF-8 字节（域行现有末尾 LF 保持不变）：
 
@@ -195,14 +196,35 @@ PersonBackupEnvelope-v1-owner
 {digest}
 {owner_authority}
 {recovery_authority | -}
+{backup_access_authority | -}
 ```
 
-每一行（包括最后一行）都以 LF 结尾。`owner_authority` 与存在时的 `recovery_authority` 都是
-Ed25519 did:key，且必须不同。`recovery_authority` 缺省时最后一行为 `-`。`owner_signature`
-是 `owner_authority`（或已登记的 recovery authority）对上述精确字节的 Ed25519 签名，
-编码为 64 个小写 hex 字符。因此 digest、KDF/AEAD 参数、nonce/分块数据以及 owner/recovery
-authority 都在不解密 payload 的范围内被绑定；独立服务在解密前验证 digest 与签名。
-`owner_authority` 与 `owner_signature` 必须同时存在或同时缺省。
+每一行（包括最后一行）都以 LF 结尾。`owner_authority`、存在时的 `recovery_authority` 与
+存在时的 `backup_access_authority` 都是 Ed25519 did:key，且必须两两不同。后两行在对应可选
+authority 缺省时为 `-`。`owner_signature` 是 `owner_authority`（或已登记的 recovery authority）
+对上述精确字节的 Ed25519 签名，编码为 64 个小写 hex 字符。因此 digest、KDF/AEAD 参数、
+nonce/分块数据以及 owner/recovery/access authority 都在不解密 payload 的范围内被绑定；
+独立服务在解密前验证 digest 与签名。`owner_authority` 与 `owner_signature` 必须同时存在
+或同时缺省。
+
+**只读备份访问 authority。** `backup_access_authority` 是由 recovery passphrase 与 `backup_id`
+确定性派生的 Ed25519 只读凭证公钥 DID：
+
+```text
+salt = SHA-256("aimail.person-backup.access/v1\0" || backup_id UTF-8 字节)
+seed = Argon2id(passphrase 原始字节, salt, m_cost=65536 KiB, t_cost=3, p_cost=1, 输出 32 字节, Argon2id v0x13)
+did:key = 由 seed 派生的 Ed25519 公钥
+```
+
+相同 passphrase 与 `backup_id` 重现同一 DID；不同 `backup_id` 产生不同 key。私有 seed 放在
+zeroizing 内存中，不得序列化或记录日志，也不是 Person authority。`PersonBackupEnvelope::seal`、
+`FullBackupSealer::new` 与 payload seal 会自动派生并写入该公开字段；did-sdk 暴露
+`BackupAccessAuthority::derive`、`.did()`、`.sign()`/`.sign_hex()`、`backup_access_salt`、
+`verify_backup_access_signature`。该 access authority 只能签 GET/list 认证，不得用于
+PUT/DELETE/retire 或 `owner_signature`。Service 从首次 owner-signed envelope 上固定该字段，
+首次 owner 签名覆盖它；后续 revision 必须保持该固定值。该字段可以缺省，此时签名输入该行为
+`-` 且不固定读取 authority。Owner 签名输入现已规范地包含最后一行：按此前较短输入生成的
+owner 签名不再通过验证，必须重签。
 
 `owner_signature` 可由 `owner_authority` 或 envelope 上与其不同的 `recovery_authority` 产生。
 recovery authority 签名的 revision 中，`owner_authority` 仍是已固定的 Person authority
@@ -234,17 +256,19 @@ anchor 治理规则。它只保存不透明密文和必要的传输元数据。
 - 可按 Person 查询 revision 列表；服务不应要求明文 `person_id` 作为唯一寻址键，
   可用不透明 handle 或 blinded index。
 - 每个 revision 不可变；新备份必须产生新的 `backup_id` 或更高 revision。
-- **首次上传**必须验证 Person authority 对 `backup_id`、revision、scope、digest、
-  `recovery_authority` 公钥的签名，验证通过后把该 Person authority 固定为
-  `owner_authority`。服务没有 Person 账本，不查询 anchor；owner 的信任来自首次
-  签名和之后的记录固定。
+- **首次上传**必须验证 Person authority 对 `backup_id`、revision、scope、digest 及可选
+  `recovery_authority`、`backup_access_authority` 公钥的签名，验证通过后把该 Person authority
+  固定为 `owner_authority`，并固定可选的 `backup_access_authority` 用于读取认证。服务没有
+  Person 账本，不查询 anchor；owner 的信任来自首次签名和之后的记录固定。
 - **后续 revision**必须由同一 `owner_authority` 签，或由首次上传时登记（并已在
   Provider 签发的 PersonIdentityCredential 中取得 claim）的 `recovery_authority`
   签；签名必须绑定 `backup_id`、revision、digest、scope 和请求 nonce/time。服务
   必须校验后才能接受，不能更换 owner。
-- **所有读取/list/删除/retire 都必须认证**，例如由 owner/recovery authority 对
-  请求 nonce/time/backup_id 的签名。**不允许无认证下载**；随机 backup_id 不是
-  认证替代品。
+- **所有读取/list 都必须认证**，例如由已固定的 `backup_access_authority` 对请求
+  nonce/time/backup_id 的签名。**不允许无认证下载**；随机 backup_id 不是
+  认证替代品。`backup_access_authority` 只读：不得接受它进行 PUT/DELETE/retire（这些仍需
+  owner/recovery authority 认证）或作为 `owner_signature`。缺少固定 access authority 的旧
+  envelope 走既有 owner/recovery 认证路径。
 - 服务只看到密文和必要传输元数据（长度/时间/版本）；不得记录派生密钥，不得尝试
   解密。服务端访问风险由加密层承担。
 - 必须校验 envelope digest/signature；下载方在解密前也必须校验。
@@ -452,9 +476,10 @@ Address 重绑 / Service 关系重签`。
 
 具体 wire 注记：`identity` 使用 `ciphertext` 单个 XChaCha20-Poly1305 AEAD；`full` 使用有序
 `chunks`（`{index, ciphertext}`），并含 `nonce_prefix`、`chunk_size`、`chunk_count`。
-`owner_authority`（Ed25519 did:key）、可选 `recovery_authority`（Ed25519 did:key，必须不同）
-与 `owner_signature`（小写 hex）是可选元数据；owner 签名输入最后一行为
-`recovery_authority` 或 `-`；存在时 `open` 会验证。`BackupKeyVault` 独立于 `KeyVault`，
+`owner_authority`（Ed25519 did:key）、可选 `recovery_authority`（Ed25519 did:key，必须不同）、
+可选 `backup_access_authority`（passphrase 派生的只读 Ed25519 did:key，必须与两者不同）与
+`owner_signature`（小写 hex）是可选元数据；owner 签名输入最后两行依次为
+`recovery_authority` 或 `-`、`backup_access_authority` 或 `-`；存在时 `open` 会验证。`BackupKeyVault` 独立于 `KeyVault`，
 默认 import 返回 `Unsupported`。
 `DocumentStore::list_all` 是默认 `Unsupported` 的 opt-in 扩展，`FileDocumentStore` 已实现，
 用于导出全部文档。

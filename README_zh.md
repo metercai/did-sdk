@@ -57,7 +57,9 @@ profile VC 组装、链访问）由外部 SDK 提供，不在本仓库范围内�
   XChaCha20-Poly1305 的 `PersonBackupEnvelope`（identity 单 AEAD / full 分块 AEAD）、快照、
   `BackupKeyVault` 导出扩展与只读 `RecoveryContext`；`did_sdk::migration` 提供规范的
   `PersonHostMigrationGrant` 签名/验证。PersonIdentityCredential claim 含可选
-  `recovery_authority`。备份服务与 App/Provider 迁移流程仍在 did-sdk 之外。
+  `recovery_authority`。备份还提供由 passphrase 派生的只读 `BackupAccessAuthority`，用于
+  GET/list 认证（不能写入，也不是 Person authority）。备份服务与 App/Provider 迁移流程仍在
+  did-sdk 之外。
 
 ## 确认处理器
 

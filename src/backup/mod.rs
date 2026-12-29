@@ -10,6 +10,7 @@
 //! index and total chunk count. A full envelope can never be downgraded to identity: scope,
 //! AEAD mode and chunk metadata are all bound by the digest and AEAD AAD.
 
+pub mod access;
 pub mod crypto;
 pub mod envelope;
 pub mod payload;
@@ -18,6 +19,11 @@ pub mod snapshot;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use access::{
+    BACKUP_ACCESS_ARGON2_M_COST, BACKUP_ACCESS_ARGON2_P_COST, BACKUP_ACCESS_ARGON2_T_COST,
+    BACKUP_ACCESS_DOMAIN, BackupAccessAuthority, backup_access_salt,
+    verify_backup_access_signature,
+};
 pub use crypto::{
     BACKUP_AEAD_ALG, BACKUP_KDF_ALG, BackupAeadMode, BackupAeadParams, BackupKdfParams,
     MIN_RECOVERY_PASSPHRASE_BYTES, RecoveryPassphrase,

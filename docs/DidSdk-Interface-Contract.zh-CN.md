@@ -676,19 +676,27 @@ profile 标记为必须配置策略。
   16 字节 salt，默认 65536/3/1，open 时强制安全下界）、XChaCha20-Poly1305 `aead`
   （`BackupAeadParams`：single nonce 或 nonce_prefix/chunk_size/chunk_count）、
   `ciphertext`（identity）或有序 `chunks`（full）、`blake2b:` digest 及可选
-  `owner_authority`/`recovery_authority`/`owner_signature`。`owner_authority` 与存在时的
-  `recovery_authority` 都是 Ed25519 did:key 且必须不同；缺少 `recovery_authority` 的旧
-  envelope 仍有效。Owner 签名输入依次为域 `PersonBackupEnvelope-v1-owner\n`、profile、
-  backup_id、revision、scope、digest、owner_authority，以及最后的
-  `recovery_authority` 或 `-` 行（每行 LF 结尾）；摘要和签名输入的精确规范见备份契约
-  §5.3。
+  `owner_authority`/`recovery_authority`/`backup_access_authority`/`owner_signature`。
+  `owner_authority`、存在时的 `recovery_authority` 与存在时的 `backup_access_authority` 都是
+  Ed25519 did:key 且必须两两不同；缺少可选 authority 的旧 envelope 仍有效。Owner 签名输入
+  依次为域 `PersonBackupEnvelope-v1-owner\n`、profile、backup_id、revision、scope、digest、
+  owner_authority，以及最后两行 `recovery_authority` 或 `-`、`backup_access_authority` 或
+  `-`（每行 LF 结尾）；摘要和签名输入的精确规范见备份契约 §5.3。
 - `PersonBackupEnvelope::seal` 对 identity 使用单个 AEAD，对 full 使用分块 AEAD（默认 1 MiB
   块）。另提供 `seal_full_chunked`、`open`、`header_digest`、`verify_digest`、
   `validate_structure`、`owner_signing_input`、`set_owner_signature`、
   `verify_owner_signature`（仅 owner）、`verify_owner_signature_with`、
   `verify_recovery_authority_signature` 和 `verify_owner_or_recovery_signature`
   （后三者用同一 owner 签名输入验证 recovery authority 签名）。
-  `FullBackupSealer`/`FullBackupOpener` 按 chunk_count/chunk_size
+  `BackupAccessAuthority::derive(&passphrase, backup_id)` 返回 passphrase 派生的只读
+  Ed25519 access authority（`.did()`、`.sign()`、`.sign_hex()`、`.verify()`）；
+  `backup_access_salt` 与 `verify_backup_access_signature` 也已导出。salt =
+  `SHA-256("aimail.person-backup.access/v1\0" || backup_id UTF-8 字节)`；seed =
+  Argon2id(passphrase 字节, salt, m=65536 KiB, t=3, p=1, 输出 32 字节, v0x13)；DID 为 Ed25519
+  did:key。`PersonBackupEnvelope::seal`、`FullBackupSealer::new` 与 payload seal 自动设置公开
+  `backup_access_authority`。该 authority 只能签 GET/list，不能用于 PUT/DELETE/retire 或
+  owner 签名；Service 从首次 owner-signed envelope 上固定它。私有 seed 使用 zeroizing 内存，
+  不序列化不记日志。`FullBackupSealer`/`FullBackupOpener` 按 chunk_count/chunk_size
   以有序流式块工作。identity 必须是单 nonce/单密文；full 必须是块序号精确覆盖 0..chunk_count
   的分块。AAD 绑定 envelope profile、header digest、backup_id、revision、scope 与
   chunk_index/chunk_count。缺块、重复、重排、截断块和 full→identity 切换均失败关闭。`open`
