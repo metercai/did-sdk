@@ -65,14 +65,23 @@ assembly and chain access) are provided by outside SDKs and are outside this rep
   Provider policy inputs, `PersonHostBinding` over `host.principal-binding/v2`, and the combined
   fail-closed Person identity chain verification helper. The concrete Provider and Provider
   Registry stay outside did-sdk.
-- **Identity backup / Host migration core (P1/P2)**: `did_sdk::backup` provides the
-  Argon2id + XChaCha20-Poly1305 `PersonBackupEnvelope` (identity single AEAD / full chunked
-  AEAD), snapshots, the `BackupKeyVault` export extension and read-only `RecoveryContext`;
-  `did_sdk::migration` provides canonical `PersonHostMigrationGrant` signing/verification.
-  The Person IdentityCredential claims include optional `recovery_authority`. Backups also expose
-  a passphrase-derived read-only `BackupAccessAuthority` for GET/list authentication (never
-  writes or the Person authority). The backup service and App/provider migration flows remain
-  outside did-sdk.
+- **Identity backup / Host migration v2**: `did_sdk::backup_v2` provides Person Backup Collections:
+  a signed, append-only catalog; per-Host versioned identity snapshots; date+sequence private data
+  blocks as independent AEAD objects; per-collection Argon2id/HKDF object keys; and rollback
+  rejection. A passphrase-derived read-only `BackupAccessAuthority` authenticates collection reads
+  (never writes or the Person authority). Identity snapshots migrate first; private blocks can be
+  downloaded later. `did_sdk::backup` retains the low-level `RecoveryPassphrase`,
+  `BackupStoreSnapshot`/`BackupKeyVault`, `RecoveryContext` and access-authority building blocks;
+  its v1 envelope/`BackupScope` format is retired and has no compatibility path. `did_sdk::migration`
+  provides `PersonHostMigrationGrant` signing/verification and reissue profile evaluators; the
+  Person IdentityCredential claims include optional `recovery_authority`. The backup service and
+  App/provider migration flows remain outside did-sdk.
+- **Unified issuance v2**: `did_sdk::issuance_v2` provides one Fresh/Reissue issuance pipeline under
+  an active, versioned issuer policy: shared profile validators, opaque policy-authorization
+  tokens, policy-id/version receipts, explicit anchor modes and a post-sign finalizer so an
+  EmailBindingVC Host proof is covered by the final credential hash. The default mode requires a
+  new anchor; only the explicit EmailBindingVC preserved-anchor mode may retain its existing
+  host-independent anchor with no new top-level anchor.
 
 ## Confirmation handler
 
@@ -180,4 +189,4 @@ Each release publishes all three languages for the same four targets:
 
 - [DidSdk Interface Contract](docs/DidSdk-Interface-Contract.md)
 - [Selective Disclosure Interoperability](docs/DidSdk-Interface-Contract.md#selective-disclosure)
-- [Identity Backup and Host Migration Contract](docs/DidSdk-Identity-Backup-Host-Migration-Contract.md)
+- [Identity Backup and Host Migration Contract](docs/DidSdk-Identity-Backup-Host-Migration-Contract.md) — Backup Collection v2, Host migration and unified issuance v2

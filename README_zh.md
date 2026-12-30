@@ -53,13 +53,20 @@ profile VC 组装、链访问）由外部 SDK 提供，不在本仓库范围内�
   `credential.person-identity/v1` 与 `credential.person-service-relationship/v1` W3C VC helper、
   Provider 策略输入、基于 `host.principal-binding/v2` 的 `PersonHostBinding`，以及组合式失败
   关闭 Person 身份链验证 helper。具体 Provider 与 Provider Registry 仍在 did-sdk 之外。
-- **身份备份 / Host 迁移核心（P1/P2）**：`did_sdk::backup` 提供 Argon2id +
-  XChaCha20-Poly1305 的 `PersonBackupEnvelope`（identity 单 AEAD / full 分块 AEAD）、快照、
-  `BackupKeyVault` 导出扩展与只读 `RecoveryContext`；`did_sdk::migration` 提供规范的
-  `PersonHostMigrationGrant` 签名/验证。PersonIdentityCredential claim 含可选
-  `recovery_authority`。备份还提供由 passphrase 派生的只读 `BackupAccessAuthority`，用于
-  GET/list 认证（不能写入，也不是 Person authority）。备份服务与 App/Provider 迁移流程仍在
-  did-sdk 之外。
+- **身份备份 / Host 迁移 v2**：`did_sdk::backup_v2` 提供 Person Backup Collection：签名、只追加
+  catalog；按 Host 分版本的 identity snapshot；按日期+sequence 的独立 AEAD private block；按集合
+  Argon2id/HKDF 的对象 key；以及回滚拒绝。由 passphrase 派生的只读 `BackupAccessAuthority`
+  用于集合读取认证（不能写入，也不是 Person authority）。迁移先取 identity snapshot，之后可按需
+  下载 private block。`did_sdk::backup` 保留底层 `RecoveryPassphrase`、
+  `BackupStoreSnapshot`/`BackupKeyVault`、`RecoveryContext` 与访问 authority 构建块；其 v1
+  envelope/`BackupScope` 格式已退役，无兼容路径。`did_sdk::migration` 提供
+  `PersonHostMigrationGrant` 签名/验证与重签 profile evaluator；PersonIdentityCredential claim
+  含可选 `recovery_authority`。备份服务与 App/Provider 迁移流程仍在 did-sdk 之外。
+- **统一签发 v2**：`did_sdk::issuance_v2` 在活动版本化 issuer policy 下提供唯一的 Fresh/Reissue
+  签发管线：共享 profile 验证器、不透明 policy 授权 token、含 policy id/version 的回执、显式
+  anchor mode，以及可在最终凭证 hash 前纳入 EmailBindingVC Host proof 的签后 finalizer。默认
+  mode 要求新 anchor；只有显式 EmailBindingVC preserved-anchor mode 可保留既有 Host 无关
+  anchor 且不创建新顶层 anchor。
 
 ## 确认处理器
 
@@ -149,4 +156,4 @@ VC 签发与加密存储、选择性披露与 VP 校验。说明见
 
 - [DidSdk Interface Contract](docs/DidSdk-Interface-Contract.md)
 - [Selective Disclosure Interoperability](docs/DidSdk-Interface-Contract.md#selective-disclosure)
-- [身份备份与 Host 迁移契约](docs/DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md)
+- [身份备份与 Host 迁移契约](docs/DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md) — Backup Collection v2、Host 迁移与统一签发 v2

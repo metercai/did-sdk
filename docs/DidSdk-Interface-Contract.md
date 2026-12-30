@@ -2,8 +2,9 @@
 
 **English** · [简体中文](DidSdk-Interface-Contract.zh-CN.md)
 
-`did-sdk` 0.8.0 (v8) · Normative · 2026-12-28 · core did-sdk interface contract, including
-the Phase 1 Person core amendment. See also: [Identity Backup and Host Migration Contract](DidSdk-Identity-Backup-Host-Migration-Contract.md).
+`did-sdk` 0.8.0 (v8) · Normative · 2026-12-30 · core did-sdk interface contract, including
+the Phase 1 Person core, Person Backup Collection v2 and unified issuance v2 amendments. See also:
+[Identity Backup and Host Migration Contract](DidSdk-Identity-Backup-Host-Migration-Contract.md).
 
 `did-sdk` is a client-side trust engine for DID, VC-wallet, selective-disclosure and Anchor
 evidence verification. It is a library, not a server, chain node, network daemon or registry client.
@@ -22,6 +23,8 @@ evidence verification. It is a library, not a server, chain node, network daemon
 - the Phase 1 Person core: stable `PersonId` / Person authority, `PersonIdentityCredential`,
   Provider verification/selection inputs and policy, `PersonHostBinding`, and
   `PersonServiceRelationshipVC`;
+- the Person Backup Collection v2 core (signed catalog, per-Host identity snapshots, date/sequence
+  private blocks and read-access authority) and the unified issuance v2 model;
 - the `KeyVault` and credential-store boundaries.
 
 Hosts supply key custody, credential storage, non-native DID resolution, credential-status
@@ -661,172 +664,110 @@ implementation. The bundled stores are opened through the unified `DidStore` own
 and the scope-scoped `DidStore`; HostState and the trust-roots document are document-store
 entries.
 
-### 3.6 VC issuance policy gate (issuer-side)
+### 3.6 Issuer policy and unified issuance v2
 
-did-sdk has a generic, versioned **VC issuance policy** extension point owned by the VC issuer.
-It is separate from chain-owner anchor issuance governance (which governs anchors) and from core
-signature/proof/anchor checks; chain-owner is not a global VC policy authority. No concrete policy
-is active by default: a missing registry/active policy is the legacy allow unless the issuer marks
-the profile as requiring a policy.
+did-sdk exposes an issuer-owned, versioned **VC issuance policy gate**, separate from chain-owner
+anchor governance and core signature/proof/anchor checks. Each issuer installs its own in-process
+registry; chain-owner is not a global issuance-policy authority. Pre-v2 generic helpers
+(`issue_service_vc` and its typed/native issuer paths, `issue_self_asserted_vc`,
+`issue_selective_vc` and the authority-signer hooks) retain their optional-policy behavior where
+used outside the v2 contract. Unified issuance v2 and every Host-migration reissue require an
+active registered policy and fail closed otherwise; they MUST NOT use the pre-v2
+optional-policy/`Ordinary` path as a bypass.
 
-`did_sdk::issuance_policy` (re-exported at the crate root):
+`did_sdk::issuance_policy` (re-exported at the crate root) defines:
 
-- `IssuancePolicyRef { policy_id, version }` — immutable `(policy_id, version)` policy reference.
-- `IssuancePolicyContext { issuer, subject, profile, claims, attributes, requested_valid_until,
-  credential_kind, credential_format, credential_type, issuance_reason }`. `issuance_reason` is
-  `IssuanceReason::Ordinary` (default, all existing issuance paths) or
-  `IssuanceReason::HostMigrationReissue` via `with_issuance_reason`; `profile` is the W3C
-  `credentialSubject.profile` (fallback: credential type), or the exact native provider profile.
-  `claims` is the credential-specific claim object; `subject` is derived from the first present
-  of `subject_id`, `id`, `person_id`, `service_id`, `host_id`, `delegate`, `address`, `user_id`;
-  `attributes` is a flat `BTreeMap<String, String>` view of top-level string/number/bool claim
-  fields. Issued W3C VCs use `CredentialKind::Vc` and `CredentialFormat::W3cVc`; native Provider
-  VCs use `CredentialKind::Vc` and `CredentialFormat::ProviderVc`.
-- `IssuancePolicy` trait: `policy_id()`, `version()`, and
-  `evaluate(&IssuancePolicyContext) -> IssuancePolicyDecision`.
-- `IssuancePolicyDecision`: `Allow { max_valid_until: Option<u64> }` or
-  `Deny { reason: String }`. An allow cap produces effective expiry
-  `min(requested_valid_until, max_valid_until)` (or the cap when the request has no expiry); the
-  capped value is what gets signed and included in anchor payload hashing.
-- `IssuancePolicyRegistry`: `register(Arc<dyn IssuancePolicy>)` (`policy_id` non-empty, positive
-  version, duplicates rejected), `activate(profile, IssuancePolicyRef)`, `clear_active`,
-  `require(profile)`, `clear_requirement`, `active`, `evaluate`, and `check` (Allow → optional cap,
-  Deny → error). Active selection is per exact `context.profile`. An active reference whose
-  definition is unregistered or whose policy id/version does not match fails closed
-  (`IssuancePolicyError::Unavailable`); a `require`-marked profile with no active policy also
-  fails closed; a policy `Deny` is `IssuancePolicyError::Denied`. Policy errors surface as
-  `DidSdkError::IssuancePolicy` (native provider-profile errors wrap the same error type).
+- `IssuancePolicyRef { policy_id, version }` — immutable policy reference; non-empty id, positive
+  version and unique `(id, version)` definitions.
+- `IssuanceReason::{Fresh, HostMigrationReissue, ClaimUpgrade, Renewal}` for v2, plus legacy
+  `Ordinary` for pre-v2 callers. V2 never emits `Ordinary`.
+- `IssuancePolicyContext`: the existing issuer/subject/profile/claims/attributes/
+  requested_valid_until/credential_kind/credential_format/credential_type fields plus
+  `issuance_reason`, `predecessor`, `migration_id`, `authorization_digest` and
+  `expected_new_host`. V2 W3C issuance uses `CredentialKind::Vc` and `CredentialFormat::W3cVc`.
+- `IssuancePolicy`: `policy_id()`, `version()`, `evaluate(&IssuancePolicyContext) ->
+  IssuancePolicyDecision`. `Allow { max_valid_until }` caps effective expiry to the earlier of
+  requested validity and the cap (the cap alone when no expiry was requested); `Deny` fails the
+  issuance.
+- `IssuancePolicyRegistry`: `register`, `activate`, `clear_active`, `require`,
+  `clear_requirement`, `active`, `evaluate`, `check`, `check_required` and `verify_active_ref`.
+  Selection is per exact `context.profile`. Missing/unknown/unregistered active definitions and
+  `Deny` fail closed. `check_required` has no legacy no-policy allow and returns the resolved
+  policy reference plus cap; `verify_active_ref` rechecks at signing that the installed active
+  id/version and definition match the authorization token.
 
-Wiring (all call the common gate after structural validation and before signing):
+`did_sdk::issuance_v2` is the single Fresh/Reissue W3C issuance path required by this contract.
+The [Identity Backup and Host Migration Contract §9](DidSdk-Identity-Backup-Host-Migration-Contract.md#9-unified-issuance-v2-and-observability)
+is normative for its origin, shared-check, policy, receipt, preserved-anchor and finalizer rules.
+Its public surface includes:
 
-- `DidSdk::issue_service_vc` (which also backs `issue_email_binding_vc`,
-  `issue_person_identity_credential` and `issue_person_service_relationship_vc`) and
-  `issue_self_asserted_vc` / `issue_selective_vc`: install the issuer-side registry with
-  `DidSdk::set_issuance_policy_registry(Arc<IssuancePolicyRegistry>)`; inspect or
-  `clear_issuance_policy_registry` to return to legacy no-policy. The W3C `expirationDate` is
-  capped **before** user confirmation, anchor-intent/payload hashing and signing.
-- `issue_principal_host_binding` (also `issue_person_host_binding` and
-  `issue_person_host_binding_from_claims` via `HostBindingAuthoritySigner`),
-  `issue_service_identity_binding` (`ServiceIdentityBindingAuthoritySigner`) and
-  `issue_authority_delegation` (`AuthorityDelegationAuthoritySigner`): a signer returns an
-  optional registry from the default trait method `issuance_policy_registry()`. Its default
-  `None` preserves legacy no-policy behavior. `ServiceIdentityBinding` and `AuthorityDelegation`
-  validity caps rewrite `claims.valid_until` before signing; Principal/Person HostBindings already
-  have a Host acceptance proof over the exact claims, so a cap that would change `valid_until`
-  fails closed — the issuer must apply the cap before Host acceptance.
-- Provider, Service and Gateway issuers supply their own in-process registry: register policy
-  definitions for their exact profiles (for example `credential.person-identity/v1`,
-  `credential.email-binding-vc/v1`, `credential.person-service-relationship/v1`,
-  `host.principal-binding/v2`, `credential.service-identity-binding/v2`,
-  `credential.authority-delegation/v2`, or their credential-type profile for generic service VCs),
-  activate the desired version, mark `require` where mandatory, and install it on their issuer
-  `DidSdk` / return it from their authority signer. It is issuer-side and process-local; no
-  chain-owner global VC registry is implied. Defaults (no registry or no active policy for a
-  profile) preserve all previous issuance behavior.
+- `IssuanceOrigin::{Fresh, Reissue { authorization }}`, `IssuanceReason`,
+  `PredecessorCredentialRef { vc_hash, anchor_id, issuer }`, `ReissueAuthorization { reason,
+  predecessor, authorization_digest, migration_id, expected_new_host }` and constructors
+  `host_migration`, `from_host_migration_grant`, `claim_upgrade`, `renewal`. HostMigrationReissue
+  requires migration id and expected new Host from the signed grant; ClaimUpgrade/Renewal use
+  their own evidence digest and no migration fields.
+- `IssuanceRequest` with issuer, profile, credential type, claims, requested validity, origin,
+  optional disclosure/credentialStatus data and explicit `anchor_mode`; constructors `fresh`,
+  `reissue_intent`, builder `with_anchor_mode` and `preserving_existing_anchor`.
+- `IssuanceAnchorMode::{NewAnchor, PreservedExisting}`. NewAnchor is the default and requires a
+  credential-anchor provider for both Fresh and Reissue. PreservedExisting is accepted only for
+  the explicit allowlist (currently EmailBindingVC) with its credentialStatus anchor evidence;
+  only this mode permits `anchor: None`, produces no top-level anchor and records
+  `new_anchor: None`. No profile is silently exempt.
+- Async `ReissueValidator`, `ProfileReissueDispatcher::authorize_fresh`/`authorize_reissue`, and
+  opaque, non-cloneable `AuthorizedIssuance` carrying request/context/policy/cap. Built-in
+  PersonIdentity and Service relationship validators wrap the existing profile evaluators;
+  Gateway supplies its EmailBinding validator.
+- `IssuanceReceipt` / `IssuanceResult` with policy id/version, reason, predecessor, migration
+  metadata when applicable, final credential reference and new anchor. Receipts are produced after
+  successful signing/finalization and must be persisted/replayed by the issuer ledger.
+- `DidSdk::issue_authorized_v2`, `issue_authorized_v2_profile`, `issue_fresh_service_vc_v2` and
+  `issue_fresh_service_vc_v2_profile`. The `_profile` methods take
+  `FnOnce(&mut VerifiableCredential) -> Result<(), DidSdkError> + Send`; the finalizer runs after
+  issuer proof/anchor creation but before the receipt, may only attach/replace `host_proof`, and a
+  failure or forbidden field mutation compensates a newly created anchor.
 
-### 3.7 Identity backup and Host migration core
+The shared dispatcher MUST perform the common authorization, predecessor/anchor currentness,
+Host/Person/HKB consistency, validity-cap and replay checks; profile validators add only profile
+checks. `AuthorizedIssuance` must not be reinterpreted as Fresh and its claims/cap must not be
+replaced before signing. `issue_fresh_service_vc_v2` and `issue_authorized_v2` require a new anchor
+under their default mode; only an explicit preserved-anchor token may sign with `anchor: None`.
 
-The normative backup/migration model is the
-[DidSdk Identity Backup and Host Migration Contract](DidSdk-Identity-Backup-Host-Migration-Contract.md).
-This revision implements its did-sdk P1/P2 core in `did_sdk::backup` and `did_sdk::migration`
-(re-exported at the crate root).
+The native authority-signer paths for Principal/Person HostBinding, ServiceIdentityBinding and
+AuthorityDelegation may still expose optional registries through `issuance_policy_registry()`;
+those pre-v2 authority-signing paths are outside the unified W3C issuance-v2 model.
 
-- `BackupScope::{Identity, Full}` defaults to `Identity`. `RecoveryPassphrase` is a memory-only
-  zeroizing type with no `Debug`, `Display`, serde or `Clone`; `new`/`from_bytes` require at
-  least 16 bytes and non-whitespace-only input. `PersonBackupEnvelope` has profile
-  `did-ddk.person-backup-envelope/v1`, backup_id, revision, RFC3339 created_at, scope, Argon2id
-  `kdf` (`BackupKdfParams`: random 16-byte salt; defaults 65536/3/1; safe lower bounds are
-  enforced on open), XChaCha20-Poly1305 `aead` (`BackupAeadParams`: single nonce or
-  nonce_prefix/chunk_size/chunk_count), `ciphertext` (identity) or ordered `chunks` (full),
-  a `blake2b:` digest and optional
-  `owner_authority`/`recovery_authority`/`backup_access_authority`/`owner_signature`.
-  `owner_authority`, a present `recovery_authority` and a present `backup_access_authority` are
-  Ed25519 did:keys and must all differ; a missing optional authority is valid for old envelopes.
-  The owner signing input is the `PersonBackupEnvelope-v1-owner\n` domain followed by profile,
-  backup_id, revision, scope, digest, owner_authority, then LF-terminated
-  `recovery_authority`-or-`-` and `backup_access_authority`-or-`-` lines; the exact digest and
-  signing-input definitions are in backup contract §5.3.
-- `PersonBackupEnvelope::seal` uses one single AEAD for identity and chunked AEAD for full
-  (default 1 MiB chunks). `seal_full_chunked`, `open`, `header_digest`, `verify_digest`,
-  `validate_structure`, `owner_signing_input`, `set_owner_signature`,
-  `verify_owner_signature` (owner-only), `verify_owner_signature_with`,
-  `verify_recovery_authority_signature` and `verify_owner_or_recovery_signature` are provided
-  (the last three verify the same owner signing input for a recovery-authority signature).
-  `BackupAccessAuthority::derive(&passphrase, backup_id)` returns the passphrase-derived,
-  read-only Ed25519 access authority (`.did()`, `.sign()`, `.sign_hex()`, `.verify()`);
-  `backup_access_salt` and `verify_backup_access_signature` are also exported. Salt is
-  `SHA-256("aimail.person-backup.access/v1\0" || backup_id-UTF8)`; seed is Argon2id(passphrase bytes,
-  salt, m=65536 KiB, t=3, p=1, output=32 bytes, v0x13); DID is Ed25519 did:key. `PersonBackupEnvelope::seal`,
-  `FullBackupSealer::new` and payload seal set the public `backup_access_authority` automatically.
-  The authority signs GET/list only and is never accepted for PUT/DELETE/retire or owner
-  signatures; the Service pins it from the first owner-signed envelope. The private seed is
-  zeroizing and is not serialized or logged. `FullBackupSealer`/`FullBackupOpener` expose ordered
-  streaming chunks with chunk_count/chunk_size fixed in the header. Identity must be single
-  with one nonce/ciphertext; full must be chunked with exact 0..chunk_count chunk indices.
-  AAD binds the envelope profile, header digest, backup_id, revision, scope and
-  chunk_index/chunk_count. Missing, duplicated, reordered or truncated chunks and
-  full→identity switches fail closed. `open` verifies structure, digest and a present owner
-  signature before decryption.
-- `PersonBackupPayloadV1` (profile `did-ddk.person-backup-payload/v1`) carries person_id,
-  scope, created_at, person_authority, optional recovery_authority, `BackupStoreSnapshot` and
-  optional `other_private_data` (identity scope forbids it). `seal`/`open_payload` bind
-  envelope and payload scope/created_at.
-- `BackupKeyVault` is a separate opt-in export/import extension and does not change existing
-  `KeyVault` implementors. `export_backup_entries()` returns `BackupKeyVaultEntry`s: exportable
-  keys carry namespace/algorithm/public key/base64url secret; non-exportable hardware keys
-  carry `exportable=false`, metadata and a reason, never a fabricated secret. Default
-  `import_backup_entry` is `Unsupported`. MemoryKeystore/FileKeystore implement it.
-  `DidSdk::export_backup_snapshot(&dyn BackupKeyVault)` exports KeyVault entries,
-  content-addressed credential bundles, all DocumentStore documents via the opt-in
-  `DocumentStore::list_all` default extension (FileDocumentStore implements it), DID documents,
-  local DID records/handles and active identity. `BackupStoreSnapshot` (profile
-  `did-ddk.person-backup-store-snapshot/v1`) validation checks uniqueness, credential content
-  hashes and secret/public-key consistency; non-exportable entries remain metadata-only.
-  `RecoveryContext::open`/`from_payload` validates and exposes only immutable views; it never
-  writes to or attaches to active DidSdk/Host state.
-- `did_sdk::migration` defines `PersonHostMigrationGrant` (profile
-  `did-ddk.person-host-migration-grant/v1`) with migration_id, person_id, old_host/new_host,
-  challenge, issued_at, expires_at, sorted `MigrationGrantAction` scope and role signatures.
-  `signing_input` is domain-separated
-  `PersonHostMigrationGrant-v1\n<canonical_json(all fields except signatures)>\n`;
-  `set_signature`, per-role verify helpers, `verify_authorized(recovery_authority)` (old Person
-  authority or Provider-attested recovery authority; required new HostKey acceptance; optional
-  old HostKey) and `verify_active(now, ...)` are provided. `new_host_binding_digest` binds
-  migration_id to one new Host tuple for caller-side replay storage; did-sdk is stateless and
-  does not store migration ids, challenges or a worklist. `IssuancePolicyContext.issuance_reason`
-  is `IssuanceReason::{Ordinary, HostMigrationReissue}` (default `Ordinary`) via
-  `with_issuance_reason`; existing issuance paths remain ordinary.
-- `DidSdk::evaluate_person_identity_reissue(&PersonIdentityReissueInput)` is the Provider-side
-  Host-migration reissue validator (`did_sdk::migration::reissue`). It matches
-  `grant.person_id` and `old_host` (`host_id`, `host_key_binding_hash`, `person_authority`) to the
-  old credential and `PersonHostBinding`, requires a distinct new HostID/new Person authority,
-  requires a grant recovery-authority signature to match the old credential's
-  `recovery_authority` claim, verifies grant signatures/expiry at `now`, and calls
-  `verify_person_identity_chain` for the old VC proof, `IssuedVc` anchor binding/currentness,
-  Provider policy and old PersonHostBinding. The caller-supplied
-  `recorded_new_host_binding_digest` makes retries idempotent (`AlreadyIssued`) or detects
-  conflicts. It returns `PersonIdentityReissueDecision::Issue(PersonIdentityReissuePlan {
-  request, old_anchor_id, old_vc_hash, new_host_binding_digest, ... })`; it does not revoke,
-  sign, issue or call any network. The request preserves `person_id`, `assurance`,
-  `display_name` and the optional `recovery_authority`, uses the new host/authority, and caps
-  `expiration_date` to the old remaining expiry and the optional `expiration_date_cap`.
-- `DidSdk::evaluate_person_service_relationship_reissue(&PersonServiceRelationshipReissueInput)`
-  is the Service-side relationship reissue validator (`did_sdk::migration::service_reissue`).
-  It checks the old relationship and its `IssuedVc` anchor via
-  `verify_person_service_relationship`, matches the grant person_id/old host and old
-  PersonHostBinding, validates grant signatures/expiry (using the optional old
-  PersonIdentityCredential's `recovery_authority` claim for a recovery-signed grant), checks the
-  current ServiceID and optional ServiceIdentityBinding, and calls `verify_person_identity_chain`
-  for the new PersonIdentityCredential, anchor, Provider policy and new PersonHostBinding. It
-  returns `PersonServiceRelationshipReissueDecision::Issue(PersonServiceRelationshipReissuePlan {
-  claims, ... })` or `AlreadyIssued` from the caller-supplied replay digest. `claims` preserves
-  the old ServiceID, Person, relationship, scope, address, request_id/confirmation_hash and
-  confirmed_at by default, changes host_id to the new Host, optionally accepts
-  `new_request_id`/`new_confirmation_hash`, and caps `valid_until` to the old remaining lifetime
-  and optional `valid_until_cap`. It does not revoke, sign, issue, call the Service endpoint or
-  decide `needs_user` policy.
-- The Person Backup Service, Provider/Gateway/Service migration endpoints, MigrationWorklist and
-  App orchestration are outside did-sdk and are not implemented here.
+### 3.7 Identity backup and Host migration core (v2)
+
+The normative model is the
+[DidSdk Identity Backup and Host Migration Contract](DidSdk-Identity-Backup-Host-Migration-Contract.md),
+including its identity-first/private-later migration order, catalog/object authentication and
+unified issuance v2. The did-sdk surface is:
+
+- `did_sdk::backup_v2`: `BackupCatalog` (profile `did-ddk.person-backup-catalog/v2`) with
+  collection/person ids, monotonic `catalog_revision`, `identity` refs, `identity_latest`,
+  `private_blocks` refs, owner/recovery/access authorities, collection KDF,
+  `previous_catalog_digest` and optional `owner_signature`; `IdentitySnapshotRef`,
+  `PrivateDataBlockRef`, `IdentitySnapshot`/`IdentitySnapshotPayload`,
+  `PrivateDataBlock`/`PrivateDataBlockPayload`, `BackupV2KdfParams`, `BackupCatalogRevisionGuard`
+  and `BackupV2Error`. Identity snapshots are per `(host_id, identity_version)` with unbroken
+  parent chains; private blocks are per `(date, timezone, sequence)` and independently AEAD
+  sealed/opened.
+- Catalogs are signed, canonical, append-only and link `previous_catalog_digest`; each revision
+  adds one immutable object. `catalog_digest`/`owner_signing_input`/`seal`/`open` and the revision
+  guard reject rollback and substitution. The object KDF/AAD/digest and catalog signature details
+  are in the contract §§4–5.
+- `did_sdk::backup` retains the low-level types reused by v2: `RecoveryPassphrase`,
+  `BackupStoreSnapshot`/`BackupKeyVault`, `RecoveryContext` and deterministic
+  `BackupAccessAuthority` for read authentication. Its v1 `BackupScope`, `PersonBackupEnvelope`,
+  `PersonBackupPayloadV1`, `FullBackupSealer`/`FullBackupOpener` and `backup_id` envelope interface
+  are retired for v2 (see §6); there is no read/convert/re-seal compatibility.
+- `did_sdk::migration` provides `PersonHostMigrationGrant` (old/new Host, action scope, challenge,
+  expiry, role signatures, domain-separated signing input, verification and
+  `new_host_binding_digest`), `recovery_authority` claim support and the profile evaluators used
+  by the issuance-v2 validators. The Person Backup Service, issuer HTTP endpoints,
+  MigrationWorklist and App orchestration remain outside did-sdk.
 
 ## 4. Verification, security invariants and fail-closed rules
 
@@ -893,15 +834,26 @@ The following invariants are normative:
 - A `PersonServiceRelationshipVC` always has top-level `anchor_id` on an existing `IssuedVc`
   anchor; no relationship-specific AnchorType, AnchorSubject or `credentialStatus.anchorId` is
   accepted as that pairing. The Service owns request once-ness and `request_id` idempotency.
-- Anchor creation that is followed by a failed signing or post-issuance validation step must be
-  compensated through `CredentialAnchorProvider::revoke_anchor`; the call never returns success
-  without a completed credential, and uncompensated failures surface
-  `DidSdkError::AnchorCompensationFailed`.
+- Anchor creation that is followed by a failed signing, profile finalizer, or post-issuance
+  validation step must be compensated through `CredentialAnchorProvider::revoke_anchor`; the
+  call never returns success without a completed credential, and uncompensated failures surface
+  `DidSdkError::AnchorCompensationFailed`. A v2 profile finalizer may only attach/replace
+  `host_proof` and runs before receipt construction.
 - Platform address key agreement must not weaken key isolation: `ensure_address_key_agreement`
   returns only public data, a platform override must bind its stable X25519 KeyId to the address
   key without exporting private material, and `x25519_agree` must keep rejecting
   non-contributory shared secrets and zeroize returned `DerivedSecret` bytes. Bundled
   seed-derived `derive_x25519` behavior is unchanged.
+- V2 Fresh and Reissue require an active registered issuer policy; missing/unknown/denied policy
+  fails before signing, completed issuance returns a policy-id/version receipt, and Reissue cannot
+  bypass the Fresh policy context or be reinterpreted as Fresh. The default NewAnchor mode
+  requires an anchor provider for both origins; only the explicit EmailBindingVC preserved-anchor
+  mode may sign without a new anchor, and its receipt has no `new_anchor`.
+- Backup Collection v2 catalogs are signed, immutable revisions with rollback rejection and
+  object/catalog cross-binding. Identity snapshots and private blocks remain independently
+  authenticated; no private block is required to perform identity recovery. No v1
+  `PersonBackupEnvelope`/`BackupScope`/`backup_id` format is read, converted, served or used as a
+  fallback.
 
 ## 5. Configuration and distribution
 
@@ -948,6 +900,11 @@ The following are removed and have no compatibility path:
   only HostKeyAgreement and `host.license-delivery/v1`.
 - **Scalar trust roots** (`attestation_trust_root`) and source-bound trust selectors. The only
   source is the Host-signed `host-trust-roots` document.
+- **v1 Person backup envelopes**: `BackupScope`, `PersonBackupEnvelope`, `PersonBackupPayloadV1`,
+  `FullBackupSealer`/`FullBackupOpener`, the `backup_id`-keyed envelope interface and single/
+  chunked envelope format. There is no read/convert/re-seal compatibility path. Low-level
+  `RecoveryPassphrase`, `BackupStoreSnapshot`, `BackupKeyVault`, `RecoveryContext` and the
+  deterministic `BackupAccessAuthority` remain used by v2.
 
 ## 7. References
 

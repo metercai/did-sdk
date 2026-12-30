@@ -2,7 +2,7 @@
 
 [English](DidSdk-Interface-Contract.md) · **简体中文**
 
-`did-sdk` 0.8.0 (v8) · 规范性 · 2026-12-28 · did-sdk 核心接口契约（包含第一阶段 Person 核心修订）。另见：[身份备份与 Host 迁移契约](DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md)。
+`did-sdk` 0.8.0 (v8) · 规范性 · 2026-12-30 · did-sdk 核心接口契约（包含第一阶段 Person 核心、Person Backup Collection v2 与统一签发 v2 修订）。另见：[身份备份与 Host 迁移契约](DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md)。
 
 `did-sdk` 是用于 DID、VC wallet、选择性披露和宿主提供 Anchor 证据验证的客户端信任引擎。它是库，不是服务器、链节点、网络守护进程或注册表客户端。
 
@@ -18,6 +18,7 @@
 - 用于宿主提供 Anchor 证据的 `AnchorVerifier`、凭证 profile 定义和凭证哈希；
 - 第一阶段 Person 核心：稳定 `PersonId` / Person authority、`PersonIdentityCredential`、
   Provider 验证/选择输入与策略、`PersonHostBinding` 和 `PersonServiceRelationshipVC`；
+- Person Backup Collection v2 核心（签名 catalog、按 Host 身份快照、按日期/sequence 的私有数据块与只读访问 authority）以及统一签发 v2 模型；
 - `KeyVault` 与凭证存储边界。
 
 宿主通过本契约定义的扩展点提供密钥保管、凭证存储、非原生 DID 解析、凭证状态解析和用户确认。
@@ -605,157 +606,102 @@ seed 派生的平台 vault 可以让 `derive_x25519` 继续返回 `Unsupported`�
 `did_sdk::store` 定义 `DocumentStore`、`DocumentKey`、`DocumentKind`、`StoreConfig`、`StoreScope`
 和带 scope 的 `DidStore`；HostState 与 trust-roots 文档是 document-store 条目。
 
-### 3.6 VC 签发策略门（issuer 侧）
+### 3.6 Issuer 策略与统一签发 v2
 
-did-sdk 提供通用、带版本的 **VC 签发策略**扩展点，归属 VC issuer。它独立于 chain-owner 的
-anchor 签发治理（后者治理 anchor）以及核心签名/proof/anchor 检查；chain-owner 不是全局 VC
-策略权威。默认没有具体策略生效：没有 registry/活动策略时是兼容的 allow，除非 issuer 将某个
-profile 标记为必须配置策略。
+did-sdk 提供 issuer 自有、版本化的 **VC 签发策略门**，与 chain-owner anchor 治理以及核心签名/
+proof/anchor 检查分离。每个 issuer 安装自己的进程内 registry；chain-owner 不是全局签发策略
+权威。前 v2 通用 helper（`issue_service_vc` 及其 typed/native issuer 路径、
+`issue_self_asserted_vc`、`issue_selective_vc` 与 authority-signer hook）在 v2 契约之外保留
+可选策略行为。统一签发 v2 与所有 Host 迁移重签必须使用活动已注册策略，否则失败关闭；不得
+把前 v2 可选策略/`Ordinary` 路径作为绕过。
 
-`did_sdk::issuance_policy`（crate 根重新导出）：
+`did_sdk::issuance_policy`（crate 根重新导出）定义：
 
-- `IssuancePolicyRef { policy_id, version }` — 不可变的 `(policy_id, version)` 策略引用。
-- `IssuancePolicyContext { issuer, subject, profile, claims, attributes, requested_valid_until,
-  credential_kind, credential_format, credential_type, issuance_reason }`。
-  `issuance_reason` 默认为 `IssuanceReason::Ordinary`（所有既有签发路径），可通过
-  `with_issuance_reason` 设为 `IssuanceReason::HostMigrationReissue`。`profile` 为 W3C
-  `credentialSubject.profile`（缺失时取 credential type），或 native provider profile 精确值。
-  `claims` 为具体凭证 claim 对象；`subject` 取自 `subject_id`、`id`、`person_id`、`service_id`、
-  `host_id`、`delegate`、`address`、`user_id` 中首个存在者；`attributes` 是顶层字符串/数字/布尔
-  claim 字段的扁平 `BTreeMap<String, String>` 视图。已签发的 W3C VC 使用
-  `CredentialKind::Vc` + `CredentialFormat::W3cVc`；native Provider VC 使用
-  `CredentialKind::Vc` + `CredentialFormat::ProviderVc`。
-- `IssuancePolicy` trait：`policy_id()`、`version()`、`evaluate(&IssuancePolicyContext) ->
-  IssuancePolicyDecision`。
-- `IssuancePolicyDecision`：`Allow { max_valid_until: Option<u64> }` 或
-  `Deny { reason: String }`。allow cap 的有效期为 `min(requested_valid_until, max_valid_until)`
-  （请求没有有效期时直接取 cap）；被 cap 的值是最终签名并参与 anchor payload 哈希的值。
-- `IssuancePolicyRegistry`：`register(Arc<dyn IssuancePolicy>)`（`policy_id` 非空、version 为正、
-  拒绝重复）、`activate(profile, IssuancePolicyRef)`、`clear_active`、`require(profile)`、
-  `clear_requirement`、`active`、`evaluate`、`check`（Allow → 可选 cap，Deny → 错误）。活动策略按
-  精确的 `context.profile` 选择。活动引用未注册或定义的 policy id/version 不匹配时失败关闭
-  （`IssuancePolicyError::Unavailable`）；被 `require` 标记但没有活动策略也失败关闭；策略返回
-  `Deny` 是 `IssuancePolicyError::Denied`。策略错误以 `DidSdkError::IssuancePolicy` 暴露（native
-  provider-profile 错误包装同一错误类型）。
+- `IssuancePolicyRef { policy_id, version }`：不可变策略引用；id 非空、version 为正，
+  `(id, version)` 定义唯一。
+- `IssuanceReason::{Fresh, HostMigrationReissue, ClaimUpgrade, Renewal}`（v2），以及供前 v2
+  调用方保留的 legacy `Ordinary`。V2 永不发出 `Ordinary`。
+- `IssuancePolicyContext`：既有 issuer/subject/profile/claims/attributes/requested_valid_until/
+  credential_kind/credential_format/credential_type 字段，加上 `issuance_reason`、
+  `predecessor`、`migration_id`、`authorization_digest`、`expected_new_host`。v2 W3C 签发使用
+  `CredentialKind::Vc` 与 `CredentialFormat::W3cVc`。
+- `IssuancePolicy`：`policy_id()`、`version()`、`evaluate(&IssuancePolicyContext) ->
+  IssuancePolicyDecision`。`Allow { max_valid_until }` 把有效有效期限制为请求有效期与 cap 的
+  较早者（请求无有效期时取 cap）；`Deny` 使签发失败。
+- `IssuancePolicyRegistry`：`register`、`activate`、`clear_active`、`require`、
+  `clear_requirement`、`active`、`evaluate`、`check`、`check_required` 与
+  `verify_active_ref`。活动选择按精确 `context.profile`；缺失/未知/未注册活动定义和 `Deny`
+  均失败关闭。`check_required` 无 legacy no-policy allow，返回已解析 policy 引用及 cap；
+  `verify_active_ref` 在签名时复核 SDK 当前安装活动 id/version 与定义均匹配授权 token。
 
-接入位置（各路径都在结构校验之后、签名之前调用公共门）：
+`did_sdk::issuance_v2` 是本契约要求的唯一 Fresh/Reissue W3C 签发路径。其 origin、共享检查、
+policy、回执、preserved anchor 与 finalizer 的规范规则见
+[身份备份与 Host 迁移契约 §9](DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md)。公开接口
+包括：
 
-- `DidSdk::issue_service_vc`（包括 `issue_email_binding_vc`、
-  `issue_person_identity_credential`、`issue_person_service_relationship_vc` 的后端路径）以及
-  `issue_self_asserted_vc` / `issue_selective_vc`：用
-  `DidSdk::set_issuance_policy_registry(Arc<IssuancePolicyRegistry>)` 安装 issuer 侧 registry；
-  `clear_issuance_policy_registry` 回到 legacy 无策略模式。W3C `expirationDate` 在用户确认、
-  anchor intent/payload 哈希与签名之前被 cap。
-- `issue_principal_host_binding`（`HostBindingAuthoritySigner`，也覆盖
-  `issue_person_host_binding` / `issue_person_host_binding_from_claims`）、
-  `issue_service_identity_binding`（`ServiceIdentityBindingAuthoritySigner`）与
-  `issue_authority_delegation`（`AuthorityDelegationAuthoritySigner`）：signer 通过默认 trait 方法
-  `issuance_policy_registry()` 返回可选 registry；默认 `None` 保持 legacy 无策略行为。
-  `ServiceIdentityBinding` 与 `AuthorityDelegation` 的 cap 会在签名前改写 `claims.valid_until`；
-  Principal/Person HostBinding 已有覆盖精确 claims 的 Host acceptance proof，若 cap 会改变
-  `valid_until` 则失败关闭——issuer 应在 Host acceptance 前应用 cap。
-- Provider、Service、Gateway issuer 自行提供进程内 registry：为其精确 profile 注册策略定义
-  （例如 `credential.person-identity/v1`、`credential.email-binding-vc/v1`、
-  `credential.person-service-relationship/v1`、`host.principal-binding/v2`、
-  `credential.service-identity-binding/v2`、`credential.authority-delegation/v2`，或通用
-  service VC 的 credential-type profile），激活所需版本，必要时 `require`，再安装到 issuer 的
-  `DidSdk` 或由 authority signer 返回。该 registry 位于 issuer 侧、进程本地，不意味着
-  chain-owner 全局 VC 注册表。默认无 registry 或无活动 profile 策略时保持全部既有签发行为。
+- `IssuanceOrigin::{Fresh, Reissue { authorization }}`、`IssuanceReason`、
+  `PredecessorCredentialRef { vc_hash, anchor_id, issuer }`、`ReissueAuthorization { reason,
+  predecessor, authorization_digest, migration_id, expected_new_host }` 及构造器
+  `host_migration`、`from_host_migration_grant`、`claim_upgrade`、`renewal`。
+  HostMigrationReissue 要求 migration id 与 expected new Host 来自签名 grant；
+  ClaimUpgrade/Renewal 使用各自证据摘要且无迁移字段。
+- `IssuanceRequest`：issuer、profile、credential type、claims、requested validity、origin、
+  可选 disclosure/credentialStatus 数据与显式 `anchor_mode`；构造器 `fresh`、
+  `reissue_intent`，builder `with_anchor_mode` 与 `preserving_existing_anchor`。
+- `IssuanceAnchorMode::{NewAnchor, PreservedExisting}`。NewAnchor 为默认，Fresh 与 Reissue
+  两者都需要凭证 anchor provider。PreservedExisting 仅允许显式 allowlist（当前
+  EmailBindingVC）且须有 credentialStatus anchor 证据；只有该 mode 允许 `anchor: None`，
+  不产生顶层 anchor，并记录 `new_anchor: None`。不得静默豁免其他 profile。
+- 异步 `ReissueValidator`、`ProfileReissueDispatcher::authorize_fresh`/`authorize_reissue`，以及
+  不透明、不可 clone 的 `AuthorizedIssuance`（携带 request/context/policy/cap）。内置
+  PersonIdentity 与 Service relationship 验证器包装既有 profile evaluator；Gateway 提供
+  EmailBinding 验证器。
+- `IssuanceReceipt` / `IssuanceResult`，含 policy id/version、reason、predecessor、适用时的
+  迁移元数据、最终凭证引用和新 anchor。回执只在签名/finalize 成功后产生，并由 issuer 账本
+  持久化/重放。
+- `DidSdk::issue_authorized_v2`、`issue_authorized_v2_profile`、`issue_fresh_service_vc_v2`
+  与 `issue_fresh_service_vc_v2_profile`。`_profile` 方法接受
+  `FnOnce(&mut VerifiableCredential) -> Result<(), DidSdkError> + Send`；finalizer 在 issuer
+  proof/anchor 创建之后、回执之前运行，只能附加/替换 `host_proof`，失败或禁止字段修改时补偿
+  新 anchor。
 
-### 3.7 身份备份与 Host 迁移核心
+共享 dispatcher 必须完成常见的授权、predecessor/anchor 当前性、Host/Person/HKB 一致性、
+有效期 cap 与 replay 检查；profile 验证器只追加 profile 检查。`AuthorizedIssuance` 不得被
+重新解释为 Fresh，签名前不得替换其 claims/cap。`issue_fresh_service_vc_v2` 与
+`issue_authorized_v2` 在默认 mode 下必须要求新 anchor；只有显式 preserved-anchor token 才能
+以 `anchor: None` 签名。
 
-备份/迁移的规范模型见
-[DidSdk 身份备份与 Host 迁移契约](DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md)。
-本修订在 `did_sdk::backup` 与 `did_sdk::migration` 中实现其 did-sdk P1/P2 核心（crate root
-重新导出）。
+Principal/Person HostBinding、ServiceIdentityBinding 与 AuthorityDelegation 的 native
+authority-signer 路径仍可通过 `issuance_policy_registry()` 暴露可选 registry；这些前 v2
+authority 签发路径不属于统一的 W3C 签发 v2 模型。
 
-- `BackupScope::{Identity, Full}` 默认 `Identity`。`RecoveryPassphrase` 是仅驻留内存并清零的
-  类型，不实现 `Debug`、`Display`、serde 或 `Clone`；`new`/`from_bytes` 要求至少 16 字节且
-  非全空白。`PersonBackupEnvelope` 的 profile 为 `did-ddk.person-backup-envelope/v1`，含
-  backup_id、revision、RFC3339 created_at、scope、Argon2id `kdf`（`BackupKdfParams`：随机
-  16 字节 salt，默认 65536/3/1，open 时强制安全下界）、XChaCha20-Poly1305 `aead`
-  （`BackupAeadParams`：single nonce 或 nonce_prefix/chunk_size/chunk_count）、
-  `ciphertext`（identity）或有序 `chunks`（full）、`blake2b:` digest 及可选
-  `owner_authority`/`recovery_authority`/`backup_access_authority`/`owner_signature`。
-  `owner_authority`、存在时的 `recovery_authority` 与存在时的 `backup_access_authority` 都是
-  Ed25519 did:key 且必须两两不同；缺少可选 authority 的旧 envelope 仍有效。Owner 签名输入
-  依次为域 `PersonBackupEnvelope-v1-owner\n`、profile、backup_id、revision、scope、digest、
-  owner_authority，以及最后两行 `recovery_authority` 或 `-`、`backup_access_authority` 或
-  `-`（每行 LF 结尾）；摘要和签名输入的精确规范见备份契约 §5.3。
-- `PersonBackupEnvelope::seal` 对 identity 使用单个 AEAD，对 full 使用分块 AEAD（默认 1 MiB
-  块）。另提供 `seal_full_chunked`、`open`、`header_digest`、`verify_digest`、
-  `validate_structure`、`owner_signing_input`、`set_owner_signature`、
-  `verify_owner_signature`（仅 owner）、`verify_owner_signature_with`、
-  `verify_recovery_authority_signature` 和 `verify_owner_or_recovery_signature`
-  （后三者用同一 owner 签名输入验证 recovery authority 签名）。
-  `BackupAccessAuthority::derive(&passphrase, backup_id)` 返回 passphrase 派生的只读
-  Ed25519 access authority（`.did()`、`.sign()`、`.sign_hex()`、`.verify()`）；
-  `backup_access_salt` 与 `verify_backup_access_signature` 也已导出。salt =
-  `SHA-256("aimail.person-backup.access/v1\0" || backup_id UTF-8 字节)`；seed =
-  Argon2id(passphrase 字节, salt, m=65536 KiB, t=3, p=1, 输出 32 字节, v0x13)；DID 为 Ed25519
-  did:key。`PersonBackupEnvelope::seal`、`FullBackupSealer::new` 与 payload seal 自动设置公开
-  `backup_access_authority`。该 authority 只能签 GET/list，不能用于 PUT/DELETE/retire 或
-  owner 签名；Service 从首次 owner-signed envelope 上固定它。私有 seed 使用 zeroizing 内存，
-  不序列化不记日志。`FullBackupSealer`/`FullBackupOpener` 按 chunk_count/chunk_size
-  以有序流式块工作。identity 必须是单 nonce/单密文；full 必须是块序号精确覆盖 0..chunk_count
-  的分块。AAD 绑定 envelope profile、header digest、backup_id、revision、scope 与
-  chunk_index/chunk_count。缺块、重复、重排、截断块和 full→identity 切换均失败关闭。`open`
-  在解密前校验结构、digest 以及存在时的 owner signature。
-- `PersonBackupPayloadV1`（profile `did-ddk.person-backup-payload/v1`）含 person_id、scope、
-  created_at、person_authority、可选 recovery_authority、`BackupStoreSnapshot` 和可选
-  `other_private_data`（identity 禁止）。`seal`/`open_payload` 绑定 envelope 与 payload 的
-  scope/created_at。
-- `BackupKeyVault` 是独立的显式 export/import 扩展，不改变既有 `KeyVault` 实现。
-  `export_backup_entries()` 返回 `BackupKeyVaultEntry`：可导出 key 含
-  namespace/algorithm/public key/base64url secret；不可导出硬件 key 含 `exportable=false`、
-  元数据和原因，绝不伪造 secret。默认 `import_backup_entry` 为 `Unsupported`；
-  MemoryKeystore/FileKeystore 已实现。`DidSdk::export_backup_snapshot(&dyn BackupKeyVault)`
-  导出 KeyVault 条目、内容寻址 credential bundle、通过显式 opt-in 的
-  `DocumentStore::list_all` 默认扩展（FileDocumentStore 已实现）取得的全部 DocumentStore
-  文档、DID 文档、本地 DID 记录/handle 和 active identity。`BackupStoreSnapshot`（profile
-  `did-ddk.person-backup-store-snapshot/v1`）校验唯一性、credential 内容哈希和
-  secret/公钥一致性；不可导出条目只保留元数据。`RecoveryContext::open`/`from_payload` 只
-  暴露校验后的不可变视图，从不写入或挂接到 active DidSdk/Host 状态。
-- `did_sdk::migration` 定义 `PersonHostMigrationGrant`（profile
-  `did-ddk.person-host-migration-grant/v1`），含 migration_id、person_id、old_host/new_host、
-  challenge、issued_at、expires_at、排序后的 `MigrationGrantAction` scope 与角色签名。
-  `signing_input` 为域分离的
-  `PersonHostMigrationGrant-v1\n<canonical_json(除 signatures 外全部字段)>\n`；提供
-  `set_signature`、各角色验证 helper、`verify_authorized(recovery_authority)`（旧 Person
-  authority 或 Provider-attested recovery authority；新 HostKey 接受签名必须存在；旧 HostKey
-  可选）和 `verify_active(now, ...)`。`new_host_binding_digest` 把 migration_id 绑定到唯一
-  new Host 元组，供调用方做 replay 存储；did-sdk 无状态，不保存 migration id、challenge 或
-  worklist。`IssuancePolicyContext.issuance_reason` 为
-  `IssuanceReason::{Ordinary, HostMigrationReissue}`（默认 `Ordinary`），通过
-  `with_issuance_reason` 设置；既有签发路径仍为 ordinary。
-- `DidSdk::evaluate_person_identity_reissue(&PersonIdentityReissueInput)` 是 Provider 侧 Host
-  迁移重签验证辅助（`did_sdk::migration::reissue`）。它匹配 grant 的 `person_id` 与
-  `old_host`（`host_id`、`host_key_binding_hash`、`person_authority`）到旧 credential 和旧
-  `PersonHostBinding`，要求 new HostID/new Person authority 不同，要求 grant 的 recovery
-  authority 签名与旧 credential 的 `recovery_authority` claim 相符，验证 grant 签名与 `now`
-  时有效期，并调用 `verify_person_identity_chain` 检查旧 VC proof、`IssuedVc` anchor
-  绑定/当前性、Provider 策略与旧 PersonHostBinding。调用方提供的
-  `recorded_new_host_binding_digest` 使重试幂等（`AlreadyIssued`）或检测冲突；返回
-  `PersonIdentityReissueDecision::Issue(PersonIdentityReissuePlan { request, old_anchor_id,
-  old_vc_hash, new_host_binding_digest, ... })`，但不撤销、签名、签发或访问网络。request
-  保留 `person_id`、`assurance`、`display_name` 与可选 `recovery_authority`，使用新
-  host/authority，并把 `expiration_date` 限制为旧剩余有效期与可选 `expiration_date_cap`
-  的更早者。
-- `DidSdk::evaluate_person_service_relationship_reissue(&PersonServiceRelationshipReissueInput)`
-  是 Service 侧关系重签验证辅助（`did_sdk::migration::service_reissue`）。它通过
-  `verify_person_service_relationship` 检查旧 relationship 及其 `IssuedVc` anchor，匹配 grant
-  的 person_id/old host 与旧 PersonHostBinding，验证 grant 签名/有效期（recovery 签名用可选旧
-  PersonIdentityCredential 的 `recovery_authority` claim），检查当前 ServiceID 与可选
-  ServiceIdentityBinding，并调用 `verify_person_identity_chain` 验证新
-  PersonIdentityCredential、anchor、Provider 策略与新 PersonHostBinding。返回
-  `PersonServiceRelationshipReissueDecision::Issue(PersonServiceRelationshipReissuePlan {
-  claims, ... })`，或由调用方 replay digest 得到 `AlreadyIssued`。`claims` 默认保留旧
-  ServiceID、Person、relationship、scope、address、request_id/confirmation_hash 与
-  confirmed_at，把 host_id 改为 new Host，可选用 `new_request_id`/`new_confirmation_hash`，
-  并把 `valid_until` 限制为旧剩余有效期与可选 `valid_until_cap` 的更早者。不撤销、签名、签发、
-  调用 Service endpoint 或决定 `needs_user` 策略。
-- Person Backup Service、Provider/Gateway/Service 迁移端点、MigrationWorklist 与 App 编排不在
-  did-sdk 内，本修订未实现。
+### 3.7 身份备份与 Host 迁移核心（v2）
+
+规范模型见
+[DidSdk 身份备份与 Host 迁移契约](DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md)，
+包括 identity 先、private 后的迁移顺序、catalog/对象认证与统一签发 v2。did-sdk 接口包括：
+
+- `did_sdk::backup_v2`：`BackupCatalog`（profile `did-ddk.person-backup-catalog/v2`），含
+  集合/Person id、单调 `catalog_revision`、`identity` 引用、`identity_latest`、
+  `private_blocks` 引用、owner/recovery/access authority、集合 KDF、
+  `previous_catalog_digest` 与可选 `owner_signature`；`IdentitySnapshotRef`、
+  `PrivateDataBlockRef`、`IdentitySnapshot`/`IdentitySnapshotPayload`、
+  `PrivateDataBlock`/`PrivateDataBlockPayload`、`BackupV2KdfParams`、
+  `BackupCatalogRevisionGuard` 与 `BackupV2Error`。Identity snapshot 按
+  `(host_id, identity_version)` 且 parent 链不中断；private block 按
+  `(date, timezone, sequence)` 独立 AEAD 封/开。
+- Catalog 为签名、规范、只追加并以前一摘要链接；每个 revision 增加一个不可变对象。
+  `catalog_digest`/`owner_signing_input`/`seal`/`open` 与 revision guard 拒绝回滚和替换。对象
+  KDF/AAD/digest 与 catalog 签名细节见迁移契约 §4–§5。
+- `did_sdk::backup` 保留 v2 复用的底层类型：`RecoveryPassphrase`、
+  `BackupStoreSnapshot`/`BackupKeyVault`、`RecoveryContext` 与用于读认证的确定性
+  `BackupAccessAuthority`。其 v1 `BackupScope`、`PersonBackupEnvelope`、
+  `PersonBackupPayloadV1`、`FullBackupSealer`/`FullBackupOpener` 与 `backup_id` envelope 接口
+  对 v2 已退役（见 §6）；不提供读取/转换/重封装兼容。
+- `did_sdk::migration` 提供 `PersonHostMigrationGrant`（旧/新 Host、action scope、challenge、
+  过期时间、角色签名、域分离签名输入、验证与 `new_host_binding_digest`）、
+  `recovery_authority` claim 支持和供签发 v2 验证器使用的 profile evaluator。Person Backup
+  Service、issuer HTTP 端点、MigrationWorklist 与 App 编排仍在 did-sdk 之外。
 
 ## 4. 验证、安全不变量与失败关闭规则
 
@@ -813,13 +759,21 @@ disclosures）或 `vp_v1`（无 disclosures）的 `Ed25519Signature2020` proof�
 - `PersonServiceRelationshipVC` 的顶层 `anchor_id` 始终指向既有 `IssuedVc` anchor；不接受关系专用
   AnchorType、AnchorSubject 或 `credentialStatus.anchorId` 作为配对。请求一次性与 `request_id`
   幂等由 Service 负责。
-- anchor 创建后若签名或签发后验证失败，必须通过
+- anchor 创建后若签名、profile finalizer 或签发后验证失败，必须通过
   `CredentialAnchorProvider::revoke_anchor` 补偿；未完成 credential 绝不返回成功，未补偿失败以
-  `DidSdkError::AnchorCompensationFailed` 暴露。
+  `DidSdkError::AnchorCompensationFailed` 暴露。v2 profile finalizer 只能附加/替换
+  `host_proof`，并在回执构建前运行。
 - 平台地址 key agreement 不得削弱 key 隔离：`ensure_address_key_agreement` 只返回公开数据；
   平台覆盖必须把稳定 X25519 KeyId 与地址 key 绑定且不导出私钥材料；`x25519_agree` 必须继续拒绝
   非贡献 shared secret，并清零返回的 `DerivedSecret` 字节。内置 seed 派生的 `derive_x25519`
   行为不变。
+- V2 Fresh 与 Reissue 必须使用活动已注册 issuer policy；缺失/未知/拒绝 policy 在签名前失败，
+  成功签发返回带 policy id/version 的回执，Reissue 不得绕过 Fresh policy context 或被重新解释
+  为 Fresh。默认 NewAnchor mode 对两个 origin 都要求 anchor provider；只有显式 EmailBindingVC
+  preserved-anchor mode 可不创建新 anchor 签名，其回执没有 `new_anchor`。
+- Backup Collection v2 catalog 是签名、不可变 revision，具有回滚拒绝和对象/catalog 交叉绑定。
+  Identity snapshot 与 private block 独立认证；身份恢复不得需要任何 private block。不得读取、
+  转换、提供或回退到任何 v1 `PersonBackupEnvelope`/`BackupScope`/`backup_id` 格式。
 
 ## 5. 配置与分发
 
@@ -862,6 +816,11 @@ Person 核心 API（`did_sdk::person`，包括 Person 身份签发/验证、`Per
   `host.license-delivery/v1`。
 - **标量信任根**（`attestation_trust_root`）与 source-bound trust selector。唯一来源是 Host 签名的
   `host-trust-roots` 文档。
+- **v1 Person backup envelope**：`BackupScope`、`PersonBackupEnvelope`、`PersonBackupPayloadV1`、
+  `FullBackupSealer`/`FullBackupOpener`、以 `backup_id` 为键的 envelope 接口及单次/分块
+  envelope 格式。不提供读取/转换/重封装兼容路径。底层 `RecoveryPassphrase`、
+  `BackupStoreSnapshot`、`BackupKeyVault`、`RecoveryContext` 与确定性 `BackupAccessAuthority`
+  仍被 v2 使用。
 
 ## 7. 参考
 

@@ -1,5 +1,9 @@
 # Track A — Backup v2 core
 
+> **Historical / superseded.** This Track A design note is retained for implementation history
+> only. The current normative design is the [DidSdk Identity Backup and Host Migration Contract](DidSdk-Identity-Backup-Host-Migration-Contract.md).
+> Do not use this track note as the contract.
+
 Status: implemented core library only (Track A). Proposal:
 `aimail-app/docs/aimail-identity-backup-v2-and-issuance-v2-proposal.md` §§1.3–1.7.
 This document intentionally does not rewrite the overall trust model / migration contract.
