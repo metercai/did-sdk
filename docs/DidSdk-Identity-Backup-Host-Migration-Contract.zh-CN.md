@@ -25,7 +25,9 @@ RFC 2119 的含义。
   必须使用新 HostKey/HostID 和新 Person authority key；
 - 通过统一签发 v2 重签仍有效的旧 Host 凭证及其 anchor，包含 policy、共享验证、anchor
   模式、回执与审计可观测性；
-- 独立运营的 Person Backup Service 的协议边界。
+- 独立运营的 Person Backup Service 的协议边界；
+- 迁移后通过 Provider ClaimUpgrade 轮换 recovery authority，并在新 Person authority、轮换后的
+  recovery authority 和新口令下创建全新的备份集合。
 
 非范围：
 
@@ -360,18 +362,43 @@ Provider-attested recovery authority 签名；新 HostKey 必须签接受；旧 
 5. **只有身份迁移成功后**，才按日期和 sequence 下载所需 private data block（可全量，也可按
    日期选择）。私有块不得成为身份迁移、新 Host 激活或 recovery-authority grant 验证的前置
    条件。
-6. 新 Host 把首个 identity snapshot 发布到同一所选集合，坐标为
-   `(new_host_id, identity_version=1, parent_version=None)`，并产生新的签名 catalog revision。
-   旧 Host 快照必须作为历史保留；新快照完整包含新 Host store 和新 Person authority。该快照的
-   发布不得等待私有数据块，可以在步骤 4 之后立即发生。
-7. 所选集合的 `backup_set_id`、口令、KDF/authorities 和只读访问 authority 保持固定。新
-   Person authority 不会静默成为集合 owner；发布必须由固定的 owner 或已注册 recovery
-   authority 签名。需要新 owner 的新集合必须显式创建并使用新的 `backup_set_id`。
+6. 新 Host 不得把自己的 identity snapshot 或任何 catalog revision 追加到源集合。源集合的
+   owner/recovery authority 仍绑定旧 Host，继续使用该集合无法隔离迁移后的新 Host。身份迁移
+   完成后、把备份宣称为 recovery-ready 之前，新 Host 必须轮换当前代的 recovery authority：
+   通过 Provider `ClaimUpgrade`（或其他仅更改 recovery claim、遵循同一 policy/回执规则的
+   版本化 Provider 签发）取得新的 recovery-authority claim。每个可恢复的当前代有效 Provider
+   credential 都必须证明同一个新 recovery authority；覆盖不完整必须保持 pending/degraded，
+   不得回退到旧 recovery 密钥。
+7. 只有上述轮换完成后，新 Host 才能创建全新集合，使用新的 CSPRNG `backup_set_id` 和新的恢复
+   口令。集合 owner 必须是新 Person authority，recovery authority 必须是刚完成证明的新
+   recovery authority，首个 identity snapshot 必须是新集合中的
+   `(new_host_id, identity_version=1, parent_version=None)`。不得复制旧加密对象或 private
+   block。新快照不得包含已退役的旧代 Provider credential 或废弃 recovery 种子/秘密；旧
+   catalog 状态和迁移/ClaimUpgrade 证据应被排除。创建该快照不得等待私有数据块，可以在轮换和
+   身份迁移完成后立即发生。
+8. 源集合被放弃，可以作为归档保留，但不会被追溯撤销、删除或对旧 Host 变为只读：旧 Host
+   仍持有旧集合的 owner/recovery 密钥，旧口令仍可解密旧数据。新集合只隔离未来备份，不会撤销
+   旧 Host 对旧集合、旧密文或旧私有数据块的访问。
 
 旧 Host 在线路径可以从经认证的旧 Host 获取完整旧身份状态，而不经 Backup Service，但必须使用
 等价的隔离快照并保持同样的 identity 先、private 后边界。没有 identity snapshot（或经认证的
 旧 Host 在线等价物），也没有有效 grant/recovery 证明时，迁移不得只依赖 `person_id`；只能按
 显式 Provider 恢复策略处理。
+
+
+### 8.1 ClaimUpgrade 与 recovery authority 轮换
+
+`ClaimUpgrade` 是标准 Reissue origin（`IssuanceReason::ClaimUpgrade`），区别于
+`HostMigrationReissue`。它只更改当前 `PersonIdentityCredential` 的 `recovery_authority`
+claim，不得更改 `person_id`、`person_authority`、`host_id`、assurance、display name、profile
+或其他 Provider 定义 claim，也不得延长凭证有效期。Provider 必须验证当前 Host 的 HIA 当前性、
+旧 credential/anchor 与 PersonHostBinding 链、当前 Person authority 的授权以及新恢复密钥的
+持有证明；随后必须撤销旧 credential anchor，并通过统一签发 v2 以 `ClaimUpgrade` 回执签发
+替代凭证，回执包含 predecessor 证据且不含 Host 迁移字段。同一个 predecessor anchor 在
+ClaimUpgrade 与 HostMigration 之间至多只能有一个 successor：Provider 的持久 ledger 必须拒绝
+针对同一 predecessor 的第二个不同操作。已完成的 replay 返回已存储回执；属于本行且仍 pending
+的恢复不得把已撤销 anchor 重新当作新鲜证据。没有 recovery claim 的遗留凭证在旧 Host 已丢失时
+仍不可恢复；只有当前 Host/Person authority 仍然可用时才可升级。
 
 ## 9. 统一签发 v2 与可观测性
 
@@ -555,13 +582,19 @@ AddressHostBinding、EmailBindingVC、PersonServiceRelationshipVC 和旧 IssuedV
   owner/recovery authority；
 - catalog 元数据对服务可见，是敏感信息而非秘密；服务不得解密、记录 key、索取口令或充当全局
   Person/anchor 账本；
-- 每个已接受对象不可变并绑定到签名 catalog revision；客户端使用前必须验证 catalog
-  签名/revision/ref/digest/AAD；不得用 v1 envelope 或 backup_id 端点兜底；
+- 被已发布 catalog 引用的每个对象不可变，并绑定到其签名 catalog revision；认证的
+  owner/recovery 写入只能在与 catalog 校验原子地进行、且尚无已发布 catalog 引用该对象时，替换
+  同一路径上的未引用孤儿对象。客户端使用前必须验证 catalog 签名/revision/ref/digest/AAD；
+  不得用 v1 envelope 或 backup_id 端点兜底；
 - 签发/finalize 失败不得返回回执或成功；finalizer 失败或被禁止的修改必须补偿新 anchor；
   失败按同一迁移/predecessor 幂等重试，同时如实保留部分状态；
-- 成功后旧 Provider 凭证已撤销，新 Host 拥有新 HIA/PHB 和 active 凭证，旧快照继续保留为
-  历史；两个有效当前 Host 绝不得并存。若仍有任何旧 Host PersonIdentityCredential anchor
-  为 active，迁移未完成；
+- 成功后旧 Provider 凭证已撤销，新 Host 拥有新 HIA/PHB 和 active 凭证，源集合成为被放弃的
+  归档，未来备份使用新 Person authority 与轮换后 recovery authority 的全新集合。旧快照继续
+  保留在源集合中。只要任一已枚举的旧 Host PersonIdentityCredential anchor 仍为 active，
+  迁移不得报告完成；one-current-Host 不变量依赖完整的 Provider 枚举与验证者策略，并不由全局
+  Person 账本强制；
+- 迁移不会撤销源集合的 owner/recovery 密钥。隔离依赖全新集合、轮换后的 recovery authority
+  与新口令；旧集合数据仍可被持有旧密钥或旧口令者读取；
 - 没有服务端解密后门，也不得仅按 `person_id` 回退迁移。
 
 ## 12. 一致性检查清单
@@ -574,12 +607,18 @@ AddressHostBinding、EmailBindingVC、PersonServiceRelationshipVC 和旧 IssuedV
       envelope 或 `full` 分块设计。
 - [ ] KDF、逐对象 key/AAD/digest、口令 zeroize、集合 authorities 互异成立；每次读/列表均认证，
       禁止匿名访问。
-- [ ] 客户端校验 catalog 签名与回滚保护；服务拒绝旧、冲突或未链接 catalog，以及被覆盖的对象
-      引用。
+- [ ] 客户端校验 catalog 签名与回滚保护；服务拒绝旧、冲突或未链接 catalog，以及被覆盖的已引用
+      对象；未被 catalog 引用的孤儿对象只能由认证的 owner/recovery PUT 在目录引用前替换。
 - [ ] 迁移先只下载一份所选 identity snapshot，之后才下载私有块；缺少私有块不阻塞身份迁移或
       Host 激活。
 - [ ] 新 Host 使用新 HostSeed/HostKey/HostID、新 Person authority、新 HIA；旧 HostKey 不作
-      当前导入；旧快照保留为历史。
+      当前导入；旧快照保留在源归档集合中。
+- [ ] 迁移后新 Host 为每个可恢复的当前代 Provider credential 轮换 recovery-authority claim，
+      并创建全新集合（新 `backup_set_id`、新口令、新 Person authority 为 owner、轮换后
+      recovery authority）。它绝不向源集合追加；源集合记录为被放弃，而非已撤销。
+- [ ] ClaimUpgrade 使用统一签发 v2，只改变 `recovery_authority`、不延长有效期、撤销
+      predecessor anchor、返回不含迁移字段的 ClaimUpgrade 回执，并与 HostMigration 在
+      predecessor 上互斥。
 - [ ] 迁移 grant 签名/过期/challenge/action scope 与单目标防重放成立；恢复路径使用
       Provider-attested recovery authority。
 - [ ] 所有新签发和迁移重签使用 v2 Fresh/Reissue origin 与 exact reasons；使用共享

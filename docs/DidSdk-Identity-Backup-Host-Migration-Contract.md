@@ -27,7 +27,10 @@ Scope:
   paths, with a new HostKey/HostID and a new Person authority key;
 - reissue of still-valid old-Host credentials and their anchors through unified issuance v2,
   including policy, shared validation, anchor mode, receipts and audit observability;
-- the boundary of the independently operated Person Backup Service.
+- the boundary of the independently operated Person Backup Service;
+- post-migration recovery-authority rotation through Provider ClaimUpgrade and creation of a fresh
+  backup collection under the new Person authority, rotated recovery authority and a new
+  passphrase.
 
 Non-goals:
 
@@ -413,22 +416,53 @@ The following order is mandatory when migration uses a Person Backup Collection:
 5. **Only after identity migration succeeds**, download any required private data blocks by date
    and sequence, selectively or in whole. Private blocks MUST NOT be a prerequisite for identity
    migration, new Host activation or recovery-authority grant validation.
-6. The new Host publishes its first identity snapshot at
-   `(new_host_id, identity_version=1, parent_version=None)` into the same selected collection and
-   a new signed catalog revision. Old Host snapshots MUST remain retained as history; the new
-   snapshot is complete for the new Host's store and the new Person authority. Publishing this
-   snapshot MUST NOT wait for private data blocks and MAY occur immediately after step 4.
-7. The selected collection's `backup_set_id`, collection KDF/authorities and read-access
-   authority remain pinned; later encryption uses the same recovery passphrase. The new Person
-   authority does not silently become the collection owner; publication is signed by the pinned
-   owner or registered recovery authority. A new collection with a new owner requires explicit
-   creation and a new `backup_set_id`.
+6. The new Host MUST NOT append its own identity snapshot, or any catalog revision, to the
+   source collection. The source collection's owner/recovery authorities remain bound to the old
+   Host, so continuing to use that collection cannot isolate the migrated Host. After identity
+   migration the new Host MUST rotate the recovery authority for the current generation before a
+   backup is declared recovery-ready: it obtains a new recovery-authority claim through Provider
+   `ClaimUpgrade` (or another versioned Provider issuance that changes only the recovery claim
+   under the same policy/receipt rules). Every recovery-capable current-generation active
+   Provider credential MUST attest the same new recovery authority; incomplete coverage MUST
+   remain pending/degraded and MUST NOT fall back to the old recovery key.
+7. Only after that rotation is complete, the new Host MUST create a fresh collection with a
+   fresh CSPRNG `backup_set_id` and a fresh recovery passphrase. Its owner MUST be the new Person
+   authority, its recovery authority MUST be the newly attested recovery authority, and its first
+   identity snapshot MUST be `(new_host_id, identity_version=1, parent_version=None)` in the new
+   collection. It MUST NOT copy old encrypted objects or private blocks. The new snapshot MUST
+   NOT contain retired old-generation Provider credentials or obsolete recovery seeds/secrets;
+   old catalog states and migration/ClaimUpgrade evidence SHOULD be excluded. Creating this
+   snapshot MUST NOT wait for private data blocks and MAY occur immediately after the rotation
+   and identity migration.
+8. The source collection is abandoned and MAY be retained as an archive, but it is NOT
+   retroactively revoked, deleted or made read-only for the old Host: the old Host retains its
+   old collection owner/recovery keys, and its old passphrase continues to decrypt old data. The
+   fresh collection isolates future backups; it does not revoke old-Host access to the old
+   collection, old ciphertext or old private data blocks.
 
 The old-Host-online path MAY obtain the complete old identity state from the authenticated old
 Host instead of the Backup Service, but it MUST use an equivalent isolated snapshot and MUST
 preserve the same identity-first/private-later boundary. Without an identity snapshot (or an
 authenticated online old-Host equivalent) and without a valid grant/recovery proof, migration
 MUST NOT rely on `person_id` alone; only an explicit Provider recovery policy applies.
+
+
+### 8.1 ClaimUpgrade and recovery-authority rotation
+
+`ClaimUpgrade` is a standard Reissue origin (`IssuanceReason::ClaimUpgrade`), distinct from
+`HostMigrationReissue`. It changes only the `recovery_authority` claim of the current
+`PersonIdentityCredential`; it MUST NOT change `person_id`, `person_authority`, `host_id`,
+assurance, display name, profile or other Provider-defined claims, and it MUST NOT extend
+credential expiry. The Provider MUST verify the current Host's HIA currentness, the old
+credential/anchor and PersonHostBinding chain, a current Person-authority authorization and
+proof of possession of the new recovery key; it MUST revoke the predecessor credential anchor and
+issue the replacement through unified issuance v2 with a `ClaimUpgrade` receipt containing the
+predecessor evidence and no Host-migration fields. A predecessor anchor MUST have at most one
+successor across ClaimUpgrade and HostMigration: a durable Provider ledger MUST reject a second,
+different operation for the same predecessor. Completed replay returns the stored receipt;
+resuming an owned pending row MUST NOT reuse a now-revoked anchor as fresh evidence. Legacy
+credentials without a recovery claim remain unrecoverable if the old Host is already lost; they
+MAY be upgraded only while an authorized current Host/Person authority is available.
 
 ## 9. Unified issuance v2 and observability
 
@@ -636,16 +670,24 @@ Requirements:
   owner/recovery authority required for writes and catalog publication;
 - catalog metadata is sensitive (not secret) and visible to the service; the service MUST NOT
   decrypt, log keys, request the passphrase or act as a global Person/anchor ledger;
-- every accepted object is immutable and bound to its signed catalog revision; clients MUST
-  verify catalog signature/revision/ref/digest/AAD before use; a v1 envelope or backup_id
-  endpoint MUST NOT be used as fallback;
+- every object referenced by a published catalog is immutable and bound to its signed catalog
+  revision; an authenticated owner/recovery write MAY replace an unreferenced orphan object at
+  the same path only while no published catalog references it, atomically with catalog
+  validation. Clients MUST verify catalog signature/revision/ref/digest/AAD before use; a v1
+  envelope or backup_id endpoint MUST NOT be used as fallback;
 - failed issuance/finalization MUST NOT return a receipt or success; a finalizer failure or
   forbidden mutation MUST compensate any new anchor; failures are retried with the same
   migration/predecessor idempotency while preserving truthful partial state;
 - after success, old Provider credentials are revoked, the new Host has its new HIA/PHB and active
-  credentials, and old snapshots remain retained as history. Two valid current Hosts MUST never
-  coexist. If any old-Host PersonIdentityCredential anchor remains active, migration is not
-  complete;
+  credentials, the source collection is an abandoned archive and future backups use a fresh
+  collection under the new Person authority and the rotated recovery authority. Old snapshots
+  remain retained in the source collection. A migration MUST NOT be reported complete while any
+  enumerated old-Host PersonIdentityCredential anchor remains active; the one-current-Host
+  invariant is conditional on complete Provider enumeration and verifier policy, not on a global
+  Person ledger;
+- the source collection's owner/recovery keys are not revoked by migration. Isolation relies on
+  the fresh collection, a rotated recovery authority and a new passphrase; old collection data
+  remains readable to holders of its old keys or passphrase;
 - no server-side decryption backdoor and no fallback to `person_id` alone for migration.
 
 ## 12. Conformance checklist
@@ -660,11 +702,21 @@ Requirements:
 - [ ] KDF, per-object key/AAD/digest rules, passphrase zeroization and distinct collection
       authorities hold; every read/list is authenticated and anonymous access is forbidden.
 - [ ] Catalog signature and rollback guard are verified by clients; service rejects stale,
-      conflicting or non-chained catalogs and overwritten object refs.
+      conflicting or non-chained catalogs and overwritten referenced object refs; only an
+      unreferenced orphan may be replaced by an authenticated owner/recovery PUT before a catalog
+      references it.
 - [ ] Migration downloads one selected identity snapshot first and only later private blocks;
       missing private blocks never block identity migration or Host activation.
 - [ ] New Host has new HostSeed/HostKey/HostID, new Person authority and new HIA; old HostKey is
-      never imported as current; old snapshots remain history.
+      never imported as current; old snapshots remain in the source archive.
+- [ ] After migration the new Host rotates the recovery-authority claim for every
+      recovery-capable current-generation Provider credential and creates a fresh collection
+      (new `backup_set_id`, new passphrase, new Person authority as owner, rotated recovery
+      authority). It never appends to the source collection; the source collection is recorded as
+      abandoned, not revoked.
+- [ ] ClaimUpgrade uses unified issuance v2, changes only `recovery_authority`, does not extend
+      expiry, revokes its predecessor anchor, returns a ClaimUpgrade receipt with no migration
+      fields, and is predecessor-atomic with HostMigration.
 - [ ] Migration grant signatures/expiry/challenge/action scope and one-target replay rules hold;
       recovery path uses the Provider-attested recovery authority.
 - [ ] All new issuance and migration reissues use v2 Fresh/Reissue origin and exact reasons;
