@@ -8,6 +8,7 @@ pub mod anchor_claim;
 pub mod anchor_host;
 pub mod anchor_verifier;
 pub mod backup;
+pub mod backup_v2;
 pub mod config;
 pub mod email_binding_vc;
 pub mod error;
