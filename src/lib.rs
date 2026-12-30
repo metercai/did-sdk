@@ -14,6 +14,7 @@ pub mod email_binding_vc;
 pub mod error;
 pub mod host;
 pub mod issuance_policy;
+pub mod issuance_v2;
 pub mod keyvault_core;
 pub mod migration;
 pub mod person;
@@ -1504,12 +1505,19 @@ impl DidSdk {
     /// [`AnchorIntent`], confirms `on_vc_issue` with that intent/hash, and only
     /// after approval asks the host to create the anchor. `credential_status`
     /// is carried as the standard W3C field and is never resolved by did-sdk.
-    pub async fn issue_service_vc(
+    pub(crate) async fn issue_service_vc_inner(
         &self,
         issuer: Arc<dyn CredentialIssuer>,
         request: ServiceCredentialRequest,
         anchor: Option<Arc<dyn CredentialAnchorProvider>>,
-    ) -> Result<ServiceIssuedCredential, DidSdkError> {
+        authorized: Option<&crate::issuance_v2::AuthorizedIssuance>,
+    ) -> Result<
+        (
+            ServiceIssuedCredential,
+            Option<crate::issuance_v2::IssuanceReceipt>,
+        ),
+        DidSdkError,
+    > {
         let issuer_did = issuer.issuer_did().trim();
         validate_did_field("issuer", issuer_did)?;
         validate_field("credential_type", &request.credential_type)?;
@@ -1577,16 +1585,31 @@ impl DidSdk {
             .and_then(serde_json::Value::as_str)
             .unwrap_or(request.credential_type.as_str())
             .to_string();
-        let policy_context = IssuancePolicyContext::new(
-            issuer_did,
-            policy_profile,
-            &request.credential_type,
-            credential.credential_subject.clone(),
-            policy_requested_valid_until,
-            CredentialKind::Vc,
-            CredentialFormat::W3cVc,
-        );
-        if let Some(max_valid_until) = self.check_issuance_policy(&policy_context)? {
+        let max_valid_until = match authorized {
+            Some(authorized) => {
+                authorized.ensure_matches_service_request(
+                    issuer_did,
+                    &request.credential_type,
+                    &request.credential_subject,
+                    policy_requested_valid_until,
+                    &policy_profile,
+                )?;
+                authorized.max_valid_until()
+            }
+            None => {
+                let policy_context = IssuancePolicyContext::new(
+                    issuer_did,
+                    policy_profile,
+                    &request.credential_type,
+                    credential.credential_subject.clone(),
+                    policy_requested_valid_until,
+                    CredentialKind::Vc,
+                    CredentialFormat::W3cVc,
+                );
+                self.check_issuance_policy(&policy_context)?
+            }
+        };
+        if let Some(max_valid_until) = max_valid_until {
             let effective = crate::issuance_policy::effective_valid_until(
                 policy_requested_valid_until,
                 Some(max_valid_until),
@@ -1700,12 +1723,36 @@ impl DidSdk {
             &signature.0,
         ));
 
-        Ok(ServiceIssuedCredential {
+        let issued = ServiceIssuedCredential {
             credential,
             disclosures,
             anchor_id,
             anchor_payload_hash,
-        })
+        };
+        let receipt = match authorized {
+            Some(authorized) => Some(authorized.build_receipt(&issued)?),
+            None => None,
+        };
+        Ok((issued, receipt))
+    }
+
+    /// Issue a service/host-profile W3C VC using a host-supplied issuer signer.
+    ///
+    /// This is the pre-v2 entry point and preserves its optional-policy
+    /// behavior. New code that needs an explicit issuance reason, mandatory
+    /// versioned policy, and an audit receipt uses
+    /// [`DidSdk::issue_fresh_service_vc_v2`] or
+    /// [`DidSdk::issue_authorized_v2`].
+    pub async fn issue_service_vc(
+        &self,
+        issuer: Arc<dyn CredentialIssuer>,
+        request: ServiceCredentialRequest,
+        anchor: Option<Arc<dyn CredentialAnchorProvider>>,
+    ) -> Result<ServiceIssuedCredential, DidSdkError> {
+        let (issued, _) = self
+            .issue_service_vc_inner(issuer, request, anchor, None)
+            .await?;
+        Ok(issued)
     }
 
     /// 签发发行授权签名（`IssuedVc-v1`）。

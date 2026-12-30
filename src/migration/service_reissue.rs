@@ -1187,4 +1187,126 @@ mod tests {
             crate::host::host_id_from_key_seed(&fixture.recovery_seed)
         );
     }
+
+    #[tokio::test]
+    async fn issuance_v2_adapter_dispatches_service_relationship_reissue_with_policy_and_receipt() {
+        use crate::issuance_policy::{
+            IssuancePolicy, IssuancePolicyDecision, IssuancePolicyRef, IssuancePolicyRegistry,
+        };
+        use crate::issuance_v2::{
+            IssuanceReason, IssuanceRequest, PersonServiceRelationshipReissueValidator,
+            PredecessorCredentialRef, ReissueAuthorization,
+        };
+
+        struct AllowPolicy;
+        impl IssuancePolicy for AllowPolicy {
+            fn policy_id(&self) -> &str {
+                "v2-service-allow"
+            }
+
+            fn version(&self) -> u64 {
+                1
+            }
+
+            fn evaluate(
+                &self,
+                _context: &crate::issuance_policy::IssuancePolicyContext,
+            ) -> IssuancePolicyDecision {
+                IssuancePolicyDecision::allow()
+            }
+        }
+
+        let fixture = fixture().await;
+        let old_issuer = fixture.old_relationship.credential().issuer.clone();
+        let old_vc_hash = crate::vc_hash(fixture.old_relationship.credential()).unwrap();
+        let new_host_id = fixture.grant.new_host.host_id.clone();
+        let predecessor = PredecessorCredentialRef::new(
+            old_vc_hash.clone(),
+            fixture.old_relationship.anchor_id().to_string(),
+            old_issuer.clone(),
+        )
+        .unwrap();
+        let authorization =
+            ReissueAuthorization::from_host_migration_grant(predecessor, &fixture.grant).unwrap();
+        let request = IssuanceRequest::reissue_intent(
+            old_issuer.clone(),
+            crate::profile::PERSON_SERVICE_RELATIONSHIP_PROFILE,
+            crate::PERSON_SERVICE_RELATIONSHIP_VC_TYPE,
+            authorization,
+        )
+        .unwrap();
+
+        let mut registry = IssuancePolicyRegistry::new();
+        registry.register(Arc::new(AllowPolicy)).unwrap();
+        registry.activate(
+            crate::profile::PERSON_SERVICE_RELATIONSHIP_PROFILE,
+            IssuancePolicyRef::new("v2-service-allow", 1),
+        );
+        fixture.sdk.set_issuance_policy_registry(Arc::new(registry));
+
+        let input = service_reissue_input(&fixture, &fixture.grant);
+        let validator = PersonServiceRelationshipReissueValidator::new(&fixture.sdk, input);
+        let authorized = fixture
+            .sdk
+            .issuance_v2_dispatcher()
+            .unwrap()
+            .authorize_reissue(request, &validator, &())
+            .await
+            .unwrap();
+        assert_eq!(
+            authorized.policy_context().issuance_reason(),
+            IssuanceReason::HostMigrationReissue
+        );
+        // The adapter sets the policy context's requested expiry from the validated successor claim.
+        assert_eq!(
+            authorized
+                .policy_context()
+                .policy_context()
+                .requested_valid_until,
+            Some(fixture.old_valid_until)
+        );
+
+        let issuer = Arc::new(LocalIssuer {
+            sdk: fixture.sdk.clone(),
+            did: old_issuer.clone(),
+        });
+        let anchor = Arc::new(FixedAnchorProvider {
+            anchor_id: "anchor:service-reissue-v2".into(),
+        });
+        let result = fixture
+            .sdk
+            .issue_authorized_v2(issuer, authorized, Some(anchor))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.receipt.issuance_reason,
+            IssuanceReason::HostMigrationReissue
+        );
+        assert_eq!(result.receipt.policy_id, "v2-service-allow");
+        assert_eq!(
+            result
+                .receipt
+                .predecessor
+                .as_ref()
+                .map(|value| value.vc_hash.as_str()),
+            Some(old_vc_hash.as_str())
+        );
+        assert_eq!(result.receipt.new_credential.issuer, old_issuer);
+        assert_eq!(
+            result.issued.credential.credential_subject["service_id"],
+            serde_json::json!(fixture.service_id)
+        );
+        assert_eq!(
+            result.issued.credential.credential_subject["host_id"],
+            serde_json::json!(new_host_id)
+        );
+        assert_eq!(
+            result
+                .receipt
+                .new_anchor
+                .as_ref()
+                .map(|value| value.anchor_id.as_str()),
+            Some("anchor:service-reissue-v2")
+        );
+    }
 }

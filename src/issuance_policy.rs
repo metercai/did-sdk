@@ -33,11 +33,17 @@ use crate::{CredentialFormat, CredentialKind};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum IssuanceReason {
-    /// Ordinary issuance (legacy behavior; the default for every pre-existing caller).
+    /// Ordinary issuance (legacy default for pre-v2 callers). V2 never emits this value.
     #[default]
     Ordinary,
+    /// Ordinary first issuance through the v2 unified pipeline.
+    Fresh,
     /// Reissue after a Host migration grant (Provider/Service/Gateway policy may differ).
     HostMigrationReissue,
+    /// Reissue for a claim upgrade with reason-specific evidence.
+    ClaimUpgrade,
+    /// Reissue for renewal with reason-specific evidence.
+    Renewal,
 }
 
 /// A reference to one immutable `(policy_id, version)` VC issuance policy.
@@ -106,10 +112,19 @@ pub struct IssuancePolicyContext {
     /// Wire credential type string (for example PersonIdentityCredential) or
     /// the native profile string.
     pub credential_type: String,
-    /// Why this issuance is happening. Existing paths default to
-    /// [`IssuanceReason::Ordinary`]; migration reissue paths set
-    /// [`IssuanceReason::HostMigrationReissue`].
+    /// Why this issuance is happening. Existing pre-v2 paths default to
+    /// [`IssuanceReason::Ordinary`]; v2 Fresh sets [`IssuanceReason::Fresh`], and
+    /// v2 reissue paths carry their exact reason (`HostMigrationReissue`,
+    /// `ClaimUpgrade` or `Renewal`).
     pub issuance_reason: IssuanceReason,
+    /// Predecessor credential replaced by a v2 Reissue.
+    pub predecessor: Option<crate::issuance_v2::PredecessorCredentialRef>,
+    /// Host-migration grant id for a v2 `HostMigrationReissue`.
+    pub migration_id: Option<String>,
+    /// Complete grant/evidence digest for a v2 Reissue.
+    pub authorization_digest: Option<String>,
+    /// New Host target for a v2 `HostMigrationReissue`.
+    pub expected_new_host: Option<crate::host::HostRef>,
 }
 
 impl IssuancePolicyContext {
@@ -136,6 +151,10 @@ impl IssuancePolicyContext {
             credential_format,
             credential_type: credential_type.into(),
             issuance_reason: IssuanceReason::Ordinary,
+            predecessor: None,
+            migration_id: None,
+            authorization_digest: None,
+            expected_new_host: None,
         }
     }
 
@@ -321,6 +340,68 @@ impl IssuancePolicyRegistry {
     #[must_use]
     pub fn active(&self, profile: &str) -> Option<&IssuancePolicyRef> {
         self.active.get(profile)
+    }
+
+    /// Evaluate a required active policy for `context.profile` and return its
+    /// resolved reference with the optional validity cap. Unlike
+    /// [`Self::evaluate`], a profile with no active policy always fails closed;
+    /// the legacy no-policy allow is intentionally unavailable to v2 issuance.
+    pub fn check_required(
+        &self,
+        context: &IssuancePolicyContext,
+    ) -> Result<(IssuancePolicyRef, Option<u64>), IssuancePolicyError> {
+        let profile = context.profile.as_str();
+        let reference = self.active.get(profile).cloned().ok_or_else(|| {
+            IssuancePolicyError::Unavailable(format!(
+                "an issuance policy is required for profile {profile} but none is active"
+            ))
+        })?;
+        let max_valid_until = match self.evaluate(context)? {
+            IssuancePolicyDecision::Allow { max_valid_until } => max_valid_until,
+            IssuancePolicyDecision::Deny { reason } => {
+                return Err(IssuancePolicyError::Denied(reason));
+            }
+        };
+        Ok((reference, max_valid_until))
+    }
+
+    /// Verify that the currently active policy for `profile` is exactly
+    /// `expected` and that its registered definition exists. This does not
+    /// re-evaluate the policy; v2 uses it before signing a previously
+    /// authorized issuance so that a changed/absent installed policy cannot be
+    /// bypassed after authorization.
+    pub fn verify_active_ref(
+        &self,
+        profile: &str,
+        expected: &IssuancePolicyRef,
+    ) -> Result<(), IssuancePolicyError> {
+        let reference = self.active.get(profile).ok_or_else(|| {
+            IssuancePolicyError::Unavailable(format!(
+                "an issuance policy is required for profile {profile} but none is active"
+            ))
+        })?;
+        if reference != expected {
+            return Err(IssuancePolicyError::Unavailable(format!(
+                "active issuance policy for profile {profile} is {}@{} but the authorized issuance used {}@{}",
+                reference.policy_id, reference.version, expected.policy_id, expected.version
+            )));
+        }
+        let policy = self
+            .definitions
+            .get(&(reference.policy_id.clone(), reference.version))
+            .ok_or_else(|| {
+                IssuancePolicyError::Unavailable(format!(
+                    "active issuance policy {}@{} for profile {profile} is not registered",
+                    reference.policy_id, reference.version
+                ))
+            })?;
+        if policy.policy_id() != reference.policy_id || policy.version() != reference.version {
+            return Err(IssuancePolicyError::Unavailable(format!(
+                "active issuance policy {}@{} for profile {profile} has a mismatched definition",
+                reference.policy_id, reference.version
+            )));
+        }
+        Ok(())
     }
 
     /// Evaluate the active policy for `context.profile` (or the legacy
