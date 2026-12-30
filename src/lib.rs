@@ -1505,19 +1505,23 @@ impl DidSdk {
     /// [`AnchorIntent`], confirms `on_vc_issue` with that intent/hash, and only
     /// after approval asks the host to create the anchor. `credential_status`
     /// is carried as the standard W3C field and is never resolved by did-sdk.
-    pub(crate) async fn issue_service_vc_inner(
+    pub(crate) async fn issue_service_vc_inner<F>(
         &self,
         issuer: Arc<dyn CredentialIssuer>,
         request: ServiceCredentialRequest,
         anchor: Option<Arc<dyn CredentialAnchorProvider>>,
         authorized: Option<&crate::issuance_v2::AuthorizedIssuance>,
+        finalize: F,
     ) -> Result<
         (
             ServiceIssuedCredential,
             Option<crate::issuance_v2::IssuanceReceipt>,
         ),
         DidSdkError,
-    > {
+    >
+    where
+        F: FnOnce(&mut VerifiableCredential) -> Result<(), DidSdkError> + Send,
+    {
         let issuer_did = issuer.issuer_did().trim();
         validate_did_field("issuer", issuer_did)?;
         validate_field("credential_type", &request.credential_type)?;
@@ -1723,6 +1727,49 @@ impl DidSdk {
             &signature.0,
         ));
 
+        // Profile-specific post-sign hook. It may only attach/replace the separate
+        // top-level `host_proof`; all issuer-signed fields and the anchor-covered payload
+        // must remain exactly as approved/anchored. A failure compensates any new anchor.
+        let before_finalizer = credential.clone();
+        if let Err(error) = finalize(&mut credential) {
+            if let (Some(provider), Some((intent, _)), Some(anchor_id)) = (
+                anchor.as_ref(),
+                anchor_context.as_ref(),
+                anchor_id.as_deref(),
+            ) {
+                return Err(crate::vc::compensate_anchor_failure(
+                    provider.as_ref(),
+                    intent,
+                    anchor_id,
+                    error,
+                )
+                .await);
+            }
+            return Err(error);
+        }
+        let mut without_finalizer_host_proof = credential.clone();
+        without_finalizer_host_proof.host_proof = before_finalizer.host_proof.clone();
+        if without_finalizer_host_proof != before_finalizer {
+            let error = DidSdkError::VcVerificationFailed(
+                "profile finalizer may only attach or replace host_proof; issuer-signed and anchor fields are immutable"
+                    .into(),
+            );
+            if let (Some(provider), Some((intent, _)), Some(anchor_id)) = (
+                anchor.as_ref(),
+                anchor_context.as_ref(),
+                anchor_id.as_deref(),
+            ) {
+                return Err(crate::vc::compensate_anchor_failure(
+                    provider.as_ref(),
+                    intent,
+                    anchor_id,
+                    error,
+                )
+                .await);
+            }
+            return Err(error);
+        }
+
         let issued = ServiceIssuedCredential {
             credential,
             disclosures,
@@ -1750,7 +1797,7 @@ impl DidSdk {
         anchor: Option<Arc<dyn CredentialAnchorProvider>>,
     ) -> Result<ServiceIssuedCredential, DidSdkError> {
         let (issued, _) = self
-            .issue_service_vc_inner(issuer, request, anchor, None)
+            .issue_service_vc_inner(issuer, request, anchor, None, |_| Ok(()))
             .await?;
         Ok(issued)
     }

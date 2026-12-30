@@ -32,7 +32,7 @@ use crate::migration::PersonHostMigrationGrant;
 use crate::vc::{ServiceCredentialRequest, ServiceIssuedCredential};
 use crate::{
     CredentialAnchorProvider, CredentialFormat, CredentialIssuer, CredentialKind, DidSdk,
-    DidSdkError,
+    DidSdkError, EMAIL_BINDING_VC_PROFILE, EMAIL_BINDING_VC_TYPE, VerifiableCredential,
 };
 
 /// Domain separation for the digest of a complete signed Host-migration grant.
@@ -304,12 +304,52 @@ impl IssuanceOrigin {
     }
 }
 
-/// A request to issue one W3C credential through the v2 pipeline.
+/// How a v2 issuance handles a top-level `anchor_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IssuanceAnchorMode {
+    /// A new top-level credential anchor is required. This is the default for
+    /// Fresh and Reissue authorities: callers must supply a
+    /// [`CredentialAnchorProvider`] and all non-exempt profiles fail closed
+    /// when it is absent.
+    #[default]
+    NewAnchor,
+    /// No new top-level anchor may be created. The credential retains a
+    /// host-independent, already-created anchor referenced through
+    /// `credentialStatus.anchorId`. This mode is accepted only for an explicit
+    /// preserved-anchor allowlist (currently exactly EmailBindingVC).
+    PreservedExisting,
+}
+
+impl IssuanceAnchorMode {
+    /// Whether a new top-level anchor is required.
+    #[must_use]
+    pub fn is_new_anchor(&self) -> bool {
+        matches!(self, Self::NewAnchor)
+    }
+
+    /// Whether the issuance preserves an existing profile anchor instead of
+    /// creating a new top-level anchor.
+    #[must_use]
+    pub fn is_preserved_existing(&self) -> bool {
+        matches!(self, Self::PreservedExisting)
+    }
+}
+
+/// Whether a profile is explicitly allowed to use
+/// [`IssuanceAnchorMode::PreservedExisting`].
 ///
-/// `profile` is the exact issuer-policy profile string. Fresh requests carry
-/// their credentialSubject claims here. For a Reissue, claims are canonicalized
-/// by the profile-specific [`ReissueValidator`]; the dispatcher only relies on
-/// the intent fields here (issuer/profile/credential type/origin).
+/// The allowlist is deliberately narrow: EmailBindingVC points at its
+/// host-independent EmailBinding fact anchor through `credentialStatus` and
+/// must not acquire a new top-level `IssuedVc` anchor. Adding another profile
+/// here is a security-relevant SDK change and must also define the matching
+/// credentialStatus evidence check.
+#[must_use]
+pub fn profile_supports_preserved_anchor(profile: &str, credential_type: &str) -> bool {
+    profile == EMAIL_BINDING_VC_PROFILE && credential_type == EMAIL_BINDING_VC_TYPE
+}
+
+/// A request to issue one W3C credential through the v2 pipeline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IssuanceRequest {
@@ -327,6 +367,11 @@ pub struct IssuanceRequest {
     pub requested_valid_until: Option<u64>,
     /// Fresh or Reissue origin.
     pub origin: IssuanceOrigin,
+    /// Whether to create a new top-level anchor or preserve an existing
+    /// profile anchor referenced by `credentialStatus`. Defaults to
+    /// [`IssuanceAnchorMode::NewAnchor`].
+    #[serde(default, skip_serializing_if = "IssuanceAnchorMode::is_new_anchor")]
+    pub anchor_mode: IssuanceAnchorMode,
     /// Selective-disclosure claim names.
     #[serde(default)]
     pub disclosable: Vec<String>,
@@ -351,6 +396,7 @@ impl IssuanceRequest {
             claims,
             requested_valid_until,
             origin: IssuanceOrigin::Fresh,
+            anchor_mode: IssuanceAnchorMode::NewAnchor,
             disclosable: Vec::new(),
             credential_status: None,
         }
@@ -371,11 +417,27 @@ impl IssuanceRequest {
             claims: Value::Object(serde_json::Map::new()),
             requested_valid_until: None,
             origin: IssuanceOrigin::reissue(authorization)?,
+            anchor_mode: IssuanceAnchorMode::NewAnchor,
             disclosable: Vec::new(),
             credential_status: None,
         };
         value.validate()?;
         Ok(value)
+    }
+
+    /// Sets the explicit anchor mode for this request.
+    #[must_use]
+    pub fn with_anchor_mode(mut self, anchor_mode: IssuanceAnchorMode) -> Self {
+        self.anchor_mode = anchor_mode;
+        self
+    }
+
+    /// Marks this request as preserving its existing profile anchor. The
+    /// dispatcher still verifies the profile allowlist and credentialStatus
+    /// evidence before authorization.
+    #[must_use]
+    pub fn preserving_existing_anchor(self) -> Self {
+        self.with_anchor_mode(IssuanceAnchorMode::PreservedExisting)
     }
 
     /// Converts a legacy W3C service credential request into v2 metadata.
@@ -403,13 +465,13 @@ impl IssuanceRequest {
             claims: request.credential_subject,
             requested_valid_until,
             origin,
+            anchor_mode: IssuanceAnchorMode::NewAnchor,
             disclosable: request.disclosable,
             credential_status: request.credential_status,
         };
         value.validate()?;
         Ok(value)
     }
-
     /// Converts v2 metadata back into the common service issuance request.
     pub fn to_service_credential_request(
         &self,
@@ -466,6 +528,75 @@ impl IssuanceRequest {
         }
         Ok(())
     }
+}
+
+fn credential_status_anchor_id(status: Option<&Value>) -> Result<Option<&str>, IssuanceV2Error> {
+    let invalid = |detail: &str| IssuanceV2Error::InvalidAnchorMode(detail.to_string());
+    let Some(status) = status else {
+        return Ok(None);
+    };
+    let entries: Vec<&Value> = match status {
+        Value::Object(_) => vec![status],
+        Value::Array(items) => items.iter().collect(),
+        _ => {
+            return Err(invalid(
+                "credentialStatus must be a JSON object or array of objects",
+            ));
+        }
+    };
+    let mut anchor_ids = Vec::new();
+    for entry in entries {
+        let object = entry
+            .as_object()
+            .ok_or_else(|| invalid("credentialStatus entries must be JSON objects"))?;
+        match object.get("anchorId") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(anchor_id)) => {
+                crate::validate_field("credentialStatus.anchorId", anchor_id)
+                    .map_err(|error| IssuanceV2Error::InvalidAnchorMode(error.to_string()))?;
+                anchor_ids.push(anchor_id.as_str());
+            }
+            Some(_) => {
+                return Err(invalid("credentialStatus.anchorId must be a string"));
+            }
+        }
+    }
+    match anchor_ids.as_slice() {
+        [] => Ok(None),
+        [anchor_id] => Ok(Some(*anchor_id)),
+        _ => Err(invalid(
+            "preserved-anchor mode requires exactly one credentialStatus.anchorId",
+        )),
+    }
+}
+
+/// Validates that the request carries the explicit, allowlisted preserved-anchor evidence.
+fn validate_preserved_anchor_request(request: &IssuanceRequest) -> Result<(), IssuanceV2Error> {
+    if !profile_supports_preserved_anchor(&request.profile, &request.credential_type) {
+        return Err(IssuanceV2Error::InvalidAnchorMode(format!(
+            "preserved-anchor mode is not permitted for profile {} / type {}",
+            request.profile, request.credential_type
+        )));
+    }
+    if request.claims.get("profile").and_then(Value::as_str) != Some(EMAIL_BINDING_VC_PROFILE) {
+        return Err(IssuanceV2Error::InvalidAnchorMode(
+            "preserved-anchor mode requires credentialSubject.profile to match the profile".into(),
+        ));
+    }
+    let anchor_id =
+        credential_status_anchor_id(request.credential_status.as_ref())?.ok_or_else(|| {
+            IssuanceV2Error::InvalidAnchorMode(
+                "preserved-anchor mode requires credentialStatus.anchorId".into(),
+            )
+        })?;
+    if let Some(authorization) = request.origin.authorization() {
+        if authorization.predecessor.anchor_id != anchor_id {
+            return Err(IssuanceV2Error::InvalidAnchorMode(
+                "preserved credentialStatus.anchorId must equal the predecessor anchor_id".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Profile-specific successor supplied by a [`ReissueValidator`].
@@ -725,6 +856,31 @@ impl AuthorizedIssuance {
         self.max_valid_until
     }
 
+    pub(crate) fn validate_anchor_supply(
+        &self,
+        has_anchor_provider: bool,
+    ) -> Result<(), IssuanceV2Error> {
+        match self.request.anchor_mode {
+            IssuanceAnchorMode::NewAnchor => {
+                if has_anchor_provider {
+                    Ok(())
+                } else {
+                    Err(IssuanceV2Error::InvalidAnchorMode(
+                        "new-anchor issuance requires a new credential anchor provider".into(),
+                    ))
+                }
+            }
+            IssuanceAnchorMode::PreservedExisting => {
+                if has_anchor_provider {
+                    return Err(IssuanceV2Error::InvalidAnchorMode(
+                        "preserved-anchor issuance must not create a new top-level anchor".into(),
+                    ));
+                }
+                validate_preserved_anchor_request(&self.request)
+            }
+        }
+    }
+
     pub(crate) fn ensure_matches_service_request(
         &self,
         issuer_did: &str,
@@ -764,6 +920,19 @@ impl AuthorizedIssuance {
             .map(requested_valid_until_from_rfc3339)
             .transpose()
             .map_err(|error| IssuanceV2Error::Receipt(error.to_string()))?;
+        match self.request.anchor_mode {
+            IssuanceAnchorMode::NewAnchor if issued.anchor_id.is_none() => {
+                return Err(IssuanceV2Error::Receipt(
+                    "new-anchor issuance completed without a top-level anchor".into(),
+                ));
+            }
+            IssuanceAnchorMode::PreservedExisting if issued.anchor_id.is_some() => {
+                return Err(IssuanceV2Error::Receipt(
+                    "preserved-anchor issuance must not return a new top-level anchor".into(),
+                ));
+            }
+            _ => {}
+        }
         let authorization = self.request.origin.authorization();
         Ok(IssuanceReceipt {
             profile: self.request.profile.clone(),
@@ -881,6 +1050,7 @@ impl ProfileReissueDispatcher {
             claims: successor.claims,
             requested_valid_until: successor.requested_valid_until,
             origin: request.origin,
+            anchor_mode: request.anchor_mode,
             disclosable: successor.disclosable,
             credential_status: successor.credential_status,
         };
@@ -893,6 +1063,9 @@ impl ProfileReissueDispatcher {
         &self,
         request: IssuanceRequest,
     ) -> Result<AuthorizedIssuance, IssuanceV2Error> {
+        if request.anchor_mode.is_preserved_existing() {
+            validate_preserved_anchor_request(&request)?;
+        }
         let policy_context = IssuancePolicyContextV2::from_request(&request)?;
         let (policy, max_valid_until) = self
             .registry
@@ -1191,6 +1364,10 @@ pub enum IssuanceV2Error {
     /// Request metadata is malformed.
     #[error("invalid issuance request: {0}")]
     InvalidRequest(String),
+    /// The top-level anchor mode is not satisfied by the supplied provider or
+    /// is not permitted for this profile.
+    #[error("invalid issuance anchor mode: {0}")]
+    InvalidAnchorMode(String),
     /// Predecessor credential reference is malformed.
     #[error("invalid predecessor credential reference: {0}")]
     InvalidPredecessor(String),
@@ -1249,19 +1426,65 @@ impl DidSdk {
     /// Signs and anchors a request that a [`ProfileReissueDispatcher`] already
     /// authorized. This method never reinterprets the origin as Fresh and
     /// rejects tokens whose profile policy is not the one currently installed
-    /// on this SDK. Reissue requires a new anchor provider so the successor
-    /// credential and anchor are paired.
+    /// on this SDK.
+    ///
+    /// Anchor mode is explicit in the authorized request: the default
+    /// [`IssuanceAnchorMode::NewAnchor`] requires an anchor provider for both
+    /// Fresh and Reissue. `anchor: None` is accepted only when the token was
+    /// authorized with [`IssuanceAnchorMode::PreservedExisting`], which is
+    /// itself restricted to the preserved-anchor allowlist and requires the
+    /// profile's credentialStatus anchor evidence.
     pub async fn issue_authorized_v2(
         &self,
         issuer: Arc<dyn CredentialIssuer>,
         authorized: AuthorizedIssuance,
         anchor: Option<Arc<dyn CredentialAnchorProvider>>,
     ) -> Result<IssuanceResult, DidSdkError> {
-        if authorized.request.origin.is_reissue() && anchor.is_none() {
-            return Err(DidSdkError::InvalidArgument(
-                "reissue requires a new credential anchor provider".into(),
-            ));
-        }
+        self.issue_authorized_v2_profile_impl(
+            issuer,
+            authorized,
+            anchor,
+            |_vc: &mut VerifiableCredential| -> Result<(), DidSdkError> { Ok(()) },
+        )
+        .await
+    }
+
+    /// Signs, finalizes and anchors a request that a dispatcher already
+    /// authorized. `finalize` runs after issuer signing and anchor creation
+    /// but before the audit receipt is built, so profile-specific post-sign
+    /// evidence (such as EmailBindingVC's separate `host_proof`) is covered by
+    /// the receipt's final `vc_hash`.
+    ///
+    /// The hook may only attach or replace `host_proof`; changing any
+    /// issuer-signed or anchor-covered field is rejected and, if a new anchor
+    /// was created, that anchor is compensated. A hook error is returned and
+    /// also compensates a newly created anchor. Policy/context metadata and
+    /// anchor-mode checks are the same as [`Self::issue_authorized_v2`].
+    pub async fn issue_authorized_v2_profile<F>(
+        &self,
+        issuer: Arc<dyn CredentialIssuer>,
+        authorized: AuthorizedIssuance,
+        anchor: Option<Arc<dyn CredentialAnchorProvider>>,
+        finalize: F,
+    ) -> Result<IssuanceResult, DidSdkError>
+    where
+        F: FnOnce(&mut VerifiableCredential) -> Result<(), DidSdkError> + Send,
+    {
+        self.issue_authorized_v2_profile_impl(issuer, authorized, anchor, finalize)
+            .await
+    }
+
+    async fn issue_authorized_v2_profile_impl<F>(
+        &self,
+        issuer: Arc<dyn CredentialIssuer>,
+        authorized: AuthorizedIssuance,
+        anchor: Option<Arc<dyn CredentialAnchorProvider>>,
+        finalize: F,
+    ) -> Result<IssuanceResult, DidSdkError>
+    where
+        F: FnOnce(&mut VerifiableCredential) -> Result<(), DidSdkError> + Send,
+    {
+        authorized.validate_anchor_supply(anchor.is_some())?;
         let registry = self.issuance_policy_registry().ok_or_else(|| {
             DidSdkError::IssuancePolicy(IssuancePolicyError::Unavailable(
                 "no issuer issuance policy registry is installed".into(),
@@ -1272,7 +1495,7 @@ impl DidSdk {
             .map_err(DidSdkError::IssuancePolicy)?;
         let service_request = authorized.to_service_credential_request()?;
         let (issued, receipt) = self
-            .issue_service_vc_inner(issuer, service_request, anchor, Some(&authorized))
+            .issue_service_vc_inner(issuer, service_request, anchor, Some(&authorized), finalize)
             .await?;
         let receipt = receipt.ok_or_else(|| {
             DidSdkError::InvalidArgument("v2 issuance completed without an audit receipt".into())
@@ -1282,6 +1505,9 @@ impl DidSdk {
 
     /// Convenience for ordinary Fresh issuance through the v2 policy pipeline.
     /// This is the path that returns a receipt with `issuance_reason = Fresh`.
+    /// A new top-level anchor is required by default; use
+    /// [`Self::issue_fresh_service_vc_v2_profile`] for an explicit anchor mode
+    /// or a profile post-sign finalizer.
     pub async fn issue_fresh_service_vc_v2(
         &self,
         issuer: Arc<dyn CredentialIssuer>,
@@ -1296,6 +1522,35 @@ impl DidSdk {
         )?;
         let authorized = dispatcher.authorize_fresh(issuance_request)?;
         self.issue_authorized_v2(issuer, authorized, anchor).await
+    }
+
+    /// Fresh issuance with an explicit anchor mode and post-sign finalizer.
+    /// Preserved-anchor profiles (currently only EmailBindingVC) use
+    /// [`IssuanceAnchorMode::PreservedExisting`] with `anchor: None`; the
+    /// finalizer may attach the separate host proof before the receipt hash is
+    /// computed. All anchor-mode/evidence and finalizer constraints from
+    /// [`Self::issue_authorized_v2_profile`] apply.
+    pub async fn issue_fresh_service_vc_v2_profile<F>(
+        &self,
+        issuer: Arc<dyn CredentialIssuer>,
+        request: ServiceCredentialRequest,
+        anchor_mode: IssuanceAnchorMode,
+        anchor: Option<Arc<dyn CredentialAnchorProvider>>,
+        finalize: F,
+    ) -> Result<IssuanceResult, DidSdkError>
+    where
+        F: FnOnce(&mut VerifiableCredential) -> Result<(), DidSdkError> + Send,
+    {
+        let dispatcher = self.issuance_v2_dispatcher()?;
+        let mut issuance_request = IssuanceRequest::from_service_credential_request(
+            issuer.issuer_did(),
+            request,
+            IssuanceOrigin::Fresh,
+        )?;
+        issuance_request.anchor_mode = anchor_mode;
+        let authorized = dispatcher.authorize_fresh(issuance_request)?;
+        self.issue_authorized_v2_profile_impl(issuer, authorized, anchor, finalize)
+            .await
     }
 }
 

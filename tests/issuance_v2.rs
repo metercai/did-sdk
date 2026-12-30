@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use did_sdk::issuance_v2::{
-    IssuanceOrigin, IssuanceRequest, IssuanceV2Error, PredecessorCredentialRef,
+    IssuanceAnchorMode, IssuanceOrigin, IssuanceRequest, IssuanceV2Error, PredecessorCredentialRef,
     ProfileReissueDispatcher, ReissueAuthorization, ReissueSuccessor, ReissueValidator,
     host_migration_grant_digest,
 };
@@ -18,9 +18,9 @@ use did_sdk::migration::{MigrationGrantAction, MigrationNewHost, MigrationOldHos
 use did_sdk::server_request::AutoConfirmHandler;
 use did_sdk::{
     AnchorIntent, CredentialAnchorProvider, CredentialIssuer, DidSdk, DidSdkConfig, DidSdkError,
-    IssuancePolicy, IssuancePolicyContext, IssuancePolicyDecision, IssuancePolicyError,
-    IssuancePolicyRef, IssuancePolicyRegistry, ServiceCredentialRequest, Signature, SigningContext,
-    build_did_sdk_with_vault, host, vc_hash,
+    EMAIL_BINDING_VC_PROFILE, EMAIL_BINDING_VC_TYPE, IssuancePolicy, IssuancePolicyContext,
+    IssuancePolicyDecision, IssuancePolicyError, IssuancePolicyRef, IssuancePolicyRegistry,
+    ServiceCredentialRequest, Signature, SigningContext, build_did_sdk_with_vault, host, vc_hash,
 };
 use did_sdk::{PersonHostMigrationGrant, PersonId};
 use secrecy::SecretString;
@@ -156,19 +156,29 @@ impl IssuancePolicy for RecordingPolicy {
     }
 }
 
+fn registry_for_profile(
+    policy: Arc<dyn IssuancePolicy>,
+    policy_id: &str,
+    version: u64,
+    profile: &str,
+) -> Arc<IssuancePolicyRegistry> {
+    let mut registry = IssuancePolicyRegistry::new();
+    registry.register(policy).unwrap();
+    registry.activate(profile, IssuancePolicyRef::new(policy_id, version));
+    Arc::new(registry)
+}
+
 fn registry(
     policy: Arc<dyn IssuancePolicy>,
     policy_id: &str,
     version: u64,
 ) -> Arc<IssuancePolicyRegistry> {
-    let mut registry = IssuancePolicyRegistry::new();
-    registry.register(policy).unwrap();
-    registry.activate(PROFILE, IssuancePolicyRef::new(policy_id, version));
-    Arc::new(registry)
+    registry_for_profile(policy, policy_id, version, PROFILE)
 }
 
 struct TestAnchorProvider {
     create_calls: AtomicUsize,
+    revoke_calls: AtomicUsize,
     anchor_id: &'static str,
 }
 
@@ -176,6 +186,7 @@ impl TestAnchorProvider {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             create_calls: AtomicUsize::new(0),
+            revoke_calls: AtomicUsize::new(0),
             anchor_id: "anchor:v2-new",
         })
     }
@@ -208,6 +219,7 @@ impl CredentialAnchorProvider for TestAnchorProvider {
         _intent: &AnchorIntent,
         _anchor_id: &str,
     ) -> Result<(), DidSdkError> {
+        self.revoke_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -216,6 +228,7 @@ struct FixedSuccessorValidator {
     profile: &'static str,
     claims: Value,
     requested_valid_until: Option<u64>,
+    credential_status: Option<Value>,
     calls: AtomicUsize,
 }
 
@@ -225,8 +238,14 @@ impl FixedSuccessorValidator {
             profile,
             claims,
             requested_valid_until,
+            credential_status: None,
             calls: AtomicUsize::new(0),
         }
+    }
+
+    fn with_credential_status(mut self, credential_status: Value) -> Self {
+        self.credential_status = Some(credential_status);
+        self
     }
 }
 
@@ -250,11 +269,13 @@ impl ReissueValidator for FixedSuccessorValidator {
                 "test validator observed a mismatched origin".into(),
             ));
         }
-        Ok(ReissueSuccessor::new(
-            request.credential_type.clone(),
-            self.claims.clone(),
-            self.requested_valid_until,
-        ))
+        Ok(ReissueSuccessor {
+            credential_type: request.credential_type.clone(),
+            claims: self.claims.clone(),
+            requested_valid_until: self.requested_valid_until,
+            disclosable: Vec::new(),
+            credential_status: self.credential_status.clone(),
+        })
     }
 }
 
@@ -277,6 +298,42 @@ fn host_migration_authorization(issuer: &str) -> ReissueAuthorization {
         expected_new_host(),
     )
     .unwrap()
+}
+
+const EMAIL_ANCHOR_ID: &str = "anchor:email-preserved-1";
+
+fn email_credential_status() -> Value {
+    json!({
+        "id": format!("chain:{EMAIL_ANCHOR_ID}"),
+        "type": "AnchorStatus",
+        "anchorId": EMAIL_ANCHOR_ID,
+    })
+}
+
+fn email_claims(subject_host: &str) -> Value {
+    json!({
+        "id": host::host_id_from_key_seed(&[0x56; 32]),
+        "email": "alice@example.com",
+        "profile": EMAIL_BINDING_VC_PROFILE,
+        "issuer_host": {
+            "host_id": host::host_id_from_key_seed(&[0x55; 32]),
+            "host_key_binding_hash": format!("blake2b:{}", "66".repeat(32)),
+        },
+        "subject_host": subject_host,
+    })
+}
+
+fn email_host_proof() -> did_sdk::host::HostExecutionProof {
+    did_sdk::host::HostExecutionProof {
+        profile: "aimail.host-execution-proof/v2".into(),
+        purpose: "credential.email-binding-vc.issue".into(),
+        payload_hash: format!("blake2b:{}", "11".repeat(32)),
+        host_id: host::host_id_from_key_seed(&[0x55; 32]),
+        host_key_binding_hash: format!("blake2b:{}", "66".repeat(32)),
+        issued_at: 1,
+        nonce: "00".repeat(32),
+        signature: vec![0x33; 64],
+    }
 }
 
 fn claims(host_id: Option<&str>, display_name: &str) -> Value {
@@ -305,6 +362,7 @@ async fn fresh_issuance_uses_shared_policy_context_and_returns_fresh_receipt() {
     let policy = RecordingPolicy::with_cap("issuance-v2-policy", 7, 1_900_000_000);
     sdk.set_issuance_policy_registry(registry(policy.clone(), "issuance-v2-policy", 7));
 
+    let anchor = TestAnchorProvider::new();
     let request = ServiceCredentialRequest {
         credential_type: CREDENTIAL_TYPE.into(),
         credential_subject: claims(None, "Alice"),
@@ -313,7 +371,7 @@ async fn fresh_issuance_uses_shared_policy_context_and_returns_fresh_receipt() {
         credential_status: None,
     };
     let result = sdk
-        .issue_fresh_service_vc_v2(issuer.clone(), request, None)
+        .issue_fresh_service_vc_v2(issuer.clone(), request, Some(anchor.clone()))
         .await
         .unwrap();
 
@@ -339,7 +397,15 @@ async fn fresh_issuance_uses_shared_policy_context_and_returns_fresh_receipt() {
         result.receipt.new_credential.vc_hash,
         vc_hash(&result.issued.credential).unwrap()
     );
-    assert!(result.receipt.new_anchor.is_none());
+    assert_eq!(
+        result
+            .receipt
+            .new_anchor
+            .as_ref()
+            .map(|anchor| anchor.anchor_id.as_str()),
+        Some("anchor:v2-new")
+    );
+    assert_eq!(anchor.create_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         result.issued.credential.expiration_date.as_deref(),
         Some("2030-03-17T17:46:40Z")
@@ -549,6 +615,7 @@ async fn missing_unknown_or_denying_policy_fails_closed_and_signing_rechecks_ins
         did: did.clone(),
         sign_calls: AtomicUsize::new(0),
     });
+    let anchor = TestAnchorProvider::new();
     let request =
         IssuanceRequest::fresh(&did, PROFILE, CREDENTIAL_TYPE, claims(None, "Alice"), None);
 
@@ -561,7 +628,11 @@ async fn missing_unknown_or_denying_policy_fails_closed_and_signing_rechecks_ins
         credential_status: None,
     };
     let error = sdk
-        .issue_fresh_service_vc_v2(issuer.clone(), fresh_credential_request, None)
+        .issue_fresh_service_vc_v2(
+            issuer.clone(),
+            fresh_credential_request,
+            Some(anchor.clone()),
+        )
         .await
         .unwrap_err();
     assert!(matches!(
@@ -623,7 +694,7 @@ async fn missing_unknown_or_denying_policy_fails_closed_and_signing_rechecks_ins
     ));
     let token = permissive.authorize_fresh(request.clone()).unwrap();
     let error = sdk
-        .issue_authorized_v2(issuer.clone(), token, None)
+        .issue_authorized_v2(issuer.clone(), token, Some(anchor.clone()))
         .await
         .unwrap_err();
     assert!(matches!(
@@ -641,7 +712,7 @@ async fn missing_unknown_or_denying_policy_fails_closed_and_signing_rechecks_ins
     sdk.set_issuance_policy_registry(installed);
     let token = permissive.authorize_fresh(request).unwrap();
     let error = sdk
-        .issue_authorized_v2(issuer.clone(), token, None)
+        .issue_authorized_v2(issuer.clone(), token, Some(anchor.clone()))
         .await
         .unwrap_err();
     assert!(matches!(
@@ -837,4 +908,419 @@ fn metadata_validation_and_host_migration_grant_digest_are_consistent() {
             host_key_binding_hash: grant.new_host.host_key_binding_hash.clone(),
         })
     );
+}
+
+#[tokio::test]
+async fn fresh_requires_a_new_anchor_and_preserved_mode_is_allowlisted() {
+    let dir = tempfile::tempdir().unwrap();
+    let sdk = sdk(dir.path());
+    sdk.set_request_handler(Arc::new(AutoConfirmHandler));
+    let did = sdk.generate_did_key().await.unwrap();
+    let issuer = Arc::new(LocalIssuer {
+        sdk: sdk.clone(),
+        did: did.clone(),
+        sign_calls: AtomicUsize::new(0),
+    });
+    let policy = RecordingPolicy::allowing("issuance-v2-policy", 1);
+    sdk.set_issuance_policy_registry(registry(policy, "issuance-v2-policy", 1));
+    let dispatcher = sdk.issuance_v2_dispatcher().unwrap();
+    let subject_host = host::host_id_from_key_seed(&[0x54; 32]);
+
+    // Ordinary Fresh issuance still requires a new top-level anchor.
+    let fresh_request = ServiceCredentialRequest {
+        credential_type: CREDENTIAL_TYPE.into(),
+        credential_subject: claims(None, "Alice"),
+        disclosable: Vec::new(),
+        expiration_date: None,
+        credential_status: None,
+    };
+    let error = sdk
+        .issue_fresh_service_vc_v2(issuer.clone(), fresh_request, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, DidSdkError::InvalidArgument(_)));
+    assert_eq!(issuer.sign_calls.load(Ordering::SeqCst), 0);
+    let token = dispatcher
+        .authorize_fresh(IssuanceRequest::fresh(
+            &did,
+            PROFILE,
+            CREDENTIAL_TYPE,
+            claims(None, "Alice"),
+            None,
+        ))
+        .unwrap();
+    let error = sdk
+        .issue_authorized_v2(issuer.clone(), token, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, DidSdkError::InvalidArgument(_)));
+
+    // Preserved-anchor mode is not a silent exemption for other profiles.
+    let mut non_exempt =
+        IssuanceRequest::fresh(&did, PROFILE, CREDENTIAL_TYPE, claims(None, "Alice"), None)
+            .preserving_existing_anchor();
+    non_exempt.credential_status = Some(email_credential_status());
+    assert!(matches!(
+        dispatcher.authorize_fresh(non_exempt),
+        Err(IssuanceV2Error::InvalidAnchorMode(_))
+    ));
+
+    // The allowlisted EmailBinding profile still needs the preserved anchor evidence.
+    let mut missing_evidence = IssuanceRequest::fresh(
+        &did,
+        EMAIL_BINDING_VC_PROFILE,
+        EMAIL_BINDING_VC_TYPE,
+        email_claims(&subject_host),
+        Some(1_900_000_000),
+    )
+    .preserving_existing_anchor();
+    missing_evidence.credential_status = Some(json!({"type": "AnchorStatus"}));
+    assert!(matches!(
+        dispatcher.authorize_fresh(missing_evidence),
+        Err(IssuanceV2Error::InvalidAnchorMode(_))
+    ));
+    assert_eq!(issuer.sign_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn issue_authorized_v2_accepts_anchor_none_for_email_binding_preserved_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let sdk = sdk(dir.path());
+    sdk.set_request_handler(Arc::new(AutoConfirmHandler));
+    let did = sdk.generate_did_key().await.unwrap();
+    let issuer = Arc::new(LocalIssuer {
+        sdk: sdk.clone(),
+        did: did.clone(),
+        sign_calls: AtomicUsize::new(0),
+    });
+    let policy = RecordingPolicy::allowing("issuance-v2-policy", 1);
+    sdk.set_issuance_policy_registry(registry_for_profile(
+        policy,
+        "issuance-v2-policy",
+        1,
+        EMAIL_BINDING_VC_PROFILE,
+    ));
+    let subject_host = host::host_id_from_key_seed(&[0x54; 32]);
+    let mut request = IssuanceRequest::fresh(
+        &did,
+        EMAIL_BINDING_VC_PROFILE,
+        EMAIL_BINDING_VC_TYPE,
+        email_claims(&subject_host),
+        Some(1_900_000_000),
+    )
+    .preserving_existing_anchor();
+    request.credential_status = Some(email_credential_status());
+    let authorized = sdk
+        .issuance_v2_dispatcher()
+        .unwrap()
+        .authorize_fresh(request)
+        .unwrap();
+    let result = sdk
+        .issue_authorized_v2(issuer.clone(), authorized, None)
+        .await
+        .unwrap();
+    assert_eq!(issuer.sign_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        result.receipt.issuance_reason,
+        did_sdk::IssuanceReason::Fresh
+    );
+    assert_eq!(result.receipt.policy_id, "issuance-v2-policy");
+    assert_eq!(result.receipt.policy_version, 1);
+    assert!(result.receipt.new_anchor.is_none());
+    assert!(result.issued.credential.anchor_id.is_none());
+    assert_eq!(
+        result.issued.credential.credential_status,
+        Some(email_credential_status())
+    );
+    assert_eq!(
+        result.receipt.new_credential.vc_hash,
+        vc_hash(&result.issued.credential).unwrap()
+    );
+
+    // Preserved-anchor mode must not also create a new top-level anchor.
+    let mut second = IssuanceRequest::fresh(
+        &did,
+        EMAIL_BINDING_VC_PROFILE,
+        EMAIL_BINDING_VC_TYPE,
+        email_claims(&subject_host),
+        Some(1_900_000_000),
+    )
+    .preserving_existing_anchor();
+    second.credential_status = Some(email_credential_status());
+    let authorized = sdk
+        .issuance_v2_dispatcher()
+        .unwrap()
+        .authorize_fresh(second)
+        .unwrap();
+    let unwanted_anchor = TestAnchorProvider::new();
+    let error = sdk
+        .issue_authorized_v2(issuer.clone(), authorized, Some(unwanted_anchor.clone()))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, DidSdkError::InvalidArgument(_)));
+    assert_eq!(unwanted_anchor.create_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(issuer.sign_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn anchored_profile_finalizer_keeps_new_anchor_and_hashes_host_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let sdk = sdk(dir.path());
+    sdk.set_request_handler(Arc::new(AutoConfirmHandler));
+    let did = sdk.generate_did_key().await.unwrap();
+    let issuer = Arc::new(LocalIssuer {
+        sdk: sdk.clone(),
+        did: did.clone(),
+        sign_calls: AtomicUsize::new(0),
+    });
+    let policy = RecordingPolicy::allowing("issuance-v2-policy", 1);
+    sdk.set_issuance_policy_registry(registry(policy, "issuance-v2-policy", 1));
+    let token = sdk
+        .issuance_v2_dispatcher()
+        .unwrap()
+        .authorize_fresh(IssuanceRequest::fresh(
+            &did,
+            PROFILE,
+            CREDENTIAL_TYPE,
+            claims(None, "Alice"),
+            None,
+        ))
+        .unwrap();
+    let anchor = TestAnchorProvider::new();
+    let pre_finalizer_hash = Arc::new(Mutex::new(None::<String>));
+    let pre_hash = pre_finalizer_hash.clone();
+    let result = sdk
+        .issue_authorized_v2_profile(issuer.clone(), token, Some(anchor.clone()), move |vc| {
+            *pre_hash.lock().unwrap() = Some(vc_hash(vc).unwrap());
+            vc.host_proof = Some(email_host_proof());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let final_hash = vc_hash(&result.issued.credential).unwrap();
+    assert_eq!(anchor.create_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(anchor.revoke_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        result
+            .receipt
+            .new_anchor
+            .as_ref()
+            .map(|new_anchor| new_anchor.anchor_id.as_str()),
+        Some("anchor:v2-new")
+    );
+    assert_eq!(result.receipt.new_credential.vc_hash, final_hash);
+    assert_ne!(
+        pre_finalizer_hash.lock().unwrap().as_deref(),
+        Some(final_hash.as_str())
+    );
+}
+
+#[tokio::test]
+async fn email_binding_reissue_profile_finalizer_hashes_host_proof_and_keeps_no_new_anchor() {
+    let dir = tempfile::tempdir().unwrap();
+    let sdk = sdk(dir.path());
+    sdk.set_request_handler(Arc::new(AutoConfirmHandler));
+    let did = sdk.generate_did_key().await.unwrap();
+    let issuer = Arc::new(LocalIssuer {
+        sdk: sdk.clone(),
+        did: did.clone(),
+        sign_calls: AtomicUsize::new(0),
+    });
+    let policy = RecordingPolicy::allowing("issuance-v2-policy", 1);
+    sdk.set_issuance_policy_registry(registry_for_profile(
+        policy,
+        "issuance-v2-policy",
+        1,
+        EMAIL_BINDING_VC_PROFILE,
+    ));
+    let subject_host = host::host_id_from_key_seed(&[0x54; 32]);
+    let predecessor =
+        PredecessorCredentialRef::new("ab".repeat(32), EMAIL_ANCHOR_ID, did.clone()).unwrap();
+    let expected_predecessor = predecessor.clone();
+    let authorization = ReissueAuthorization::host_migration(
+        predecessor,
+        "migration-email-v2-1",
+        format!("blake2b:{}", "ef".repeat(32)),
+        host::HostRef {
+            host_id: subject_host.clone(),
+            host_key_binding_hash: format!("blake2b:{}", "77".repeat(32)),
+        },
+    )
+    .unwrap();
+    let request = IssuanceRequest::reissue_intent(
+        &did,
+        EMAIL_BINDING_VC_PROFILE,
+        EMAIL_BINDING_VC_TYPE,
+        authorization,
+    )
+    .unwrap()
+    .preserving_existing_anchor();
+    let validator = FixedSuccessorValidator::new(
+        EMAIL_BINDING_VC_PROFILE,
+        email_claims(&subject_host),
+        Some(1_900_000_000),
+    )
+    .with_credential_status(email_credential_status());
+    let authorized = sdk
+        .issuance_v2_dispatcher()
+        .unwrap()
+        .authorize_reissue(request, &validator, &())
+        .await
+        .unwrap();
+    let finalizer_calls = Arc::new(AtomicUsize::new(0));
+    let calls = finalizer_calls.clone();
+    let pre_finalizer_hash = Arc::new(Mutex::new(None::<String>));
+    let pre_hash = pre_finalizer_hash.clone();
+    let result = sdk
+        .issue_authorized_v2_profile(issuer.clone(), authorized, None, move |vc| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            *pre_hash.lock().unwrap() = Some(vc_hash(vc).unwrap());
+            vc.host_proof = Some(email_host_proof());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(finalizer_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(issuer.sign_calls.load(Ordering::SeqCst), 1);
+    assert!(result.issued.credential.host_proof.is_some());
+    assert!(result.issued.credential.anchor_id.is_none());
+    assert!(result.receipt.new_anchor.is_none());
+    assert_eq!(
+        result.receipt.issuance_reason,
+        did_sdk::IssuanceReason::HostMigrationReissue
+    );
+    assert_eq!(result.receipt.policy_id, "issuance-v2-policy");
+    assert_eq!(result.receipt.policy_version, 1);
+    assert_eq!(
+        result.receipt.predecessor.as_ref(),
+        Some(&expected_predecessor)
+    );
+    assert_eq!(
+        result.receipt.migration_id.as_deref(),
+        Some("migration-email-v2-1")
+    );
+    let final_hash = vc_hash(&result.issued.credential).unwrap();
+    assert_eq!(result.receipt.new_credential.vc_hash, final_hash);
+    assert_ne!(
+        pre_finalizer_hash.lock().unwrap().as_deref(),
+        Some(final_hash.as_str())
+    );
+}
+
+#[tokio::test]
+async fn fresh_email_binding_profile_helper_finalizes_before_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let sdk = sdk(dir.path());
+    sdk.set_request_handler(Arc::new(AutoConfirmHandler));
+    let did = sdk.generate_did_key().await.unwrap();
+    let issuer = Arc::new(LocalIssuer {
+        sdk: sdk.clone(),
+        did: did.clone(),
+        sign_calls: AtomicUsize::new(0),
+    });
+    let policy = RecordingPolicy::allowing("issuance-v2-policy", 1);
+    sdk.set_issuance_policy_registry(registry_for_profile(
+        policy,
+        "issuance-v2-policy",
+        1,
+        EMAIL_BINDING_VC_PROFILE,
+    ));
+    let subject_host = host::host_id_from_key_seed(&[0x54; 32]);
+    let request = ServiceCredentialRequest {
+        credential_type: EMAIL_BINDING_VC_TYPE.into(),
+        credential_subject: email_claims(&subject_host),
+        disclosable: Vec::new(),
+        expiration_date: Some("2035-01-01T00:00:00Z".into()),
+        credential_status: Some(email_credential_status()),
+    };
+    let pre_finalizer_hash = Arc::new(Mutex::new(None::<String>));
+    let pre_hash = pre_finalizer_hash.clone();
+    let result = sdk
+        .issue_fresh_service_vc_v2_profile(
+            issuer.clone(),
+            request,
+            IssuanceAnchorMode::PreservedExisting,
+            None,
+            move |vc| {
+                *pre_hash.lock().unwrap() = Some(vc_hash(vc).unwrap());
+                vc.host_proof = Some(email_host_proof());
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(issuer.sign_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        result.receipt.issuance_reason,
+        did_sdk::IssuanceReason::Fresh
+    );
+    assert!(result.receipt.new_anchor.is_none());
+    assert!(result.issued.credential.host_proof.is_some());
+    let final_hash = vc_hash(&result.issued.credential).unwrap();
+    assert_eq!(result.receipt.new_credential.vc_hash, final_hash);
+    assert_ne!(
+        pre_finalizer_hash.lock().unwrap().as_deref(),
+        Some(final_hash.as_str())
+    );
+}
+
+#[tokio::test]
+async fn profile_finalizer_cannot_change_issuer_signed_fields_and_compensates_anchor() {
+    let dir = tempfile::tempdir().unwrap();
+    let sdk = sdk(dir.path());
+    sdk.set_request_handler(Arc::new(AutoConfirmHandler));
+    let did = sdk.generate_did_key().await.unwrap();
+    let issuer = Arc::new(LocalIssuer {
+        sdk: sdk.clone(),
+        did: did.clone(),
+        sign_calls: AtomicUsize::new(0),
+    });
+    let policy = RecordingPolicy::allowing("issuance-v2-policy", 1);
+    sdk.set_issuance_policy_registry(registry(policy, "issuance-v2-policy", 1));
+    let token = sdk
+        .issuance_v2_dispatcher()
+        .unwrap()
+        .authorize_fresh(IssuanceRequest::fresh(
+            &did,
+            PROFILE,
+            CREDENTIAL_TYPE,
+            claims(None, "Alice"),
+            None,
+        ))
+        .unwrap();
+    let anchor = TestAnchorProvider::new();
+    let error = sdk
+        .issue_authorized_v2_profile(issuer.clone(), token, Some(anchor.clone()), |vc| {
+            vc.credential_subject["display_name"] = json!("Mallory");
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, DidSdkError::VcVerificationFailed(detail) if detail.contains("host_proof"))
+    );
+    assert_eq!(anchor.create_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(anchor.revoke_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(issuer.sign_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn anchor_mode_default_is_backward_compatible_and_preserved_roundtrips() {
+    let request = IssuanceRequest::fresh(
+        "did:web:provider.example",
+        PROFILE,
+        CREDENTIAL_TYPE,
+        claims(None, "Alice"),
+        None,
+    );
+    let value = serde_json::to_value(&request).unwrap();
+    assert!(value.get("anchor_mode").is_none());
+    let restored: IssuanceRequest = serde_json::from_value(value).unwrap();
+    assert_eq!(restored.anchor_mode, IssuanceAnchorMode::NewAnchor);
+
+    let preserved = request.preserving_existing_anchor();
+    let value = serde_json::to_value(&preserved).unwrap();
+    assert_eq!(value["anchor_mode"], "preserved_existing");
+    let restored: IssuanceRequest = serde_json::from_value(value).unwrap();
+    assert_eq!(restored, preserved);
 }
