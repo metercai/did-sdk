@@ -30,9 +30,8 @@ const ANCHOR_ID_MAX_LEN: usize = 512;
 /// The `credentialSubject.profile` member carries
 /// [`PERSON_IDENTITY_CREDENTIAL_PROFILE`]; the
 /// remaining required claims are `person_id`, `person_authority`, `host_id` and `assurance`, with
-/// optional `display_name` and backup/migration `recovery_authority`. Extra Provider-defined
-/// attributes are allowed on the wire and are
-/// preserved by the typed wrapper's credential.
+/// optional `display_name`, `recovery_authority` and a recovery-transition digest for credentials
+/// reissued after a PersonControlState recovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersonIdentityCredentialClaims {
@@ -47,14 +46,18 @@ pub struct PersonIdentityCredentialClaims {
     /// Optional human-readable display name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    /// Optional backup/migration recovery authority Ed25519 `did:key`.
+    /// Optional recovery authority Ed25519 `did:key`.
     ///
     /// A Provider that signs this claim attests that this independent, backup-able recovery
-    /// authority may sign a `PersonHostMigrationGrant` for this Person when the old Host is
-    /// unavailable. Missing means the lost-device recovery path is unavailable for this
-    /// credential; the offline old-Host path is unaffected.
+    /// authority may sign a recovery transition for this Person when the old Host is unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_authority: Option<String>,
+    /// Optional digest of the recovery transition that reissued this credential.
+    ///
+    /// Absent for fresh-enrollment credentials. A Provider that reissues after a recovery binds
+    /// the new Host/person/recovery authorities to this exact accepted transition digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_transition_digest: Option<String>,
 }
 
 impl PersonIdentityCredentialClaims {
@@ -73,6 +76,7 @@ impl PersonIdentityCredentialClaims {
             assurance,
             display_name,
             recovery_authority: None,
+            recovery_transition_digest: None,
         }
     }
 
@@ -80,6 +84,13 @@ impl PersonIdentityCredentialClaims {
     #[must_use]
     pub fn with_recovery_authority(mut self, recovery_authority: Option<String>) -> Self {
         self.recovery_authority = recovery_authority;
+        self
+    }
+
+    /// Sets the optional recovery-transition digest claim.
+    #[must_use]
+    pub fn with_recovery_transition_digest(mut self, digest: Option<String>) -> Self {
+        self.recovery_transition_digest = digest;
         self
     }
 
@@ -132,6 +143,18 @@ impl PersonIdentityCredentialClaims {
                     "must differ from host_id",
                 ));
             }
+        }
+        if let Some(digest) = &self.recovery_transition_digest {
+            crate::validate_blake2b_hash_field(
+                "credentialSubject.recovery_transition_digest",
+                digest,
+            )
+            .map_err(|error| {
+                invalid(
+                    "credentialSubject.recovery_transition_digest",
+                    error.to_string(),
+                )
+            })?;
         }
         Ok(())
     }
@@ -311,6 +334,16 @@ fn parse_claims(
             ));
         }
     };
+    let recovery_transition_digest = match subject.get("recovery_transition_digest") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => {
+            return Err(invalid(
+                "credentialSubject.recovery_transition_digest",
+                "must be a string when present",
+            ));
+        }
+    };
     Ok(PersonIdentityCredentialClaims {
         person_id,
         person_authority,
@@ -318,6 +351,7 @@ fn parse_claims(
         assurance,
         display_name,
         recovery_authority,
+        recovery_transition_digest,
     })
 }
 
@@ -334,8 +368,10 @@ pub struct PersonIdentityCredentialIssueRequest {
     pub assurance: PersonAssurance,
     /// Optional display name.
     pub display_name: Option<String>,
-    /// Optional backup/migration recovery authority Ed25519 `did:key`.
+    /// Optional recovery authority Ed25519 `did:key`.
     pub recovery_authority: Option<String>,
+    /// Optional recovery-transition digest for a reissued credential.
+    pub recovery_transition_digest: Option<String>,
     /// Optional RFC3339 expiration date of the credential.
     pub expiration_date: Option<String>,
 }
@@ -356,6 +392,7 @@ impl PersonIdentityCredentialIssueRequest {
             assurance,
             display_name,
             recovery_authority: None,
+            recovery_transition_digest: None,
             expiration_date: None,
         }
     }
@@ -383,6 +420,7 @@ impl DidSdk {
             assurance: request.assurance,
             display_name: request.display_name,
             recovery_authority: request.recovery_authority,
+            recovery_transition_digest: request.recovery_transition_digest,
         };
         claims
             .validate()
@@ -419,6 +457,12 @@ impl DidSdk {
             subject.insert(
                 "recovery_authority".into(),
                 Value::String(recovery_authority.clone()),
+            );
+        }
+        if let Some(digest) = &claims.recovery_transition_digest {
+            subject.insert(
+                "recovery_transition_digest".into(),
+                Value::String(digest.clone()),
             );
         }
         let generic_request = ServiceCredentialRequest {
@@ -468,6 +512,7 @@ mod tests {
             assurance: PersonAssurance::phase1_simple(),
             display_name: None,
             recovery_authority: None,
+            recovery_transition_digest: None,
         };
         let value = serde_json::to_value(&claims).unwrap();
         assert!(value.get("display_name").is_none());
@@ -486,6 +531,7 @@ mod tests {
             assurance: PersonAssurance::phase1_simple(),
             display_name: None,
             recovery_authority: None,
+            recovery_transition_digest: None,
         };
         assert!(matches!(
             claims.validate(),
@@ -508,6 +554,7 @@ mod tests {
             assurance: PersonAssurance::phase1_simple(),
             display_name: None,
             recovery_authority: None,
+            recovery_transition_digest: None,
         };
         assert!(
             serde_json::to_value(&claims)
@@ -536,6 +583,52 @@ mod tests {
                 claims.validate(),
                 Err(PersonIdentityCredentialError::InvalidField { field: failed, .. })
                     if failed == field
+            ));
+        }
+    }
+
+    #[test]
+    fn recovery_transition_digest_is_optional_and_exactly_a_blake2b_digest() {
+        let claims = PersonIdentityCredentialClaims {
+            person_id: PersonId::parse("person:abc").unwrap(),
+            person_authority: crate::host::identity::host_id_from_key_seed(&[0x21; 32]),
+            host_id: crate::host::identity::host_id_from_key_seed(&[0x22; 32]),
+            assurance: PersonAssurance::phase1_simple(),
+            display_name: None,
+            recovery_authority: None,
+            recovery_transition_digest: None,
+        };
+        assert!(
+            serde_json::to_value(&claims)
+                .unwrap()
+                .get("recovery_transition_digest")
+                .is_none()
+        );
+        claims.validate().unwrap();
+
+        let digest = format!("blake2b:{}", "ab".repeat(32));
+        let claims = claims.with_recovery_transition_digest(Some(digest.clone()));
+        claims.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&claims).unwrap()["recovery_transition_digest"],
+            digest
+        );
+        for invalid in [
+            "".to_string(),
+            "ab".repeat(32),
+            format!("blake2b:{}", "AB".repeat(32)),
+            format!("sha256:{}", "ab".repeat(32)),
+            format!("blake2b:{}", "ab".repeat(31)),
+        ] {
+            let claims = claims
+                .clone()
+                .with_recovery_transition_digest(Some(invalid));
+            assert!(matches!(
+                claims.validate(),
+                Err(PersonIdentityCredentialError::InvalidField {
+                    field: "credentialSubject.recovery_transition_digest",
+                    ..
+                })
             ));
         }
     }

@@ -269,6 +269,7 @@ impl DidSdk {
             assurance: claims.assurance.clone(),
             display_name: claims.display_name.clone(),
             recovery_authority: claims.recovery_authority.clone(),
+            recovery_transition_digest: None,
             expiration_date,
         };
         let plan = PersonIdentityReissuePlan {
