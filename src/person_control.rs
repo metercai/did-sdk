@@ -54,6 +54,9 @@ pub const HOST_CURRENT_CREDENTIAL_REQUEST_DOMAIN: &str =
     "aimail.person-control.host-current-credential-request";
 /// Signing domain for a high-risk host operation.
 pub const HOST_OPERATION_DOMAIN: &str = "aimail.person-control.host-operation";
+/// Digest domain binding a high-risk host operation to one backup HTTP request.
+pub const HOST_OPERATION_REQUEST_DIGEST_DOMAIN: &str =
+    "aimail.person-backup.host-operation-request";
 /// Chain-owner attestation domain for PersonControlState responses.
 pub const PERSON_CONTROL_STATE_ATTESTATION_DOMAIN: &str = "aimail.person-control.state.attestation";
 /// Chain-owner attestation domain for recovery transition receipts.
@@ -199,6 +202,49 @@ fn decode_signature(
         return Err(PersonControlError::InvalidSignature(context));
     }
     hex::decode(hex_signature).map_err(|_| PersonControlError::InvalidSignature(context))
+}
+
+/// Encode a 64-byte Ed25519 signature as the canonical lowercase hex form used by wire objects.
+pub fn signature_hex(signature: &[u8]) -> Result<String, PersonControlError> {
+    if signature.len() != 64 {
+        return Err(invalid("signature", "must be 64 Ed25519 bytes"));
+    }
+    Ok(hex::encode(signature))
+}
+
+/// Compute the digest of one backup HTTP request for a high-risk [`HostOperationBody`].
+///
+/// The digest binds the HTTP method, exact request target (path and query) and raw body bytes.
+/// The Backup Service recomputes this digest before asking chain-owner to verify the operation;
+/// the client must use the same function for the request it is about to send.
+pub fn host_operation_request_digest(
+    method: &str,
+    target: &str,
+    body: &[u8],
+) -> Result<String, PersonControlError> {
+    if method.is_empty()
+        || method.len() > 16
+        || !method
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte == b'-')
+    {
+        return Err(invalid("method", "must be an uppercase HTTP method"));
+    }
+    validate_printable("target", target, 1, 2048)?;
+    #[derive(Serialize)]
+    struct RequestProjection<'a> {
+        method: &'a str,
+        target: &'a str,
+        body_digest: String,
+    }
+    content_digest(
+        HOST_OPERATION_REQUEST_DIGEST_DOMAIN,
+        &RequestProjection {
+            method,
+            target,
+            body_digest: format!("blake2b:{}", hex::encode(blake2b256(body))),
+        },
+    )
 }
 
 fn is_lower_hex(value: &str, len: usize) -> bool {
@@ -558,9 +604,19 @@ impl InitialRegistrationBody {
         sign_object(INITIAL_REGISTRATION_HOST_DOMAIN, self, host_seed)
     }
 
+    /// Exact bytes that H0 signs for this initial registration body.
+    pub fn host_acceptance_signing_input(&self) -> Result<Vec<u8>, PersonControlError> {
+        signing_input(INITIAL_REGISTRATION_HOST_DOMAIN, self)
+    }
+
     /// Sign the Provider registration statement with the Provider issuer seed.
     pub fn sign_provider(&self, provider_seed: &[u8; 32]) -> Result<String, PersonControlError> {
         sign_object(INITIAL_REGISTRATION_PROVIDER_DOMAIN, self, provider_seed)
+    }
+
+    /// Exact bytes that the Provider issuer signs for this initial registration body.
+    pub fn provider_signing_input(&self) -> Result<Vec<u8>, PersonControlError> {
+        signing_input(INITIAL_REGISTRATION_PROVIDER_DOMAIN, self)
     }
 }
 
@@ -651,6 +707,21 @@ impl RecoveryTransitionBody {
         validate_ed25519_did_key("new_recovery_authority", &self.new_recovery_authority)?;
         validate_nonce("nonce", &self.nonce)?;
         Ok(())
+    }
+
+    /// Exact bytes that the old recovery authority signs for this transition body.
+    pub fn old_recovery_authority_signing_input(&self) -> Result<Vec<u8>, PersonControlError> {
+        signing_input(RECOVERY_TRANSITION_OLD_RECOVERY_AUTHORITY_DOMAIN, self)
+    }
+
+    /// Exact bytes that the new HostKey signs for this transition body.
+    pub fn new_host_key_acceptance_signing_input(&self) -> Result<Vec<u8>, PersonControlError> {
+        signing_input(RECOVERY_TRANSITION_HOST_KEY_DOMAIN, self)
+    }
+
+    /// Exact bytes that the new recovery authority signs for this transition body.
+    pub fn new_recovery_authority_signing_input(&self) -> Result<Vec<u8>, PersonControlError> {
+        signing_input(RECOVERY_TRANSITION_RECOVERY_AUTHORITY_DOMAIN, self)
     }
 }
 
@@ -919,6 +990,11 @@ impl BackupHeadAnchorBody {
         validate_nonce("nonce", &self.nonce)?;
         Ok(())
     }
+
+    /// Exact bytes that the current HostKey signs for this head anchor.
+    pub fn signing_input(&self) -> Result<Vec<u8>, PersonControlError> {
+        signing_input(BACKUP_HEAD_ANCHOR_DOMAIN, self)
+    }
 }
 
 /// Signed backup-head anchor request.
@@ -942,6 +1018,18 @@ impl BackupHeadAnchor {
         Ok(Self {
             body,
             host_signature,
+        })
+    }
+
+    /// Build a head anchor from a 64-byte HostKey signature over [`BackupHeadAnchorBody`].
+    pub fn from_signature(
+        body: BackupHeadAnchorBody,
+        signature: &[u8],
+    ) -> Result<Self, PersonControlError> {
+        body.validate()?;
+        Ok(Self {
+            body,
+            host_signature: signature_hex(signature)?,
         })
     }
 
@@ -994,6 +1082,11 @@ impl HostCurrentCredentialRequestBody {
         validate_nonce("nonce", &self.nonce)?;
         Ok(())
     }
+
+    /// Exact bytes that the current HostKey signs for this credential request.
+    pub fn signing_input(&self) -> Result<Vec<u8>, PersonControlError> {
+        signing_input(HOST_CURRENT_CREDENTIAL_REQUEST_DOMAIN, self)
+    }
 }
 
 /// Signed request for a short-lived ordinary-operation Host credential.
@@ -1017,6 +1110,18 @@ impl HostCurrentCredentialRequest {
         Ok(Self {
             body,
             host_signature,
+        })
+    }
+
+    /// Build a request from a 64-byte HostKey signature over the request body.
+    pub fn from_signature(
+        body: HostCurrentCredentialRequestBody,
+        signature: &[u8],
+    ) -> Result<Self, PersonControlError> {
+        body.validate()?;
+        Ok(Self {
+            body,
+            host_signature: signature_hex(signature)?,
         })
     }
 
@@ -1214,6 +1319,11 @@ impl HostOperationBody {
         validate_nonce("nonce", &self.nonce)?;
         Ok(())
     }
+
+    /// Exact bytes that the current HostKey signs for this high-risk operation.
+    pub fn signing_input(&self) -> Result<Vec<u8>, PersonControlError> {
+        signing_input(HOST_OPERATION_DOMAIN, self)
+    }
 }
 
 /// Signed high-risk Host operation.
@@ -1234,6 +1344,18 @@ impl HostOperation {
         Ok(Self {
             body,
             host_signature,
+        })
+    }
+
+    /// Build an operation from a 64-byte HostKey signature over the operation body.
+    pub fn from_signature(
+        body: HostOperationBody,
+        signature: &[u8],
+    ) -> Result<Self, PersonControlError> {
+        body.validate()?;
+        Ok(Self {
+            body,
+            host_signature: signature_hex(signature)?,
         })
     }
 
@@ -2333,5 +2455,134 @@ mod tests {
             .unwrap();
         assert!(next_a.has_active_host(&transition_body(&state_a).new_active_host));
         assert!(state_b.has_active_host(&state_b.active_host));
+    }
+
+    #[test]
+    fn host_signing_inputs_support_external_signers_and_bind_one_http_request() {
+        let body = registration_body();
+        assert_eq!(
+            hex::encode(sign_with_seed(
+                &HOST_SEED,
+                &body.host_acceptance_signing_input().unwrap()
+            )),
+            body.sign_host_acceptance(&HOST_SEED).unwrap()
+        );
+        assert_eq!(
+            hex::encode(sign_with_seed(
+                &PROVIDER_SEED,
+                &body.provider_signing_input().unwrap()
+            )),
+            body.sign_provider(&PROVIDER_SEED).unwrap()
+        );
+
+        let state = initial_state();
+        let transition_body = transition_body(&state);
+        let signed = signed_transition(transition_body.clone());
+        assert_eq!(
+            hex::encode(sign_with_seed(
+                &R0_SEED,
+                &transition_body
+                    .old_recovery_authority_signing_input()
+                    .unwrap()
+            )),
+            signed.old_recovery_authority_signature
+        );
+        assert_eq!(
+            hex::encode(sign_with_seed(
+                &H1_SEED,
+                &transition_body
+                    .new_host_key_acceptance_signing_input()
+                    .unwrap()
+            )),
+            signed.new_host_key_acceptance_signature
+        );
+        assert_eq!(
+            hex::encode(sign_with_seed(
+                &R1_SEED,
+                &transition_body
+                    .new_recovery_authority_signing_input()
+                    .unwrap()
+            )),
+            signed.new_recovery_authority_proof_of_possession
+        );
+
+        let head_body = BackupHeadAnchorBody {
+            person_id: state.person_id.clone(),
+            backup_set_id: {
+                let mut value = vec![b'A'; 43];
+                value[42] = b'B';
+                String::from_utf8(value).unwrap()
+            },
+            revision: 1,
+            digest: format!("blake2b:{}", hex::encode([0x11u8; 32])),
+            nonce: NONCE.into(),
+            issued_at: NOW,
+        };
+        let head_signature = sign_with_seed(&HOST_SEED, &head_body.signing_input().unwrap());
+        let head = BackupHeadAnchor::from_signature(head_body.clone(), &head_signature).unwrap();
+        assert_eq!(head, BackupHeadAnchor::sign(head_body, &HOST_SEED).unwrap());
+
+        let credential_body = HostCurrentCredentialRequestBody {
+            person_id: state.person_id.clone(),
+            host_id: state.active_host.host_id.clone(),
+            hia_id: state.active_host.hia_id.clone(),
+            host_key_binding_hash: state.active_host.host_key_binding_hash.clone(),
+            nonce: NONCE.into(),
+            issued_at: NOW,
+        };
+        let credential_signature =
+            sign_with_seed(&HOST_SEED, &credential_body.signing_input().unwrap());
+        let credential_request = HostCurrentCredentialRequest::from_signature(
+            credential_body.clone(),
+            &credential_signature,
+        )
+        .unwrap();
+        assert_eq!(
+            credential_request,
+            HostCurrentCredentialRequest::sign(credential_body, &HOST_SEED).unwrap()
+        );
+
+        let operation_body = HostOperationBody {
+            person_id: state.person_id.clone(),
+            backup_set_id: {
+                let mut value = vec![b'A'; 43];
+                value[42] = b'C';
+                String::from_utf8(value).unwrap()
+            },
+            method: "object.put".into(),
+            target: "objects/catalog".into(),
+            request_digest: format!("blake2b:{}", hex::encode([0x22u8; 32])),
+            nonce: NONCE.into(),
+            issued_at: NOW,
+        };
+        let operation_signature =
+            sign_with_seed(&HOST_SEED, &operation_body.signing_input().unwrap());
+        let operation =
+            HostOperation::from_signature(operation_body.clone(), &operation_signature).unwrap();
+        assert_eq!(
+            operation,
+            HostOperation::sign(operation_body, &HOST_SEED).unwrap()
+        );
+        assert!(signature_hex(&[0u8; 63]).is_err());
+
+        let digest =
+            host_operation_request_digest("PUT", "/person-backups/x/catalog", b"{}").unwrap();
+        assert_eq!(
+            digest,
+            host_operation_request_digest("PUT", "/person-backups/x/catalog", b"{}").unwrap()
+        );
+        assert_ne!(
+            digest,
+            host_operation_request_digest("PUT", "/person-backups/y/catalog", b"{}").unwrap()
+        );
+        assert_ne!(
+            digest,
+            host_operation_request_digest("PUT", "/person-backups/x/catalog", b"[]").unwrap()
+        );
+        assert_ne!(
+            digest,
+            host_operation_request_digest("POST", "/person-backups/x/catalog", b"{}").unwrap()
+        );
+        assert!(host_operation_request_digest("put", "/x", b"").is_err());
     }
 }
