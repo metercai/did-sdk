@@ -107,5 +107,8 @@ fn person_core_types_are_public_and_policy_is_fail_closed() {
         confirmed_at: 1,
         valid_until: 2,
         address: None,
+        person_authority: None,
+        recovery_authority: None,
+        recovery_transition_digest: None,
     };
 }

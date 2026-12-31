@@ -920,6 +920,9 @@ async fn person_service_relationship_is_issued_anchored_and_verified() {
         confirmed_at: now - 10,
         valid_until: now + 3600,
         address: None,
+        person_authority: Some(crate::host::host_id_from_key_seed(&[0x41; 32])),
+        recovery_authority: Some(crate::host::host_id_from_key_seed(&[0x42; 32])),
+        recovery_transition_digest: Some(format!("blake2b:{}", "ab".repeat(32))),
     };
     let anchor = Arc::new(MockAnchorProvider::new(ANCHOR_ID));
     let credential = sdk
@@ -1021,6 +1024,9 @@ async fn person_service_relationship_rejects_expired_anchor_and_profile_mutation
         confirmed_at: now - 10,
         valid_until: now + 3600,
         address: None,
+        person_authority: None,
+        recovery_authority: None,
+        recovery_transition_digest: None,
     };
     let anchor = Arc::new(MockAnchorProvider::new(ANCHOR_ID));
     let credential = sdk

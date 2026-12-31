@@ -418,6 +418,11 @@ impl DidSdk {
             claims.confirmation_hash = new_confirmation_hash.to_string();
         }
         claims.valid_until = valid_until;
+        // The grant-based migration path is not a RecoveryTransition reissue; it must not carry
+        // or copy recovery binding claims it did not validate against a receipt.
+        claims.person_authority = None;
+        claims.recovery_authority = None;
+        claims.recovery_transition_digest = None;
         claims.validate()?;
 
         let plan = PersonServiceRelationshipReissuePlan {
@@ -739,6 +744,9 @@ mod tests {
             confirmed_at: now.saturating_sub(100),
             valid_until: old_valid_until,
             address: Some(OLD_ADDRESS.into()),
+            person_authority: None,
+            recovery_authority: None,
+            recovery_transition_digest: None,
         };
         let old_relationship = sdk
             .issue_person_service_relationship_vc(

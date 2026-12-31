@@ -67,6 +67,22 @@ pub struct PersonServiceRelationshipClaims {
     /// Optional selected Address reference/digest for address scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
+    /// Optional Person authority bound by a recovery reissue.
+    ///
+    /// Fresh/ordinary relationship credentials omit this. A relationship reissued from a
+    /// RecoveryTransition receipt binds the receipt's current Person authority here so the signed
+    /// credential, not a caller assertion, carries A1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_authority: Option<String>,
+    /// Optional recovery authority bound by a recovery reissue.
+    ///
+    /// A relationship reissued from a RecoveryTransition receipt binds the receipt's current
+    /// recovery authority here so the signed credential carries R1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_authority: Option<String>,
+    /// Optional recovery transition digest bound by a recovery reissue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_transition_digest: Option<String>,
 }
 
 impl PersonServiceRelationshipClaims {
@@ -106,6 +122,72 @@ impl PersonServiceRelationshipClaims {
                 "credentialSubject.address",
                 "must be absent for person scope",
             ));
+        }
+        if let Some(person_authority) = &self.person_authority {
+            crate::keyvault_core::crypto::decode_did_key_pubkey(person_authority).map_err(
+                |error| {
+                    invalid(
+                        "credentialSubject.person_authority",
+                        format!("must be an Ed25519 did:key: {error}"),
+                    )
+                },
+            )?;
+            if person_authority == &self.host_id {
+                return Err(invalid(
+                    "credentialSubject.person_authority",
+                    "must differ from host_id",
+                ));
+            }
+            if person_authority == &self.service_id {
+                return Err(invalid(
+                    "credentialSubject.person_authority",
+                    "must differ from service_id",
+                ));
+            }
+        }
+        if let Some(recovery_authority) = &self.recovery_authority {
+            crate::keyvault_core::crypto::decode_did_key_pubkey(recovery_authority).map_err(
+                |error| {
+                    invalid(
+                        "credentialSubject.recovery_authority",
+                        format!("must be an Ed25519 did:key: {error}"),
+                    )
+                },
+            )?;
+            if recovery_authority == &self.host_id {
+                return Err(invalid(
+                    "credentialSubject.recovery_authority",
+                    "must differ from host_id",
+                ));
+            }
+            if recovery_authority == &self.service_id {
+                return Err(invalid(
+                    "credentialSubject.recovery_authority",
+                    "must differ from service_id",
+                ));
+            }
+            if self
+                .person_authority
+                .as_deref()
+                .is_some_and(|person_authority| person_authority == recovery_authority)
+            {
+                return Err(invalid(
+                    "credentialSubject.recovery_authority",
+                    "must differ from person_authority",
+                ));
+            }
+        }
+        if let Some(digest) = &self.recovery_transition_digest {
+            crate::validate_blake2b_hash_field(
+                "credentialSubject.recovery_transition_digest",
+                digest,
+            )
+            .map_err(|error| {
+                invalid(
+                    "credentialSubject.recovery_transition_digest",
+                    error.to_string(),
+                )
+            })?;
         }
         Ok(())
     }
@@ -315,6 +397,23 @@ fn parse_claims(
             ));
         }
     };
+    let optional_string = |key: &str,
+                           field: &'static str|
+     -> Result<Option<String>, PersonServiceRelationshipError> {
+        match subject.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(invalid(field, "must be a string when present")),
+        }
+    };
+    let person_authority =
+        optional_string("person_authority", "credentialSubject.person_authority")?;
+    let recovery_authority =
+        optional_string("recovery_authority", "credentialSubject.recovery_authority")?;
+    let recovery_transition_digest = optional_string(
+        "recovery_transition_digest",
+        "credentialSubject.recovery_transition_digest",
+    )?;
     Ok(PersonServiceRelationshipClaims {
         service_id,
         person_id,
@@ -326,6 +425,9 @@ fn parse_claims(
         confirmed_at,
         valid_until,
         address,
+        person_authority,
+        recovery_authority,
+        recovery_transition_digest,
     })
 }
 
@@ -495,6 +597,9 @@ mod tests {
             confirmed_at: 100,
             valid_until: 200,
             address: Some("alice@example.com".into()),
+            person_authority: Some(crate::host::host_id_from_key_seed(&[0x41; 32])),
+            recovery_authority: Some(crate::host::host_id_from_key_seed(&[0x42; 32])),
+            recovery_transition_digest: Some(format!("blake2b:{}", "ab".repeat(32))),
         }
     }
 
@@ -523,5 +628,62 @@ mod tests {
         claims.valid_until = 200;
         claims.confirmed_at = 0;
         assert!(claims.validate().is_err());
+    }
+
+    #[test]
+    fn recovery_binding_fields_are_optional_validated_and_roundtrip() {
+        let claims = claims();
+        claims.validate().unwrap();
+        let value = serde_json::to_value(&claims).unwrap();
+        assert!(value["person_authority"].is_string());
+        assert!(value["recovery_authority"].is_string());
+        assert_eq!(
+            value["recovery_transition_digest"],
+            format!("blake2b:{}", "ab".repeat(32))
+        );
+        let decoded: PersonServiceRelationshipClaims = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, claims);
+
+        let mut optional_none = claims.clone();
+        optional_none.person_authority = None;
+        optional_none.recovery_authority = None;
+        optional_none.recovery_transition_digest = None;
+        optional_none.validate().unwrap();
+        let value = serde_json::to_value(&optional_none).unwrap();
+        assert!(value.get("person_authority").is_none());
+        assert!(value.get("recovery_authority").is_none());
+        assert!(value.get("recovery_transition_digest").is_none());
+        let decoded: PersonServiceRelationshipClaims = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, optional_none);
+
+        let mut bad_digest = claims.clone();
+        bad_digest.recovery_transition_digest = Some("blake2b:abc".into());
+        assert!(matches!(
+            bad_digest.validate(),
+            Err(PersonServiceRelationshipError::InvalidField {
+                field: "credentialSubject.recovery_transition_digest",
+                ..
+            })
+        ));
+
+        let mut bad_authority = claims.clone();
+        bad_authority.person_authority = Some("not-a-did".into());
+        assert!(matches!(
+            bad_authority.validate(),
+            Err(PersonServiceRelationshipError::InvalidField {
+                field: "credentialSubject.person_authority",
+                ..
+            })
+        ));
+
+        let mut reused_authority = claims;
+        reused_authority.recovery_authority = reused_authority.person_authority.clone();
+        assert!(matches!(
+            reused_authority.validate(),
+            Err(PersonServiceRelationshipError::InvalidField {
+                field: "credentialSubject.recovery_authority",
+                ..
+            })
+        ));
     }
 }
