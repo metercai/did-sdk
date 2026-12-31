@@ -1,4 +1,4 @@
-//! Exportable did-sdk store snapshot, KeyVault backup extension and isolated recovery context.
+//! Exportable did-sdk store snapshot and KeyVault backup extension.
 //!
 //! did-sdk owns the snapshot data model but not the App's extra data or backup service. The
 //! `BackupKeyVault` trait is an explicit opt-in extension: existing `KeyVault` implementors do
@@ -6,9 +6,10 @@
 //! to report exportable seeds as well as non-exportable hardware-key metadata. Hardware keys
 //! never get fabricated secrets: they are exported with `exportable = false` and a reason.
 //!
-//! A decrypted backup is only ever returned as a [`RecoveryContext`], an immutable value that
-//! is not connected to any [`DidSdk`] or Host store. Opening a snapshot has no
-//! writes and no active-state side effects.
+//! A snapshot contains exportable private key material. It MUST only be serialized inside a
+//! sealed identity snapshot object of the current Person Backup Collection format, never stored or
+//! logged as plaintext. Catalog, object and key-derivation behavior lives in
+//! [`crate::backup_v2`] and [`crate::recovery_factor`].
 
 use std::collections::BTreeSet;
 
@@ -17,9 +18,6 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::BackupError;
-use super::crypto::RecoveryPassphrase;
-use super::envelope::PersonBackupEnvelope;
-use super::payload::PersonBackupPayloadV1;
 use crate::keyvault_core::crypto::{ed25519_dalek, schnorrkel, x25519_dalek};
 use crate::keyvault_core::sd::{base64url_encode, canonical_base64url_decode};
 use crate::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVaultError, Keypair, PublicKey};
@@ -27,8 +25,8 @@ use crate::store::StoredDocument;
 use crate::types::{DidDocument, DidRecord, LocalDid};
 use crate::{DidSdk, StoredCredential};
 
-/// Snapshot profile/version.
-pub const PERSON_BACKUP_STORE_SNAPSHOT_PROFILE: &str = "did-ddk.person-backup-store-snapshot/v1";
+/// Current store snapshot profile.
+pub const PERSON_BACKUP_STORE_SNAPSHOT_PROFILE: &str = "aimail.person-backup.store-snapshot";
 
 /// One KeyVault key/secret record in a snapshot.
 ///
@@ -487,8 +485,8 @@ impl DidSdk {
     /// This is a read-only operation on the SDK, credential store and document store. The
     /// KeyVault export is supplied explicitly through the [`BackupKeyVault`] extension because
     /// `KeyVault` deliberately has no generic export API. The snapshot may contain private key
-    /// seeds: it must only be serialized inside a sealed [`PersonBackupEnvelope`], never stored
-    /// or logged as plaintext.
+    /// seeds: it must only be serialized inside a sealed identity snapshot object of the current
+    /// Person Backup Collection format, never stored or logged as plaintext.
     pub async fn export_backup_snapshot(
         &self,
         keyvault: &dyn BackupKeyVault,
@@ -586,67 +584,5 @@ impl DidSdk {
         };
         snapshot.validate()?;
         Ok(snapshot)
-    }
-}
-
-/// Isolated read-only view of a decrypted Person backup.
-///
-/// Constructing this value never writes to, imports into, or attaches to the active `DidSdk`,
-/// HostRuntime or Host store. It exposes only immutable access to the recovered payload and
-/// snapshot; callers must explicitly copy selected facts into a new Host/Person flow.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecoveryContext {
-    payload: PersonBackupPayloadV1,
-}
-
-impl RecoveryContext {
-    /// Wraps and validates a decrypted payload.
-    pub fn from_payload(payload: PersonBackupPayloadV1) -> Result<Self, BackupError> {
-        payload.validate()?;
-        Ok(Self { payload })
-    }
-
-    /// Opens an envelope into an isolated recovery context.
-    pub fn open(
-        envelope: &PersonBackupEnvelope,
-        passphrase: &RecoveryPassphrase,
-    ) -> Result<Self, BackupError> {
-        Self::from_payload(envelope.open_payload(passphrase)?)
-    }
-
-    /// Immutable payload view.
-    #[must_use]
-    pub fn payload(&self) -> &PersonBackupPayloadV1 {
-        &self.payload
-    }
-
-    /// Person id recovered from the backup.
-    #[must_use]
-    pub fn person_id(&self) -> &crate::person::PersonId {
-        &self.payload.person_id
-    }
-
-    /// Backup scope recovered from the payload.
-    #[must_use]
-    pub fn scope(&self) -> super::BackupScope {
-        self.payload.scope
-    }
-
-    /// Immutable did-sdk store snapshot.
-    #[must_use]
-    pub fn snapshot(&self) -> &BackupStoreSnapshot {
-        &self.payload.snapshot
-    }
-
-    /// Optional recovery authority claim bound by the Provider credential.
-    #[must_use]
-    pub fn recovery_authority(&self) -> Option<&str> {
-        self.payload.recovery_authority.as_deref()
-    }
-
-    /// Optional App-owned layer-3 data from a full backup.
-    #[must_use]
-    pub fn other_private_data(&self) -> Option<&serde_json::Value> {
-        self.payload.other_private_data.as_ref()
     }
 }

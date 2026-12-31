@@ -3,7 +3,8 @@
 **English** · [简体中文](DidSdk-Interface-Contract.zh-CN.md)
 
 `did-sdk` 0.8.0 (v8) · Normative · 2026-12-30 · core did-sdk interface contract, including
-the Phase 1 Person core, Person Backup Collection v2 and unified issuance v2 amendments. See also:
+the Phase 1 Person core, K_unlock-derived Person Backup Collection and unified issuance v2
+amendments. See also:
 [Identity Backup and Host Migration Contract](DidSdk-Identity-Backup-Host-Migration-Contract.md).
 
 `did-sdk` is a client-side trust engine for DID, VC-wallet, selective-disclosure and Anchor
@@ -23,8 +24,9 @@ evidence verification. It is a library, not a server, chain node, network daemon
 - the Phase 1 Person core: stable `PersonId` / Person authority, `PersonIdentityCredential`,
   Provider verification/selection inputs and policy, `PersonHostBinding`, and
   `PersonServiceRelationshipVC`;
-- the Person Backup Collection v2 core (signed catalog, per-Host identity snapshots, date/sequence
-  private blocks and read-access authority) and the unified issuance v2 model;
+- the Person Backup Collection core (signed catalog, per-Host identity snapshots, date/sequence
+  private blocks, K_unlock-derived keys and read-access authority) and the unified issuance v2
+  model;
 - the `KeyVault` and credential-store boundaries.
 
 Hosts supply key custody, credential storage, non-native DID resolution, credential-status
@@ -738,31 +740,43 @@ The native authority-signer paths for Principal/Person HostBinding, ServiceIdent
 AuthorityDelegation may still expose optional registries through `issuance_policy_registry()`;
 those pre-v2 authority-signing paths are outside the unified W3C issuance-v2 model.
 
-### 3.7 Identity backup and Host migration core (v2)
+### 3.7 Person backup and Host migration core
 
 The normative model is the
 [DidSdk Identity Backup and Host Migration Contract](DidSdk-Identity-Backup-Host-Migration-Contract.md),
 including its identity-first/private-later migration order, catalog/object authentication and
 unified issuance v2. The did-sdk surface is:
 
-- `did_sdk::backup_v2`: `BackupCatalog` (profile `did-ddk.person-backup-catalog/v2`) with
+- `did_sdk::recovery_factor`: `KUnlock`, `CollectionKeyMaterial`, `RecoveryKeyId`, `RecoveryQr`
+  and `RecoveryFactorError`. `CollectionKeyMaterial` requires the canonical nickname, a typed
+  passphrase, `K_unlock` and a 16-byte catalog salt; it exposes the derived backup-set handle/id,
+  read-only access authority/seed and collection root key. The fixed Argon2id cost lives in code;
+  no catalog, request or QR supplies KDF parameters. The access seed signs read requests through
+  `CollectionKeyMaterial::sign_access_request` / `sign_access_request_hex`.
+- `did_sdk::backup_v2`: `BackupCatalog` (profile `aimail.person-backup.catalog`) with
   collection/person ids, monotonic `catalog_revision`, `identity` refs, `identity_latest`,
-  `private_blocks` refs, owner/recovery/access authorities, collection KDF,
+  `private_blocks` refs, required owner/recovery/access authorities, `catalog_salt`,
   `previous_catalog_digest` and optional `owner_signature`; `IdentitySnapshotRef`,
-  `PrivateDataBlockRef`, `IdentitySnapshot`/`IdentitySnapshotPayload`,
-  `PrivateDataBlock`/`PrivateDataBlockPayload`, `BackupV2KdfParams`, `BackupCatalogRevisionGuard`
-  and `BackupV2Error`. Identity snapshots are per `(host_id, identity_version)` with unbroken
-  parent chains; private blocks are per `(date, timezone, sequence)` and independently AEAD
-  sealed/opened.
+  `PrivateDataBlockRef`, `IdentitySnapshot`/`IdentitySnapshotPayload` (profiles
+  `aimail.person-backup.object` / `aimail.person-backup.identity-snapshot`),
+  `PrivateDataBlock`/`PrivateDataBlockPayload` (profiles `aimail.person-backup.object` /
+  `aimail.person-backup.private-block`), `BackupCatalogRevisionGuard` and `BackupV2Error`.
+  Identity snapshots are per `(host_id, identity_version)` with unbroken parent chains; private
+  blocks are per `(date, timezone, sequence)` and independently AEAD sealed/opened. Every object
+  seal/open requires `&CollectionKeyMaterial` matching the catalog's backup-set id and access
+  authority and uses its root key.
 - Catalogs are signed, canonical, append-only and link `previous_catalog_digest`; each revision
   adds one immutable object. `catalog_digest`/`owner_signing_input`/`seal`/`open` and the revision
-  guard reject rollback and substitution. The object KDF/AAD/digest and catalog signature details
-  are in the contract §§4–5.
-- `did_sdk::backup` retains the low-level types reused by v2: `RecoveryPassphrase`,
-  `BackupStoreSnapshot`/`BackupKeyVault`, `RecoveryContext` and deterministic
-  `BackupAccessAuthority` for read authentication. Its v1 `BackupScope`, `PersonBackupEnvelope`,
-  `PersonBackupPayloadV1`, `FullBackupSealer`/`FullBackupOpener` and `backup_id` envelope interface
-  are retired for v2 (see §6); there is no read/convert/re-seal compatibility.
+  guard reject rollback and substitution. The catalog signature domain is
+  `aimail.person-backup.catalog-signature`; the object key-info and AAD domains are
+  `aimail.person-backup.object-key` and `aimail.person-backup.object-aad`. Details are in the
+  contract §§4–5.
+- `did_sdk::backup` contains only the current `BackupStoreSnapshot` (profile
+  `aimail.person-backup.store-snapshot`), the explicit `BackupKeyVault`/`BackupKeyVaultEntry`
+  snapshot export/import boundary and `BackupError`. `DidSdk::export_backup_snapshot` is
+  read-only; non-exportable hardware keys are metadata only and never fabricate secrets. A
+  snapshot may contain exportable key seeds and MUST only be serialized inside a sealed identity
+  snapshot.
 - `did_sdk::migration` provides `PersonHostMigrationGrant` (old/new Host, action scope, challenge,
   expiry, role signatures, domain-separated signing input, verification and
   `new_host_binding_digest`), `recovery_authority` claim support and the profile evaluators used
@@ -849,11 +863,11 @@ The following invariants are normative:
   bypass the Fresh policy context or be reinterpreted as Fresh. The default NewAnchor mode
   requires an anchor provider for both origins; only the explicit EmailBindingVC preserved-anchor
   mode may sign without a new anchor, and its receipt has no `new_anchor`.
-- Backup Collection v2 catalogs are signed, immutable revisions with rollback rejection and
-  object/catalog cross-binding. Identity snapshots and private blocks remain independently
-  authenticated; no private block is required to perform identity recovery. No v1
-  `PersonBackupEnvelope`/`BackupScope`/`backup_id` format is read, converted, served or used as a
-  fallback.
+- Person Backup Collection catalogs are signed, immutable revision chains with rollback rejection
+  and object/catalog cross-binding. Identity snapshots and private blocks remain independently
+  authenticated; no private block is required to perform identity recovery. Collection handles,
+  access authority and root keys require the canonical nickname, passphrase, `K_unlock` and
+  catalog salt together; there is no passphrase-only or `K_unlock`-only derivation path.
 
 ## 5. Configuration and distribution
 
@@ -900,11 +914,6 @@ The following are removed and have no compatibility path:
   only HostKeyAgreement and `host.license-delivery/v1`.
 - **Scalar trust roots** (`attestation_trust_root`) and source-bound trust selectors. The only
   source is the Host-signed `host-trust-roots` document.
-- **v1 Person backup envelopes**: `BackupScope`, `PersonBackupEnvelope`, `PersonBackupPayloadV1`,
-  `FullBackupSealer`/`FullBackupOpener`, the `backup_id`-keyed envelope interface and single/
-  chunked envelope format. There is no read/convert/re-seal compatibility path. Low-level
-  `RecoveryPassphrase`, `BackupStoreSnapshot`, `BackupKeyVault`, `RecoveryContext` and the
-  deterministic `BackupAccessAuthority` remain used by v2.
 
 ## 7. References
 

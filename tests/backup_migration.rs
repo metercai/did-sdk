@@ -1,4 +1,4 @@
-//! P1/P2 Person backup envelope, snapshot and Host migration grant tests.
+//! Current store snapshot, KeyVault backup extension and Host migration grant tests.
 
 #![allow(
     clippy::expect_used,
@@ -8,16 +8,10 @@
 
 use std::sync::Arc;
 
-use did_sdk::backup::{
-    BackupAccessAuthority, BackupAeadMode, BackupError, BackupKeyVault, BackupKeyVaultEntry,
-    BackupScope, BackupStoreSnapshot, FullBackupOpener, FullBackupSealer, PersonBackupEnvelope,
-    PersonBackupPayloadV1, RecoveryContext, RecoveryPassphrase, backup_access_salt,
-    verify_backup_access_signature,
-};
+use did_sdk::backup::{BackupError, BackupKeyVault, BackupKeyVaultEntry, BackupStoreSnapshot};
 use did_sdk::host::host_id_from_key_seed;
-use did_sdk::keyvault_core::crypto::blake2::blake2b256;
 use did_sdk::keyvault_core::crypto::ed25519::sign_with_seed;
-use did_sdk::keyvault_core::sd::{base64url_decode, base64url_encode, canonical_json};
+use did_sdk::keyvault_core::sd::base64url_encode;
 use did_sdk::keyvault_core::{KeyNamespace, KeyVault, KeyVaultError, MemoryKeystore, PublicKey};
 use did_sdk::{
     AutoConfirmHandler, DidSdkConfig, MigrationGrantAction, MigrationGrantError,
@@ -27,12 +21,6 @@ use did_sdk::{
 };
 use secrecy::SecretString;
 use serde_json::json;
-
-const CREATED_AT: &str = "2026-12-29T00:00:00Z";
-
-fn passphrase() -> RecoveryPassphrase {
-    RecoveryPassphrase::new("correct horse battery staple").unwrap()
-}
 
 fn binding_hash(byte: u8) -> String {
     format!("blake2b:{}", format!("{byte:02x}").repeat(32))
@@ -60,447 +48,17 @@ fn test_config(dir: &std::path::Path) -> DidSdkConfig {
 }
 
 #[test]
-fn backup_access_authority_derivation_is_deterministic_and_backup_scoped() {
-    let passphrase = passphrase();
-    let first = BackupAccessAuthority::derive(&passphrase, "backup-1").unwrap();
-    let again = BackupAccessAuthority::derive(&passphrase, "backup-1").unwrap();
-    let other_backup = BackupAccessAuthority::derive(&passphrase, "backup-2").unwrap();
-    let other_passphrase =
-        RecoveryPassphrase::new("another long enough recovery passphrase").unwrap();
-    let other_pass = BackupAccessAuthority::derive(&other_passphrase, "backup-1").unwrap();
+fn snapshot_profile_is_unversioned_and_rejects_the_old_profile() {
+    let snapshot = empty_snapshot();
+    assert_eq!(snapshot.profile, "aimail.person-backup.store-snapshot");
+    snapshot.validate().unwrap();
 
-    assert_eq!(first.did(), again.did());
-    assert_ne!(first.did(), other_backup.did());
-    assert_ne!(first.did(), other_pass.did());
-    assert_eq!(
-        hex::encode(backup_access_salt("backup-1")),
-        "722718308c5426f2fd39a8622a2095735b0848a8f90a7e57106e339740541d5a"
-    );
-    assert_eq!(
-        hex::encode(backup_access_salt("backup-2")),
-        "9f7375f02d011c0694e3722cf6344c343fd8b6d5fa43dac1bfee47eae39bff44"
-    );
-
-    let message = b"GET /person-backups/backup-1";
-    let signature = first.sign(message);
-    assert_eq!(signature.len(), 64);
-    assert!(first.verify(message, &signature));
-    assert!(verify_backup_access_signature(
-        first.did(),
-        message,
-        &signature
-    ));
-    assert!(!first.verify(b"other request", &signature));
-    assert_eq!(first.sign_hex(message), hex::encode(signature));
-}
-
-#[test]
-fn identity_envelope_roundtrip_tamper_and_owner_signature() {
-    let plaintext = b"person identity backup plaintext";
-    let passphrase = passphrase();
-    let envelope = PersonBackupEnvelope::seal(
-        BackupScope::Identity,
-        "backup-1",
-        1,
-        CREATED_AT,
-        plaintext,
-        &passphrase,
-    )
-    .unwrap();
-    assert_eq!(envelope.scope, BackupScope::Identity);
-    assert_eq!(envelope.aead.mode, BackupAeadMode::Single);
-    assert!(envelope.chunks.is_empty());
-    assert!(envelope.ciphertext.is_some());
-    assert_eq!(envelope.open(&passphrase).unwrap(), plaintext);
-    let access_authority = BackupAccessAuthority::derive(&passphrase, &envelope.backup_id).unwrap();
-    assert_eq!(
-        envelope.backup_access_authority.as_deref(),
-        Some(access_authority.did())
-    );
-    let header_value = json!({
-        "profile": &envelope.profile,
-        "backup_id": &envelope.backup_id,
-        "revision": envelope.revision,
-        "created_at": &envelope.created_at,
-        "scope": &envelope.scope,
-        "kdf": &envelope.kdf,
-        "aead": &envelope.aead,
-    });
-    let expected_header_digest = format!(
-        "blake2b:{}",
-        hex::encode(blake2b256(canonical_json(&header_value).as_bytes()))
-    );
-    assert_eq!(envelope.header_digest().unwrap(), expected_header_digest);
-    let digest_value = json!({
-        "header_digest": expected_header_digest,
-        "ciphertext": &envelope.ciphertext,
-        "chunks": &envelope.chunks,
-    });
-    let expected_digest = format!(
-        "blake2b:{}",
-        hex::encode(blake2b256(canonical_json(&digest_value).as_bytes()))
-    );
-    assert_eq!(envelope.digest, expected_digest);
-
-    let wrong = RecoveryPassphrase::new("wrong but long enough passphrase").unwrap();
+    let mut old_profile = snapshot;
+    old_profile.profile = "did-ddk.person-backup-store-snapshot/v1".into();
     assert!(matches!(
-        envelope.open(&wrong),
-        Err(BackupError::DecryptionFailed)
+        old_profile.validate(),
+        Err(BackupError::Snapshot(_))
     ));
-
-    let wire = serde_json::to_vec(&envelope).unwrap();
-    let decoded: PersonBackupEnvelope = serde_json::from_slice(&wire).unwrap();
-    assert_eq!(decoded, envelope);
-    assert_eq!(decoded.open(&passphrase).unwrap(), plaintext);
-    let mut legacy_wire: serde_json::Value = serde_json::from_slice(&wire).unwrap();
-    legacy_wire
-        .as_object_mut()
-        .unwrap()
-        .remove("recovery_authority");
-    let legacy: PersonBackupEnvelope = serde_json::from_value(legacy_wire.clone()).unwrap();
-    assert!(legacy.recovery_authority.is_none());
-    assert_eq!(legacy.open(&passphrase).unwrap(), plaintext);
-    let mut legacy_without_access = legacy_wire;
-    legacy_without_access
-        .as_object_mut()
-        .unwrap()
-        .remove("backup_access_authority");
-    let legacy_no_access: PersonBackupEnvelope =
-        serde_json::from_value(legacy_without_access).unwrap();
-    assert!(legacy_no_access.backup_access_authority.is_none());
-    assert_eq!(legacy_no_access.open(&passphrase).unwrap(), plaintext);
-
-    let mut tampered_ciphertext = envelope.clone();
-    let mut ciphertext = tampered_ciphertext.ciphertext.take().unwrap().into_bytes();
-    ciphertext[0] = if ciphertext[0] == b'A' { b'B' } else { b'A' };
-    tampered_ciphertext.ciphertext = Some(String::from_utf8(ciphertext).unwrap());
-    assert!(matches!(
-        tampered_ciphertext.open(&passphrase),
-        Err(BackupError::DigestMismatch)
-    ));
-
-    let mut tampered_digest = envelope.clone();
-    tampered_digest.digest = format!("blake2b:{}", "00".repeat(32));
-    assert!(matches!(
-        tampered_digest.open(&passphrase),
-        Err(BackupError::DigestMismatch)
-    ));
-
-    let mut tampered_header = envelope.clone();
-    tampered_header.revision = 2;
-    assert!(matches!(
-        tampered_header.open(&passphrase),
-        Err(BackupError::DigestMismatch)
-    ));
-
-    let mut downgraded = envelope.clone();
-    downgraded.scope = BackupScope::Full;
-    assert!(matches!(
-        downgraded.open(&passphrase),
-        Err(BackupError::ScopeMismatch(_))
-    ));
-
-    let mut unknown_profile = envelope.clone();
-    unknown_profile.profile = "did-ddk.person-backup-envelope/v2".into();
-    assert!(matches!(
-        unknown_profile.open(&passphrase),
-        Err(BackupError::UnsupportedProfile(_))
-    ));
-
-    let again = PersonBackupEnvelope::seal(
-        BackupScope::Identity,
-        "backup-1",
-        1,
-        CREATED_AT,
-        plaintext,
-        &passphrase,
-    )
-    .unwrap();
-    assert_ne!(again.kdf.salt, envelope.kdf.salt);
-    assert_ne!(again.ciphertext, envelope.ciphertext);
-
-    let seed = [0x71; 32];
-    let authority = host_id_from_key_seed(&seed);
-    let signing_input = envelope.owner_signing_input(&authority).unwrap();
-    assert_eq!(
-        signing_input,
-        format!(
-            "PersonBackupEnvelope-v1-owner\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
-            envelope.profile,
-            envelope.backup_id,
-            envelope.revision,
-            envelope.scope.as_str(),
-            envelope.digest,
-            authority,
-            "-",
-            access_authority.did()
-        )
-        .into_bytes()
-    );
-    let signature = sign_with_seed(&seed, &signing_input);
-    let mut signed = envelope.clone();
-    signed.set_owner_signature(&authority, &signature).unwrap();
-    signed.verify_owner_signature().unwrap();
-    assert_eq!(signed.open(&passphrase).unwrap(), plaintext);
-
-    let recovery_seed = [0x72; 32];
-    let recovery_authority = host_id_from_key_seed(&recovery_seed);
-    let mut with_recovery = envelope.clone();
-    with_recovery.recovery_authority = Some(recovery_authority.clone());
-    let recovery_input = with_recovery.owner_signing_input(&authority).unwrap();
-    assert_eq!(
-        recovery_input,
-        format!(
-            "PersonBackupEnvelope-v1-owner\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
-            with_recovery.profile,
-            with_recovery.backup_id,
-            with_recovery.revision,
-            with_recovery.scope.as_str(),
-            with_recovery.digest,
-            authority,
-            recovery_authority,
-            access_authority.did()
-        )
-        .into_bytes()
-    );
-    let recovery_signature = sign_with_seed(&seed, &recovery_input);
-    with_recovery
-        .set_owner_signature(&authority, &recovery_signature)
-        .unwrap();
-    with_recovery.verify_owner_signature().unwrap();
-    assert_eq!(with_recovery.open(&passphrase).unwrap(), plaintext);
-    let recovery_signed_input = with_recovery.owner_signing_input(&authority).unwrap();
-    let recovery_signed_signature = sign_with_seed(&recovery_seed, &recovery_signed_input);
-    let mut recovery_signed = with_recovery.clone();
-    recovery_signed
-        .set_owner_signature(&authority, &recovery_signed_signature)
-        .unwrap();
-    assert_eq!(
-        recovery_signed.owner_authority.as_deref(),
-        Some(authority.as_str())
-    );
-    assert_eq!(
-        recovery_signed.recovery_authority.as_deref(),
-        Some(recovery_authority.as_str())
-    );
-    assert!(recovery_signed.verify_owner_signature().is_err());
-    recovery_signed
-        .verify_owner_signature_with(&recovery_authority)
-        .unwrap();
-    recovery_signed
-        .verify_recovery_authority_signature()
-        .unwrap();
-    recovery_signed
-        .verify_owner_or_recovery_signature()
-        .unwrap();
-    assert_eq!(recovery_signed.open(&passphrase).unwrap(), plaintext);
-    let recovery_wire = serde_json::to_value(&with_recovery).unwrap();
-    assert_eq!(recovery_wire["recovery_authority"], recovery_authority);
-    let decoded_recovery: PersonBackupEnvelope = serde_json::from_value(recovery_wire).unwrap();
-    assert_eq!(decoded_recovery, with_recovery);
-
-    let mut changed_recovery = with_recovery.clone();
-    changed_recovery.recovery_authority = Some(host_id_from_key_seed(&[0x73; 32]));
-    assert!(matches!(
-        changed_recovery.open(&passphrase),
-        Err(BackupError::OwnerSignature(_))
-    ));
-    let mut same_as_owner = with_recovery.clone();
-    same_as_owner.recovery_authority = Some(authority.clone());
-    assert!(matches!(
-        same_as_owner.validate_structure(),
-        Err(BackupError::OwnerSignature(_))
-    ));
-    let mut invalid_recovery = with_recovery.clone();
-    invalid_recovery.recovery_authority = Some("did:web:not-a-did-key".into());
-    assert!(invalid_recovery.validate_structure().is_err());
-
-    let mut invalid_access = envelope.clone();
-    invalid_access.backup_access_authority = Some("did:web:not-a-did-key".into());
-    assert!(invalid_access.validate_structure().is_err());
-
-    let mut access_same_as_owner = signed.clone();
-    access_same_as_owner.backup_access_authority = Some(authority.clone());
-    assert!(matches!(
-        access_same_as_owner.validate_structure(),
-        Err(BackupError::OwnerSignature(_))
-    ));
-
-    let mut access_same_as_recovery = with_recovery.clone();
-    access_same_as_recovery.backup_access_authority = Some(recovery_authority.clone());
-    assert!(matches!(
-        access_same_as_recovery.validate_structure(),
-        Err(BackupError::OwnerSignature(_))
-    ));
-
-    let mut tampered_access = signed.clone();
-    tampered_access.backup_access_authority = Some(host_id_from_key_seed(&[0x74; 32]));
-    assert!(matches!(
-        tampered_access.open(&passphrase),
-        Err(BackupError::OwnerSignature(_))
-    ));
-
-    let mut bad_signature = signed.clone();
-    bad_signature.owner_signature = Some("00".repeat(64));
-    assert!(matches!(
-        bad_signature.open(&passphrase),
-        Err(BackupError::OwnerSignature(_))
-    ));
-}
-
-#[test]
-fn full_chunked_envelope_roundtrip_streaming_and_layout_rejection() {
-    let passphrase = passphrase();
-    let chunks = vec![vec![0x11; 8], vec![0x22; 8], vec![0x33; 4]];
-    let expected: Vec<u8> = chunks.concat();
-    let envelope = PersonBackupEnvelope::seal_full_chunked(
-        "backup-full",
-        3,
-        CREATED_AT,
-        8,
-        chunks.iter().map(Vec::as_slice),
-        &passphrase,
-    )
-    .unwrap();
-    assert_eq!(envelope.scope, BackupScope::Full);
-    assert_eq!(envelope.aead.mode, BackupAeadMode::Chunked);
-    assert_eq!(envelope.chunks.len(), 3);
-    assert_eq!(envelope.open(&passphrase).unwrap(), expected);
-    let full_access = BackupAccessAuthority::derive(&passphrase, "backup-full").unwrap();
-    assert_eq!(
-        envelope.backup_access_authority.as_deref(),
-        Some(full_access.did())
-    );
-
-    let mut opener = FullBackupOpener::new(&envelope, &passphrase).unwrap();
-    assert_eq!(opener.chunk_count(), 3);
-    let mut streamed = Vec::new();
-    while let Some(chunk) = opener.next_chunk().unwrap() {
-        streamed.extend_from_slice(&chunk);
-    }
-    assert_eq!(streamed, expected);
-    assert!(opener.next_chunk().unwrap().is_none());
-
-    let mut sealer =
-        FullBackupSealer::new("backup-full-2", 4, CREATED_AT, 8, 3, &passphrase).unwrap();
-    for chunk in &chunks {
-        sealer.push_chunk(chunk).unwrap();
-    }
-    let streamed_envelope = sealer.finish().unwrap();
-    assert_eq!(streamed_envelope.open(&passphrase).unwrap(), expected);
-    assert!(streamed_envelope.backup_access_authority.is_some());
-    assert_ne!(
-        streamed_envelope.backup_access_authority,
-        envelope.backup_access_authority
-    );
-
-    let mut missing = envelope.clone();
-    missing.chunks.remove(1);
-    assert!(matches!(
-        missing.open(&passphrase),
-        Err(BackupError::InvalidChunks(_))
-    ));
-
-    let mut reordered = envelope.clone();
-    reordered.chunks.swap(0, 1);
-    assert!(matches!(
-        reordered.open(&passphrase),
-        Err(BackupError::InvalidChunks(_))
-    ));
-
-    let mut duplicated = envelope.clone();
-    duplicated.chunks[1] = duplicated.chunks[0].clone();
-    assert!(matches!(
-        duplicated.open(&passphrase),
-        Err(BackupError::InvalidChunks(_))
-    ));
-
-    let mut truncated = envelope.clone();
-    let last = truncated.chunks.last_mut().unwrap();
-    let mut bytes = base64url_decode(&last.ciphertext).unwrap();
-    bytes.pop();
-    last.ciphertext = base64url_encode(&bytes);
-    assert!(truncated.open(&passphrase).is_err());
-
-    let mut count_changed = envelope.clone();
-    count_changed.aead.chunk_count = Some(2);
-    assert!(count_changed.open(&passphrase).is_err());
-
-    let mut downgraded = envelope.clone();
-    downgraded.scope = BackupScope::Identity;
-    assert!(matches!(
-        downgraded.open(&passphrase),
-        Err(BackupError::ScopeMismatch(_))
-    ));
-
-    let mut short_sealer =
-        FullBackupSealer::new("backup-short", 1, CREATED_AT, 8, 2, &passphrase).unwrap();
-    short_sealer.push_chunk(&[0x11; 8]).unwrap();
-    assert!(matches!(
-        short_sealer.finish(),
-        Err(BackupError::InvalidChunks(_))
-    ));
-
-    let mut short_chunk_sealer =
-        FullBackupSealer::new("backup-short-chunk", 1, CREATED_AT, 8, 2, &passphrase).unwrap();
-    assert!(matches!(
-        short_chunk_sealer.push_chunk(&[0x11; 7]),
-        Err(BackupError::InvalidChunks(_))
-    ));
-}
-
-#[test]
-fn backup_payload_scope_rules_and_full_private_data() {
-    let passphrase = passphrase();
-    let person_id = PersonId::parse("person:0123456789abcdef0123456789abcdef").unwrap();
-    let authority = host_id_from_key_seed(&[0x41; 32]);
-    let recovery = host_id_from_key_seed(&[0x42; 32]);
-    let mut payload = PersonBackupPayloadV1::new(
-        person_id.clone(),
-        BackupScope::Identity,
-        CREATED_AT,
-        authority.clone(),
-        empty_snapshot(),
-    );
-    payload.recovery_authority = Some(recovery.clone());
-    payload.validate().unwrap();
-    let envelope = payload.seal("backup-payload", 1, &passphrase).unwrap();
-    assert_eq!(
-        envelope.recovery_authority.as_deref(),
-        Some(recovery.as_str())
-    );
-    let payload_access = BackupAccessAuthority::derive(&passphrase, "backup-payload").unwrap();
-    assert_eq!(
-        envelope.backup_access_authority.as_deref(),
-        Some(payload_access.did())
-    );
-    let opened = envelope.open_payload(&passphrase).unwrap();
-    assert_eq!(opened, payload);
-
-    let context = RecoveryContext::open(&envelope, &passphrase).unwrap();
-    assert_eq!(context.person_id(), &person_id);
-    assert_eq!(context.snapshot(), &empty_snapshot());
-    assert_eq!(context.recovery_authority(), Some(recovery.as_str()));
-
-    let mut identity_with_private = payload.clone();
-    identity_with_private.other_private_data = Some(json!({"mail": "secret"}));
-    assert!(matches!(
-        identity_with_private.validate(),
-        Err(BackupError::ScopeMismatch(_))
-    ));
-
-    let mut full = payload.clone();
-    full.scope = BackupScope::Full;
-    full.other_private_data = Some(json!({"mail": "secret", "token": "private"}));
-    let full_envelope = full.seal("backup-full-payload", 2, &passphrase).unwrap();
-    assert_eq!(full_envelope.scope, BackupScope::Full);
-    assert_eq!(full_envelope.aead.mode, BackupAeadMode::Chunked);
-    let full_context = RecoveryContext::open(&full_envelope, &passphrase).unwrap();
-    assert_eq!(
-        full_context.other_private_data(),
-        Some(&json!({"mail": "secret", "token": "private"}))
-    );
-    assert_eq!(full_context.scope(), BackupScope::Full);
 }
 
 #[test]
@@ -543,7 +101,7 @@ fn non_exportable_key_metadata_is_preserved_and_never_fabricated() {
 }
 
 #[tokio::test]
-async fn snapshot_export_roundtrip_reimport_and_recovery_context_isolation() {
+async fn snapshot_export_roundtrip_reimport_is_read_only() {
     let dir = tempfile::tempdir().unwrap();
     let vault = Arc::new(MemoryKeystore::new());
     let sdk = build_did_sdk_with_vault(&test_config(dir.path()), vault.clone()).unwrap();
@@ -555,9 +113,14 @@ async fn snapshot_export_roundtrip_reimport_and_recovery_context_isolation() {
         .unwrap();
     let vc_key = sdk.store_vc(vc.clone()).await.unwrap();
 
+    let dids_before = sdk.list_local_dids();
+    let vcs_before = sdk.list_vcs().await.unwrap();
+    let keys_before = vault.list_keys(None).await.unwrap();
+
     let snapshot = sdk.export_backup_snapshot(vault.as_ref()).await.unwrap();
     snapshot.validate().unwrap();
     assert_eq!(snapshot.profile, PERSON_BACKUP_STORE_SNAPSHOT_PROFILE);
+    assert_eq!(snapshot.profile, "aimail.person-backup.store-snapshot");
     assert_eq!(snapshot.credentials.len(), 1);
     assert_eq!(snapshot.credentials[0].key, vc_key);
     assert_eq!(snapshot.credentials[0].credential.vc, vc);
@@ -581,23 +144,6 @@ async fn snapshot_export_roundtrip_reimport_and_recovery_context_isolation() {
     let mut restored_entries = restored_vault.export_backup_entries().await.unwrap();
     restored_entries.sort_by(|left, right| left.key_id.cmp(&right.key_id));
     assert_eq!(restored_entries, original_entries);
-
-    let dids_before = sdk.list_local_dids();
-    let vcs_before = sdk.list_vcs().await.unwrap();
-    let keys_before = vault.list_keys(None).await.unwrap();
-
-    let passphrase = passphrase();
-    let payload = PersonBackupPayloadV1::new(
-        PersonId::parse("person:0123456789abcdef0123456789abcdef").unwrap(),
-        BackupScope::Identity,
-        CREATED_AT,
-        host_id_from_key_seed(&[0x41; 32]),
-        snapshot.clone(),
-    );
-    let envelope = payload.seal("backup-snapshot", 1, &passphrase).unwrap();
-    let context = RecoveryContext::open(&envelope, &passphrase).unwrap();
-    assert_eq!(context.snapshot(), &snapshot);
-    assert_eq!(context.scope(), BackupScope::Identity);
 
     assert_eq!(sdk.list_local_dids(), dids_before);
     assert_eq!(sdk.list_vcs().await.unwrap(), vcs_before);

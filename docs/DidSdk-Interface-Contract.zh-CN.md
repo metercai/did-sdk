@@ -2,7 +2,7 @@
 
 [English](DidSdk-Interface-Contract.md) · **简体中文**
 
-`did-sdk` 0.8.0 (v8) · 规范性 · 2026-12-30 · did-sdk 核心接口契约（包含第一阶段 Person 核心、Person Backup Collection v2 与统一签发 v2 修订）。另见：[身份备份与 Host 迁移契约](DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md)。
+`did-sdk` 0.8.0 (v8) · 规范性 · 2026-12-30 · did-sdk 核心接口契约（包含第一阶段 Person 核心、K_unlock 派生 Person Backup Collection 与统一签发 v2 修订）。另见：[身份备份与 Host 迁移契约](DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md)。
 
 `did-sdk` 是用于 DID、VC wallet、选择性披露和宿主提供 Anchor 证据验证的客户端信任引擎。它是库，不是服务器、链节点、网络守护进程或注册表客户端。
 
@@ -18,7 +18,7 @@
 - 用于宿主提供 Anchor 证据的 `AnchorVerifier`、凭证 profile 定义和凭证哈希；
 - 第一阶段 Person 核心：稳定 `PersonId` / Person authority、`PersonIdentityCredential`、
   Provider 验证/选择输入与策略、`PersonHostBinding` 和 `PersonServiceRelationshipVC`；
-- Person Backup Collection v2 核心（签名 catalog、按 Host 身份快照、按日期/sequence 的私有数据块与只读访问 authority）以及统一签发 v2 模型；
+- Person Backup Collection 核心（签名 catalog、按 Host 身份快照、按日期/sequence 的私有数据块、K_unlock 派生密钥与只读访问 authority）以及统一签发 v2 模型；
 - `KeyVault` 与凭证存储边界。
 
 宿主通过本契约定义的扩展点提供密钥保管、凭证存储、非原生 DID 解析、凭证状态解析和用户确认。
@@ -675,29 +675,37 @@ Principal/Person HostBinding、ServiceIdentityBinding 与 AuthorityDelegation �
 authority-signer 路径仍可通过 `issuance_policy_registry()` 暴露可选 registry；这些前 v2
 authority 签发路径不属于统一的 W3C 签发 v2 模型。
 
-### 3.7 身份备份与 Host 迁移核心（v2）
+### 3.7 Person 备份与 Host 迁移核心
 
 规范模型见
 [DidSdk 身份备份与 Host 迁移契约](DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md)，
 包括 identity 先、private 后的迁移顺序、catalog/对象认证与统一签发 v2。did-sdk 接口包括：
 
-- `did_sdk::backup_v2`：`BackupCatalog`（profile `did-ddk.person-backup-catalog/v2`），含
-  集合/Person id、单调 `catalog_revision`、`identity` 引用、`identity_latest`、
-  `private_blocks` 引用、owner/recovery/access authority、集合 KDF、
-  `previous_catalog_digest` 与可选 `owner_signature`；`IdentitySnapshotRef`、
-  `PrivateDataBlockRef`、`IdentitySnapshot`/`IdentitySnapshotPayload`、
-  `PrivateDataBlock`/`PrivateDataBlockPayload`、`BackupV2KdfParams`、
+- `did_sdk::recovery_factor`：`KUnlock`、`CollectionKeyMaterial`、`RecoveryKeyId`、
+  `RecoveryQr` 与 `RecoveryFactorError`。`CollectionKeyMaterial` 需要 canonical 昵称、类型化口令、
+  `K_unlock` 与 16 字节 catalog salt，并导出 backup-set handle/id、只读 access authority/seed
+  与集合 root key。固定 Argon2id 成本在代码中；catalog、请求或 QR 都不提供 KDF 参数。access seed
+  通过 `CollectionKeyMaterial::sign_access_request` / `sign_access_request_hex` 签署读请求。
+- `did_sdk::backup_v2`：`BackupCatalog`（profile `aimail.person-backup.catalog`），含集合/Person
+  id、单调 `catalog_revision`、`identity` 引用、`identity_latest`、`private_blocks` 引用、
+  必需的 owner/recovery/access authority、`catalog_salt`、`previous_catalog_digest` 与可选
+  `owner_signature`；`IdentitySnapshotRef`、`PrivateDataBlockRef`、
+  `IdentitySnapshot`/`IdentitySnapshotPayload`（profile `aimail.person-backup.object` /
+  `aimail.person-backup.identity-snapshot`）、`PrivateDataBlock`/`PrivateDataBlockPayload`
+  （profile `aimail.person-backup.object` / `aimail.person-backup.private-block`）、
   `BackupCatalogRevisionGuard` 与 `BackupV2Error`。Identity snapshot 按
   `(host_id, identity_version)` 且 parent 链不中断；private block 按
-  `(date, timezone, sequence)` 独立 AEAD 封/开。
+  `(date, timezone, sequence)` 独立 AEAD 封/开。每个对象的封/开都需要与 catalog 的
+  backup-set id 与 access authority 完全匹配的 `&CollectionKeyMaterial`，并使用其 root key。
 - Catalog 为签名、规范、只追加并以前一摘要链接；每个 revision 增加一个不可变对象。
-  `catalog_digest`/`owner_signing_input`/`seal`/`open` 与 revision guard 拒绝回滚和替换。对象
-  KDF/AAD/digest 与 catalog 签名细节见迁移契约 §4–§5。
-- `did_sdk::backup` 保留 v2 复用的底层类型：`RecoveryPassphrase`、
-  `BackupStoreSnapshot`/`BackupKeyVault`、`RecoveryContext` 与用于读认证的确定性
-  `BackupAccessAuthority`。其 v1 `BackupScope`、`PersonBackupEnvelope`、
-  `PersonBackupPayloadV1`、`FullBackupSealer`/`FullBackupOpener` 与 `backup_id` envelope 接口
-  对 v2 已退役（见 §6）；不提供读取/转换/重封装兼容。
+  `catalog_digest`/`owner_signing_input`/`seal`/`open` 与 revision guard 拒绝回滚和替换。
+  catalog 签名域为 `aimail.person-backup.catalog-signature`；对象 key-info 与 AAD 域为
+  `aimail.person-backup.object-key` 与 `aimail.person-backup.object-aad`。细节见迁移契约 §4–§5。
+- `did_sdk::backup` 仅包含当前 `BackupStoreSnapshot`（profile
+  `aimail.person-backup.store-snapshot`）、显式 `BackupKeyVault`/`BackupKeyVaultEntry` 快照导出/
+  导入边界与 `BackupError`。`DidSdk::export_backup_snapshot` 是只读操作；不可导出硬件 key 仅
+  保留元数据，绝不伪造 secret。快照可能含可导出密钥种子，只能序列化在已封装的 identity
+  snapshot 内。
 - `did_sdk::migration` 提供 `PersonHostMigrationGrant`（旧/新 Host、action scope、challenge、
   过期时间、角色签名、域分离签名输入、验证与 `new_host_binding_digest`）、
   `recovery_authority` claim 支持和供签发 v2 验证器使用的 profile evaluator。Person Backup
@@ -771,9 +779,10 @@ disclosures）或 `vp_v1`（无 disclosures）的 `Ed25519Signature2020` proof�
   成功签发返回带 policy id/version 的回执，Reissue 不得绕过 Fresh policy context 或被重新解释
   为 Fresh。默认 NewAnchor mode 对两个 origin 都要求 anchor provider；只有显式 EmailBindingVC
   preserved-anchor mode 可不创建新 anchor 签名，其回执没有 `new_anchor`。
-- Backup Collection v2 catalog 是签名、不可变 revision，具有回滚拒绝和对象/catalog 交叉绑定。
-  Identity snapshot 与 private block 独立认证；身份恢复不得需要任何 private block。不得读取、
-  转换、提供或回退到任何 v1 `PersonBackupEnvelope`/`BackupScope`/`backup_id` 格式。
+- Person Backup Collection catalog 是签名、不可变 revision 链，具有回滚拒绝和对象/catalog
+  交叉绑定。Identity snapshot 与 private block 独立认证；身份恢复不得需要任何 private block。
+  集合 handle、access authority 与 root key 必须同时由 canonical 昵称、口令、`K_unlock` 与
+  catalog salt 派生；不存在仅凭口令或仅凭 `K_unlock` 的派生入口。
 
 ## 5. 配置与分发
 
@@ -816,11 +825,6 @@ Person 核心 API（`did_sdk::person`，包括 Person 身份签发/验证、`Per
   `host.license-delivery/v1`。
 - **标量信任根**（`attestation_trust_root`）与 source-bound trust selector。唯一来源是 Host 签名的
   `host-trust-roots` 文档。
-- **v1 Person backup envelope**：`BackupScope`、`PersonBackupEnvelope`、`PersonBackupPayloadV1`、
-  `FullBackupSealer`/`FullBackupOpener`、以 `backup_id` 为键的 envelope 接口及单次/分块
-  envelope 格式。不提供读取/转换/重封装兼容路径。底层 `RecoveryPassphrase`、
-  `BackupStoreSnapshot`、`BackupKeyVault`、`RecoveryContext` 与确定性 `BackupAccessAuthority`
-  仍被 v2 使用。
 
 ## 7. 参考
 

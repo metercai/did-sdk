@@ -9,8 +9,8 @@ Status: implemented in remote `did-sdk` `aimail-phase1`. Proposal:
 
 Scope is the did-sdk issuance core and its preserved-anchor/finalizer extension. Service
 adoption is recorded in each service track (for example Provider-ops README); this document
-does not rewrite the six overall trust/migration/implementation/acceptance contracts. Track A is
-untouched.
+does not rewrite the six overall trust/migration/implementation/acceptance contracts. Backup
+format details are outside this document.
 
 ## Public module
 
@@ -326,7 +326,6 @@ did-sdk commit):
 - Existing typed issuance helpers still go through the legacy optional-policy path and return
   no receipt. They remain for compatibility; adopting services should move their issuance calls
   to the v2 path.
-- Legacy/outer identity backup and Track A are untouched.
 - V2 token signing uses the existing W3C service-issuance body. The post-sign profile hook is
   deliberately limited to the separate `host_proof` field; it cannot mutate issuer-signed or
   anchor-covered content. Calls that need broader post-sign document mutation need a separate

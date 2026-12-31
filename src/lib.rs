@@ -60,14 +60,8 @@ pub use anchor_verifier::{
     VerifiedHostIdentityAnchor, anchor_proof_v1_signing_input,
 };
 pub use backup::{
-    BACKUP_ACCESS_ARGON2_M_COST, BACKUP_ACCESS_ARGON2_P_COST, BACKUP_ACCESS_ARGON2_T_COST,
-    BACKUP_ACCESS_DOMAIN, BACKUP_AEAD_ALG, BACKUP_DEFAULT_CHUNK_SIZE, BACKUP_KDF_ALG,
-    BackupAccessAuthority, BackupActiveIdentity, BackupAeadMode, BackupAeadParams, BackupChunk,
-    BackupCredentialEntry, BackupError, BackupKdfParams, BackupKeyVault, BackupKeyVaultEntry,
-    BackupScope, BackupStoreSnapshot, FullBackupOpener, FullBackupSealer,
-    MIN_RECOVERY_PASSPHRASE_BYTES, PERSON_BACKUP_ENVELOPE_PROFILE, PERSON_BACKUP_PAYLOAD_PROFILE,
-    PERSON_BACKUP_STORE_SNAPSHOT_PROFILE, PersonBackupEnvelope, PersonBackupPayloadV1,
-    RecoveryContext, RecoveryPassphrase, backup_access_salt, verify_backup_access_signature,
+    BackupActiveIdentity, BackupCredentialEntry, BackupError, BackupKeyVault, BackupKeyVaultEntry,
+    BackupStoreSnapshot, PERSON_BACKUP_STORE_SNAPSHOT_PROFILE,
 };
 pub use config::{
     DidSdkConfig, build_did_sdk, build_did_sdk_with_vault,

@@ -1,9 +1,8 @@
 //! Person backup catalog, identity snapshots and private blocks.
 //!
-//! This module is deliberately separate from the legacy `did_sdk::backup` envelope. There is no
-//! compatibility or conversion path. Objects are independently encrypted and authenticated so a
-//! client can download one host identity snapshot, or one dated private block, without the rest of
-//! the collection. A signed catalog binds object metadata and append-only revisions.
+//! Objects are independently encrypted and authenticated so a client can download one host
+//! identity snapshot, or one dated private block, without the rest of the collection. A signed
+//! catalog binds object metadata and append-only revisions.
 //!
 //! All collection key material comes from [`CollectionKeyMaterial`]: the catalog stores the
 //! material's backup-set id and access authority, and object encryption uses its root key. There is
@@ -13,6 +12,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -21,7 +22,6 @@ use zeroize::Zeroizing;
 
 use crate::PersonId;
 use crate::backup::BackupStoreSnapshot;
-use crate::backup::crypto::{decrypt_aead, encrypt_aead};
 use crate::keyvault_core::crypto::blake2::blake2b256;
 use crate::keyvault_core::crypto::decode_did_key_pubkey;
 use crate::keyvault_core::crypto::ed25519;
@@ -364,6 +364,42 @@ fn derive_object_key(
     hkdf.expand(&info, &mut key[..])
         .map_err(|_| BackupV2Error::Crypto("HKDF-SHA256 expand failed".into()))?;
     Ok(key)
+}
+
+fn encrypt_aead(
+    key: &[u8; BACKUP_V2_KEY_LEN],
+    nonce: &[u8; BACKUP_V2_NONCE_LEN],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, BackupV2Error> {
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
+    cipher
+        .encrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| BackupV2Error::Crypto("XChaCha20-Poly1305 encryption failed".into()))
+}
+
+fn decrypt_aead(
+    key: &[u8; BACKUP_V2_KEY_LEN],
+    nonce: &[u8; BACKUP_V2_NONCE_LEN],
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, BackupV2Error> {
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
+    cipher
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map_err(|_| BackupV2Error::DecryptionFailed)
 }
 
 fn decode_nonce(
@@ -1121,8 +1157,7 @@ impl IdentitySnapshot {
         );
         let aad = object_aad(&context);
         let key = derive_object_key(material.root_key(), &context)?;
-        let ciphertext = encrypt_aead(&key, &nonce_bytes, &plaintext, &aad)
-            .map_err(|error| BackupV2Error::Crypto(error.to_string()))?;
+        let ciphertext = encrypt_aead(&key, &nonce_bytes, &plaintext, &aad)?;
         let snapshot = Self {
             profile: PERSON_BACKUP_OBJECT_PROFILE.into(),
             backup_set_id: catalog.backup_set_id.clone(),
@@ -1183,8 +1218,7 @@ impl IdentitySnapshot {
         let key = derive_object_key(material.root_key(), &context)?;
         let nonce = decode_nonce(&self.nonce, invalid_snapshot)?;
         let ciphertext = decode_ciphertext(&self.ciphertext, invalid_snapshot)?;
-        let plaintext = decrypt_aead(&key, &nonce, &ciphertext, &aad)
-            .map_err(|_| BackupV2Error::DecryptionFailed)?;
+        let plaintext = decrypt_aead(&key, &nonce, &ciphertext, &aad)?;
         if content_digest(&plaintext) != self.digest || plaintext.len() as u64 != self.size {
             return Err(BackupV2Error::DigestMismatch);
         }
@@ -1398,8 +1432,7 @@ impl PrivateDataBlock {
         );
         let aad = object_aad(&context);
         let key = derive_object_key(material.root_key(), &context)?;
-        let ciphertext = encrypt_aead(&key, &nonce_bytes, &plaintext, &aad)
-            .map_err(|error| BackupV2Error::Crypto(error.to_string()))?;
+        let ciphertext = encrypt_aead(&key, &nonce_bytes, &plaintext, &aad)?;
         let block = Self {
             profile: PERSON_BACKUP_OBJECT_PROFILE.into(),
             backup_set_id: catalog.backup_set_id.clone(),
@@ -1457,8 +1490,7 @@ impl PrivateDataBlock {
         let key = derive_object_key(material.root_key(), &context)?;
         let nonce = decode_nonce(&self.nonce, invalid_block)?;
         let ciphertext = decode_ciphertext(&self.ciphertext, invalid_block)?;
-        let plaintext = decrypt_aead(&key, &nonce, &ciphertext, &aad)
-            .map_err(|_| BackupV2Error::DecryptionFailed)?;
+        let plaintext = decrypt_aead(&key, &nonce, &ciphertext, &aad)?;
         if content_digest(&plaintext) != self.digest || plaintext.len() as u64 != self.size {
             return Err(BackupV2Error::DigestMismatch);
         }

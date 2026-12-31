@@ -65,17 +65,19 @@ assembly and chain access) are provided by outside SDKs and are outside this rep
   Provider policy inputs, `PersonHostBinding` over `host.principal-binding/v2`, and the combined
   fail-closed Person identity chain verification helper. The concrete Provider and Provider
   Registry stay outside did-sdk.
-- **Identity backup / Host migration v2**: `did_sdk::backup_v2` provides Person Backup Collections:
-  a signed, append-only catalog; per-Host versioned identity snapshots; date+sequence private data
-  blocks as independent AEAD objects; per-collection Argon2id/HKDF object keys; and rollback
-  rejection. A passphrase-derived read-only `BackupAccessAuthority` authenticates collection reads
-  (never writes or the Person authority). Identity snapshots migrate first; private blocks can be
-  downloaded later. `did_sdk::backup` retains the low-level `RecoveryPassphrase`,
-  `BackupStoreSnapshot`/`BackupKeyVault`, `RecoveryContext` and access-authority building blocks;
-  its v1 envelope/`BackupScope` format is retired and has no compatibility path. `did_sdk::migration`
-  provides `PersonHostMigrationGrant` signing/verification and reissue profile evaluators; the
-  Person IdentityCredential claims include optional `recovery_authority`. The backup service and
-  App/provider migration flows remain outside did-sdk.
+- **Person backup / Host migration**: `did_sdk::recovery_factor` defines the current
+  K_unlock-derived collection key schedule (canonical nickname, passphrase, 32-byte CSPRNG
+  `K_unlock` and 16-byte catalog salt), the recovery QR and `CollectionKeyMaterial`.
+  `did_sdk::backup_v2` provides Person Backup Collections: a signed, append-only catalog with
+  required owner/recovery/access authorities and catalog salt; per-Host versioned identity
+  snapshots; date+sequence private data blocks as independent AEAD objects; and rollback
+  rejection. Identity snapshots migrate first; private blocks can be downloaded later.
+  `did_sdk::backup` contains only the current `BackupStoreSnapshot`,
+  `BackupKeyVault`/`BackupKeyVaultEntry` export boundary and `BackupError`; snapshots may contain
+  exportable key seeds and must be serialized only inside a sealed identity snapshot.
+  `did_sdk::migration` provides `PersonHostMigrationGrant` signing/verification and reissue
+  profile evaluators; Person IdentityCredential claims include optional `recovery_authority`.
+  The backup service and App/provider migration flows remain outside did-sdk.
 - **Unified issuance v2**: `did_sdk::issuance_v2` provides one Fresh/Reissue issuance pipeline under
   an active, versioned issuer policy: shared profile validators, opaque policy-authorization
   tokens, policy-id/version receipts, explicit anchor modes and a post-sign finalizer so an
@@ -189,4 +191,4 @@ Each release publishes all three languages for the same four targets:
 
 - [DidSdk Interface Contract](docs/DidSdk-Interface-Contract.md)
 - [Selective Disclosure Interoperability](docs/DidSdk-Interface-Contract.md#selective-disclosure)
-- [Identity Backup and Host Migration Contract](docs/DidSdk-Identity-Backup-Host-Migration-Contract.md) — Backup Collection v2, Host migration and unified issuance v2
+- [Identity Backup and Host Migration Contract](docs/DidSdk-Identity-Backup-Host-Migration-Contract.md) — K_unlock-derived Backup Collection, Host migration and unified issuance v2

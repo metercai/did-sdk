@@ -2,13 +2,13 @@
 
 **English** · [简体中文](DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md)
 
-`did-sdk` 0.8.0 · Normative · 2026-12-30 · **Current design (v2)**
+`did-sdk` 0.8.0 · Normative · 2026-12-30 · **Current design**
 
 > Status. This is the current consolidated design. `did-sdk` provides the Person Backup Collection
-> v2 core, migration grants and profile evaluators, and the unified issuance v2 dispatcher,
-> signing and audit receipts. The independent Person Backup Service, issuer HTTP endpoints,
-> MigrationWorklist execution and App UI remain outside did-sdk. There is no v1 backup-envelope
-> compatibility path.
+> core, migration grants and profile evaluators, and the unified issuance v2 dispatcher, signing
+> and audit receipts. The independent Person Backup Service, issuer HTTP endpoints,
+> MigrationWorklist execution and App UI remain outside did-sdk. All backup data uses the single
+> current K_unlock-derived Person Backup Collection format.
 
 This contract is authoritative for Person backup, Host migration and unified issuance v2. Where
 it conflicts with the [DidSdk Interface Contract](DidSdk-Interface-Contract.md) on those
@@ -20,24 +20,20 @@ subjects, this contract prevails.
 
 Scope:
 
-- Person Backup Collection v2: authenticated catalog, per-Host versioned identity snapshots,
-  date-and-sequence private data blocks, independent object retrieval, recovery passphrase and
-  collection read-access authority;
+- Person Backup Collection: authenticated catalog, per-Host versioned identity snapshots,
+  date-and-sequence private data blocks, independent object retrieval, the K_unlock-derived
+  collection key schedule, recovery QR and read-access authority;
 - migration of one stable `person_id` between Hosts for the old-Host-online and old-Host-lost
   paths, with a new HostKey/HostID and a new Person authority key;
 - reissue of still-valid old-Host credentials and their anchors through unified issuance v2,
   including policy, shared validation, anchor mode, receipts and audit observability;
 - the boundary of the independently operated Person Backup Service;
-- post-migration recovery-authority rotation through Provider ClaimUpgrade and creation of a fresh
-  backup collection under the new Person authority, rotated recovery authority and a new
-  passphrase.
+- post-migration recovery-authority rotation and creation of a fresh backup collection under the
+  new Person authority, rotated recovery authority, fresh `K_unlock` and fresh catalog salt; the
+  passphrase may be reused only after passing the current new-Profile policy.
 
 Non-goals:
 
-- **No v1 compatibility.** The v1 single-envelope design (`PersonBackupEnvelope`, `BackupScope`,
-  `identity`/`full` scopes, `full` chunked AEAD, `backup_id`-keyed envelope endpoints and v1
-  payload profiles) is retired. It MUST NOT be read, converted, re-sealed, served or used as a
-  fallback under this contract.
 - no client-rebind; the old HostKey/HostID MUST NOT become the new Host's current identity;
 - no global Person ledger, Person data registry or chain-owner global issuance-policy registry;
 - no change to Provider, Service or Gateway trust policies outside their own versioned policies;
@@ -52,16 +48,17 @@ Non-goals:
 - **Old Host / New Host**: each HostID is the Ed25519 `did:key` of that Host's one fixed
   HostKey and HostSeed. The new Host MUST generate its own HostSeed, HostKey, HostID and new
   Person authority key. The old HostSeed/HostKey MUST NOT be installed as the new current Host.
-- **Migration snapshot**: an identity snapshot opened in an isolated recovery context. It is used
-  only for confirmation, signatures and recovery; it MUST NOT be used as the current HostRuntime
-  or as a new-Host credential.
+- **Migration snapshot**: an identity snapshot opened through `backup_v2` as an isolated
+  `IdentitySnapshotPayload`. It is used only for confirmation, signatures and recovery; it MUST
+  NOT be used as the current HostRuntime or as a new-Host credential.
 - **Migration session**: one lifecycle identified by `migration_id`.
 - **Issuer**: the Provider, Service or Gateway/address authority that signs a VC. chain-owner
   governs anchors; it is not a VC issuer. Each issuer owns its in-process versioned issuance
   policies.
 - **Person recovery authority** (`recovery_authority`): an independent Ed25519 did:key generated
   for recovery/migration. It MUST be backup-able, and its seed is protected by the recovery
-  passphrase. Its public key is bound through the optional
+  collection's encrypted identity snapshot under the K_unlock-derived key schedule. Its public key
+  is bound through the optional
   `credentialSubject.recovery_authority` claim in a Provider-issued PersonIdentityCredential. It
   may sign `PersonHostMigrationGrant` and collection-authority operations, never ordinary Person
   operations. A lost-old-Host migration accepts it only through the Provider's versioned recovery
@@ -70,19 +67,25 @@ Non-goals:
   (`W3cVc`) or non-W3C/native (`ProviderVc`). HostExecutionProof, HostRef, anchor ids and VC
   hashes are references/evidence, not credentials.
 - **Backup Collection (`backup_set_id`)**: one Person backup set shared by all its Host identity
-  snapshots and private data blocks. It has one recovery passphrase, one read-access authority,
-  one owner/recovery authority pair and one collection KDF.
+  snapshots and private data blocks. It has one canonical nickname/passphrase/`K_unlock`/
+  `catalog_salt` key schedule, one read-only access authority and one owner/recovery authority
+  pair.
 - **Backup Catalog**: the authenticated, append-only index of the collection's identity snapshots
-  and private data blocks. Its profile is `did-ddk.person-backup-catalog/v2`.
+  and private data blocks. Its profile is `aimail.person-backup.catalog`.
 - **Identity Snapshot**: an independently encrypted object for exactly one
   `(host_id, identity_version)`. It contains the complete did-sdk store snapshot for that Host.
 - **Private Data Block**: an independently encrypted object for exactly one `(date, sequence)`
   in the collection's private-data namespace.
+- **K_unlock**: the 32-byte CSPRNG collection secret. The handle, access authority and root key
+  require canonical nickname, passphrase, `K_unlock` and catalog salt together.
+- **Recovery QR**: the single encrypted recovery format defined by `did_sdk::recovery_factor`. It
+  carries the Person ID hint, `K_unlock`, recovery key id and generation, and requires the
+  passphrase to open.
 - **Owner authority**: the collection owner Ed25519 did:key pinned at collection creation,
   normally the Person authority. It is not automatically replaced when a Host migration changes
   the Person authority.
-- **Collection read-access authority**: the deterministic Ed25519 did:key derived from the
-  recovery passphrase and `backup_set_id`, used only for authenticated reads/lists.
+- **Collection read-access authority**: the Ed25519 did:key of the access seed from the current
+  collection key schedule, used only for authenticated reads/lists.
 
 ## 3. Invariants
 
@@ -105,20 +108,23 @@ Non-goals:
 7. Migration MUST be idempotent, one-time and auditable: one `migration_id` maps to one target
    new Host and cannot be replayed to another target or another predecessor.
 8. Backup objects are immutable; accepted catalog revisions are append-only and linked by
-   `previous_catalog_digest`; catalog rollback and object substitution MUST fail. No v1
-   object/envelope is a fallback.
+   `previous_catalog_digest`; catalog rollback and object substitution MUST fail.
 9. Identity migration MUST require only one selected identity snapshot. Private blocks MUST NOT
    be required to establish the new Host identity; they may be downloaded later, selectively or
    in whole.
 10. Every unified-v2 issuance/reissue MUST be authorized by an active registered versioned
     policy and MUST produce the policy-bound receipt defined in §9. A policy-required path with a
     missing, unknown or denied policy fails closed.
+11. Collection handle, access authority and root key MUST be derived only through the current
+    fixed schedule from canonical nickname, passphrase, `K_unlock` and catalog salt. No
+    passphrase-only or `K_unlock`-only entry point and no catalog/request-supplied KDF parameters
+    are permitted.
 
 ## 4. Backup Collection and Catalog
 
 ### 4.1 Catalog model
 
-The signed catalog has profile `did-ddk.person-backup-catalog/v2` and these fields:
+The signed catalog has profile `aimail.person-backup.catalog` and these fields:
 
 ```text
 backup_set_id
@@ -129,9 +135,9 @@ identity                      [IdentitySnapshotRef]
 identity_latest               { host_id -> latest identity_version }
 private_blocks                [PrivateDataBlockRef]
 owner_authority               Ed25519 did:key
-recovery_authority?           Ed25519 did:key, distinct from owner_authority
-backup_access_authority       deterministic read-only Ed25519 did:key
-kdf                           { alg: "argon2id", salt, m_cost, t_cost, p_cost }
+recovery_authority            required Ed25519 did:key, distinct from owner_authority
+backup_access_authority       read-only Ed25519 did:key from the collection access seed
+catalog_salt                  canonical unpadded base64url of exactly 16 bytes
 previous_catalog_digest?      blake2b:… digest; absent only at revision 1
 owner_signature?              128 lowercase hex Ed25519 signature
 ```
@@ -146,10 +152,13 @@ sizes, digests, revisions and authorities are visible to the storage service and
 as sensitive metadata, not as secret. Object payloads are encrypted; only the required
 object-envelope binding fields and catalog metadata are visible.
 
-`owner_authority`, a present `recovery_authority` and `backup_access_authority` MUST be distinct
-Ed25519 did:keys. Collection authorities, `backup_set_id`, `person_id` and KDF parameters are
-pinned for the collection's lifetime; a later revision MUST NOT change them. Changing the owner
-or creating a collection with a different authority requires a new collection.
+`owner_authority`, `recovery_authority` and `backup_access_authority` MUST be distinct Ed25519
+did:keys. The catalog stores the `backup_set_id` and access authority derived by the collection
+key material unchanged; `recovery_authority` is mandatory. Collection authorities,
+`backup_set_id`, `person_id` and `catalog_salt` are pinned for the collection's lifetime; a later
+revision MUST NOT change them. Changing an authority or creating a collection with a different
+authority requires a new collection. The catalog carries no KDF algorithm or cost parameters:
+Argon2id costs are fixed in code and MUST NOT be supplied by a catalog, request or QR.
 
 ### 4.2 Catalog authentication, revisions and rollback
 
@@ -158,7 +167,7 @@ or creating a collection with a different authority requires a new collection.
 line, including the last, LF-terminated:
 
 ```text
-PersonBackupCatalog-v2-owner
+aimail.person-backup.catalog-signature
 {backup_set_id}
 {catalog_revision}
 {catalog_digest}
@@ -173,9 +182,9 @@ collection's registered `recovery_authority`; a recovery-signed revision does no
 - The first accepted catalog revision MUST be revision 1, owner-signed, empty (`identity=[]`,
   `private_blocks=[]`) and have no `previous_catalog_digest`. This owner signature is the
   collection-creation trust bootstrap.
-- Later catalog revisions MUST be signed by owner or registered recovery authority and MUST have
+- Later catalog revisions MUST be signed by owner or required recovery authority and MUST have
   `catalog_revision = previous + 1`, `previous_catalog_digest` equal to the previous catalog's
-  digest and the same pinned authorities/KDF.
+  digest and the same pinned authorities and `catalog_salt`.
 - Each revision introduces exactly one new immutable object. Appending an object increments the
   revision, records the object's `catalog_revision`, updates `identity_latest` when applicable and
   sets `previous_catalog_digest` to the old catalog digest. Old revisions and old object refs are
@@ -191,8 +200,8 @@ collection's registered `recovery_authority`; a recovery-signed revision does no
 
 The canonical reference is
 `identity/{backup_set_id}/{host_id}/{identity_version}`. Snapshot profile:
-`did-ddk.person-backup-object/v2` (envelope) and
-`did-ddk.person-backup-identity-snapshot/v2` (plaintext payload).
+`aimail.person-backup.object` (envelope) and
+`aimail.person-backup.identity-snapshot` (plaintext payload).
 
 - `identity_version` is per Host, positive and starts at 1. Version 1 has no parent; each later
   version for the same Host MUST be the previous latest + 1 and MUST name that version as
@@ -206,8 +215,10 @@ The canonical reference is
   `identity_version`, `parent_version`, `created_at` and the complete store snapshot. Its object
   is one atomic AEAD ciphertext; this revision does not define inner snapshot chunks.
 - A snapshot is independent: opening it requires only the signed catalog and the collection
-  passphrase, never any private data block. A missing/truncated snapshot fails AEAD/digest
-  verification and MUST NOT be replaced by another version without failing catalog checks.
+  key material derived from canonical nickname, passphrase, `K_unlock` and the catalog's
+  `catalog_salt`, never any private data block. The material's backup-set id and access authority
+  MUST equal the catalog's. A missing/truncated snapshot fails AEAD/digest verification and MUST
+  NOT be replaced by another version without failing catalog checks.
 - Old Host snapshots remain history and are retained after migration. A new Host starts its own
   chain at `(new_host_id, identity_version=1, parent_version=None)`.
 - Other private data is never part of an identity snapshot.
@@ -216,8 +227,8 @@ The canonical reference is
 
 The canonical reference is `private/{backup_set_id}/{date}/{sequence}` and
 `block_id = "private:{date}:{sequence}"`. Block profile:
-`did-ddk.person-backup-object/v2` (envelope) and
-`did-ddk.person-backup-private-block/v2` (plaintext payload).
+`aimail.person-backup.object` (envelope) and
+`aimail.person-backup.private-block` (plaintext payload).
 
 - `date` is a user-local natural day in `YYYY-MM-DD`; `timezone` is an IANA timezone recorded
   with the block. All blocks under one date MUST use the same timezone. Cross-timezone writes
@@ -227,38 +238,67 @@ The canonical reference is `private/{backup_set_id}/{date}/{sequence}` and
   sequence, `created_at` and the App's `data` JSON object/value; the App owns that private data
   schema.
 - Each block is one atomic, independently authenticated AEAD object. Opening it requires only the
-  signed catalog and passphrase, never an identity snapshot. A block may be downloaded or
-  published independently of other dates and of identity snapshots.
+  signed catalog and the collection key material matching that catalog, never an identity
+  snapshot. A block may be downloaded or published independently of other dates and of identity
+  snapshots.
 - The catalog has no completeness marker for private dates. A "complete" backup is an
   application-level statement that all desired identity snapshots and date blocks were included;
   absence of one block is not an identity-migration failure.
 - Private data is never included in an identity snapshot. Snapshot and block opens remain
   independently possible; no cross-object plaintext reference or shared chunk is permitted.
 
-## 5. Recovery passphrase, KDF and object authentication
+## 5. Collection key schedule, passphrase and object authentication
 
-### 5.1 Recovery passphrase
+### 5.1 Passphrase, K_unlock and recovery QR
 
-The recovery passphrase is Person/collection-specific and MUST NOT be persisted. It is entered
-only for backup creation, object creation/reading and migration recovery. It is unrelated to
+The passphrase is collection-specific and MUST NOT be persisted. It is entered for collection
+creation, object creation/reading, recovery and recovery-QR generation. It is unrelated to
 chain-owner login, a backup-service account, device lock or mailbox credentials. No component may
 write the passphrase or a derived key to disk, KeyVault, preferences, logs, clipboard or autofill;
-it MUST NOT appear in requests, errors or crash reports. Derived keys MUST be zeroized. There is
-no "remember me" and no server-side decryption backdoor. If it is lost, only an explicit Provider
-re-verification policy can recover access.
+it MUST NOT appear in requests, errors or crash reports. `P` is used as exact ASCII bytes with no
+trimming or normalization. New collections, passphrase rotation and new recovery-QR generation
+apply the current new-Profile policy; opening existing data uses the typed existing-passphrase
+path and MUST NOT reapply the new-creation strength gate. Derived keys MUST be zeroized.
 
-### 5.2 Collection root key
+The 32-byte `K_unlock` MUST be generated from the operating system CSPRNG. It MUST NOT be derived
+from the passphrase, nickname or any previous-generation `K_unlock`. For normal use the current
+Host stores it only in device-bound secure storage; backup copies are carried only inside the
+encrypted Recovery QR. It MUST NOT be exported through `BackupKeyVault` or ordinary app backups.
+`did_sdk::recovery_factor` defines the single Recovery QR format with fixed XChaCha20-Poly1305 and
+Argon2id parameters, a fixed short header, canonical unpadded base64url and a hard length limit.
+Strict parsing authenticates the plaintext (`person_id` hint, key id, generation and `K_unlock`).
+The QR is encrypted under the passphrase and MUST NOT be treated as a URL, sent to a service or
+logged.
 
-The catalog's KDF is per collection and uses a fresh random 16-byte salt (canonical base64url).
-Defaults are `m_cost=65536` KiB, `t_cost=3`, `p_cost=1`, Argon2id v0x13, output 32 bytes.
-Accepted bounds are `m_cost` 19,456..4,194,304 KiB, `t_cost` 2..64, `p_cost` 1..16 and
-`m_cost >= 8*p_cost`. Unknown KDF algorithms or out-of-bounds parameters MUST be rejected.
+### 5.2 Collection key schedule
+
+The catalog salt is a fresh random 16-byte value per collection, stored in the catalog as
+canonical unpadded base64url. The schedule is fixed in `did_sdk::recovery_factor`:
 
 ```text
-root_key = Argon2id(RecoveryPassphrase.raw_bytes, catalog.kdf.salt, m_cost, t_cost, p_cost, 32 bytes, v0x13)
+ctx = "aimail.person-backup.key-schedule\0"
+      || u16_be(nickname_utf8.len()) || nickname_utf8 || K_unlock
+kdf_salt = SHA-256("aimail.person-backup.kdf-salt\0" || ctx)
+M = Argon2id(P_ascii, kdf_salt, v0x13, m=65536 KiB, t=3, p=1, 32 bytes)
+handle = HKDF-SHA256(ikm=M, salt=empty,
+                     info="aimail.person-backup.handle\0" || ctx, 32 bytes)
+access_seed = HKDF-SHA256(ikm=M, salt=handle,
+                          info="aimail.person-backup.access\0" || handle, 32 bytes)
+root_key = HKDF-SHA256(ikm=M, salt=catalog_salt,
+                       info="aimail.person-backup.root\0" || handle, 32 bytes)
+backup_set_id = unpadded base64url(handle)
+access_authority = Ed25519 did:key for access_seed
 ```
 
-The root key is collection-scoped and MUST NOT be used directly as an object key.
+The Argon2id costs, output length and domain labels are fixed in code. The catalog, a request or
+a QR MUST NOT supply alternate costs; changing the schedule requires a separate review and MUST
+NOT introduce a second parameter set or compatibility branch. `CollectionKeyMaterial` is the
+only production entry point. New collections require a validated new-profile passphrase; existing
+data requires the typed existing passphrase. Both additionally require the canonical nickname,
+`K_unlock` and the catalog salt and expose only the derived handle/backup-set id, access
+authority/seed and root key. The root key is bound to `catalog_salt`; handle and access authority
+are not. The material has no serialization or clone implementation, redacts secrets in `Debug`,
+and MUST NOT be persisted.
 
 ### 5.3 Object key, AAD and digest
 
@@ -268,7 +308,7 @@ exactly these 14 fields (absent type-specific values are JSON `null`):
 
 ```text
 context = canonical_json({
-  "profile": "did-ddk.person-backup-object/v2",
+  "profile": "aimail.person-backup.object",
   "object_type": "identity_snapshot" | "private_data_block",
   "backup_set_id": <string>,
   "person_id": <string>,
@@ -283,9 +323,9 @@ context = canonical_json({
   "nonce": <base64url>,
   "size": <u64>
 })
-aad = ASCII("aimail.person-backup-v2.object-aad/v1\0") || context
+aad = ASCII("aimail.person-backup.object-aad\0") || context
 object_key = HKDF-SHA256(ikm = root_key, salt = None, info =
-    ASCII("aimail.person-backup-v2.object-key/v1\0") || context, length = 32)
+    ASCII("aimail.person-backup.object-key\0") || context, length = 32)
 ```
 
 Plaintext is the compact canonical JSON of the typed payload. `digest` is `blake2b:` plus
@@ -297,37 +337,37 @@ nonce is not a catalog field; it is bound into the object key/AAD context. Chang
 field changes key selection, AAD or the signed catalog reference and MUST fail before useful
 plaintext is returned. Ciphertext with its tag is canonical base64url.
 
-Wrong passphrase, wrong object, wrong Host/version/parent/date/timezone/sequence, changed
-digest/size/nonce/ciphertext or a catalog without the exact immutable ref MUST fail closed.
-Plaintext digest/size and payload profile/identity fields MUST be rechecked after decryption.
-Each object is one AEAD object; v2 does not define snapshot/block inner chunk lists.
+Every object seal/open takes only `&CollectionKeyMaterial`. Before sealing or opening it MUST
+verify that the material's `backup_set_id` and access authority exactly equal the catalog's, and
+it derives the object key from that material's root key; there is no passphrase-only or
+`K_unlock`-only object API. Wrong material, wrong passphrase, wrong object, wrong
+Host/version/parent/date/timezone/sequence, changed digest/size/nonce/ciphertext or a catalog
+without the exact immutable ref MUST fail closed. Plaintext digest/size and payload
+profile/identity fields MUST be rechecked after decryption. Each object is one AEAD object; the
+format does not define snapshot/block inner chunk lists.
 
 ### 5.4 Collection read-access authority
 
-`backup_access_authority` is deterministic from the recovery passphrase and `backup_set_id`:
+`backup_access_authority` is the Ed25519 did:key of the `access_seed` derived in §5.2; it is not
+separately derived from the passphrase and `backup_set_id`. `CollectionKeyMaterial` exposes the
+derived authority and signs read requests with its access seed through
+`sign_access_request` / `sign_access_request_hex`.
 
-```text
-salt = SHA-256("aimail.person-backup.access/v1\0" || backup_set_id-UTF8)
-seed = Argon2id(passphrase-raw-bytes, salt, m=65536 KiB, t=3, p=1, output=32 bytes, v0x13)
-did:key = Ed25519 public key of seed
-```
-
-The `/v1` string is the domain of this read-credential derivation, not a v1 envelope-format
-compatibility rule. The private seed is zeroizing, MUST NOT be serialized or logged, and is not
-the Person authority. The collection owner/recovery authorities and read-access authority MUST
-all differ. The authority may sign GET/list authentication only; it MUST NOT be accepted for
-PUT/publish, recovery or owner signatures. The catalog binds the access authority; the service
-pins it from the first owner-signed catalog revision. Every read/list request MUST be
-authenticated, for example by a read-access-authority signature over request nonce, time,
-operation, collection id and object ref/revision. Anonymous downloads are forbidden; an
-unguessable `backup_set_id` is not authentication.
+The private seeds are zeroizing, MUST NOT be serialized or logged, and are not the Person
+authority. The collection owner/recovery authorities and read-access authority MUST all differ.
+The authority may sign GET/list authentication only; it MUST NOT be accepted for PUT/publish,
+recovery or owner signatures. The catalog stores the access authority; the service pins it from
+the first owner-signed catalog revision. Every read/list request MUST be authenticated, for
+example by a read-access-authority signature over request nonce, time, operation, collection id
+and object ref/revision. Anonymous downloads are forbidden; an unguessable `backup_set_id` is not
+authentication.
 
 ## 6. Person Backup Service (independent service)
 
 The Person Backup Service is an independently deployed ciphertext/objects store. It is not part of
 chain-owner, chain state, anchor governance or anchor audit, and does not read anchor records. It
 stores signed catalogs and encrypted objects and MUST NOT decrypt, log secrets or infer VC
-content. Its API is addressed by `backup_set_id`, not the retired v1 envelope API:
+content. Its API is addressed by `backup_set_id`:
 
 ```text
 GET  /person-backups/{backup_set_id}/catalog
@@ -340,10 +380,10 @@ POST /person-backups/{backup_set_id}/catalog/publish
 
 - **Collection creation:** revision 1 MUST be owner-signed and empty. The service MUST verify the
   catalog signature and structure, then pin `owner_authority`, `recovery_authority`, the read
-  access authority, collection id/person and KDF parameters. It MUST reject a conflicting
+  access authority, collection id/person and `catalog_salt`. It MUST reject a conflicting
   collection.
 - **Catalog revisions:** the service MUST verify owner or registered-recovery signatures, exact
-  revision increment, previous-digest linkage, unchanged authorities/KDF, and that each
+  revision increment, previous-digest linkage, unchanged authorities/`catalog_salt`, and that each
   referenced object's public binding fields match the catalog entry. It MUST reject rollback and
   same-revision/different-digest catalogs. Each new catalog revision introduces exactly one new
   object.
@@ -358,8 +398,8 @@ POST /person-backups/{backup_set_id}/catalog/publish
   signatures and the object-envelope fields it can see; it cannot verify plaintext content and
   MUST NOT treat a valid access signature as proof of object plaintext.
 - The service sees catalog metadata (Host IDs, dates, sizes, digests) and ciphertext. It MUST NOT
-  log keys, attempt decryption, require the passphrase or request a derived key. It MUST reject
-  v1 envelope endpoints and unknown catalog/object profiles/versions.
+  log keys, attempt decryption, require the passphrase or `K_unlock`, or request a derived key. It
+  MUST reject unknown catalog/object profiles and versions.
 - Operational limits (for example maximum catalog/object sizes, revision retention and rate
   limits) are configurable and are not trust roots; exceeding them fails the request.
 - This revision defines no object retirement/tombstone semantics. A missing catalog ref is not
@@ -398,16 +438,19 @@ contain the recovery passphrase.
 The following order is mandatory when migration uses a Person Backup Collection:
 
 1. The new Host is initialized with new HostSeed/HostKey/HostID, new Person authority and its own
-   HostIdentityAnchor. The user supplies only `backup_set_id` and the recovery passphrase; the
-   new Host derives the collection read-access authority and uses it for authenticated catalog
-   access.
+   HostIdentityAnchor. The user scans or provides the recovery QR and enters the canonical
+   nickname and passphrase. The client decrypts the QR to obtain the `person_id` hint, `K_unlock`
+   and generation, derives `backup_set_id` and the read-access authority with the current key
+   schedule, and uses authenticated reads to fetch the signed catalog. The catalog's
+   `catalog_salt` is required to derive the collection root key.
 2. Fetch and verify the signed catalog, enforce the rollback guard, and select the old Host's
    latest published identity version (or an explicitly selected valid identity version). Verify
    that the corresponding catalog entry is immutable and correctly referenced.
 3. Download **only that identity snapshot** and verify catalog ref, digest/size, object AAD and
-   plaintext integrity. Decrypt it only into an isolated recovery context, never into the active
-   new Host store/runtime. This snapshot supplies the old Person/Host credentials, anchors and
-   recovery material needed for the grant.
+   plaintext integrity. Open it only through `backup_v2` with matching `CollectionKeyMaterial`
+   into an isolated `IdentitySnapshotPayload`, never into the active new Host store/runtime. This
+   snapshot supplies the old Person/Host credentials, anchors and recovery material needed for
+   the grant.
 4. Construct and validate the grant, run unified issuance v2 for the required Provider, Service
    and Gateway profiles, and establish the new Host's PersonIdentityCredential, PersonHostBinding,
    HostIdentityAnchor and other required new credentials. Old Host credential anchors MUST be
@@ -419,26 +462,26 @@ The following order is mandatory when migration uses a Person Backup Collection:
 6. The new Host MUST NOT append its own identity snapshot, or any catalog revision, to the
    source collection. The source collection's owner/recovery authorities remain bound to the old
    Host, so continuing to use that collection cannot isolate the migrated Host. After identity
-   migration the new Host MUST rotate the recovery authority for the current generation before a
-   backup is declared recovery-ready: it obtains a new recovery-authority claim through Provider
-   `ClaimUpgrade` (or another versioned Provider issuance that changes only the recovery claim
-   under the same policy/receipt rules). Every recovery-capable current-generation active
-   Provider credential MUST attest the same new recovery authority; incomplete coverage MUST
-   remain pending/degraded and MUST NOT fall back to the old recovery key.
-7. Only after that rotation is complete, the new Host MUST create a fresh collection with a
-   fresh CSPRNG `backup_set_id` and a fresh recovery passphrase. Its owner MUST be the new Person
-   authority, its recovery authority MUST be the newly attested recovery authority, and its first
-   identity snapshot MUST be `(new_host_id, identity_version=1, parent_version=None)` in the new
-   collection. It MUST NOT copy old encrypted objects or private blocks. The new snapshot MUST
-   NOT contain retired old-generation Provider credentials or obsolete recovery seeds/secrets;
-   old catalog states and migration/ClaimUpgrade evidence SHOULD be excluded. Creating this
-   snapshot MUST NOT wait for private data blocks and MAY occur immediately after the rotation
-   and identity migration.
+   migration the new Host MUST establish the new generation's owner/recovery authorities and
+   complete all required Provider/Service credential reissues before a backup is declared
+   recovery-ready. Every recovery-capable current-generation active Provider credential MUST
+   attest the same current recovery authority; incomplete coverage MUST remain pending/degraded
+   and MUST NOT fall back to an old recovery key.
+7. The new Host MUST create a fresh collection with a fresh CSPRNG `K_unlock` and fresh
+   `catalog_salt`. Its owner MUST be the new Person authority, its recovery authority MUST be the
+   current recovery authority, and its first identity snapshot MUST be
+   `(new_host_id, identity_version=1, parent_version=None)` in the new collection. The passphrase
+   MAY be reused only if it passes the current new-Profile policy; `K_unlock` and `catalog_salt`
+   MUST NOT be reused. It MUST NOT copy old encrypted objects, private blocks or obsolete
+   recovery seeds. The new snapshot MUST contain the current Host identity and current recovery
+   seed/evidence; old catalog states and obsolete migration evidence SHOULD be excluded. Creating
+   this snapshot MUST NOT wait for private data blocks. A new recovery QR MUST be generated only
+   after the new collection/head is established, and an old QR MUST NOT open the new collection.
 8. The source collection is abandoned and MAY be retained as an archive, but it is NOT
    retroactively revoked, deleted or made read-only for the old Host: the old Host retains its
-   old collection owner/recovery keys, and its old passphrase continues to decrypt old data. The
-   fresh collection isolates future backups; it does not revoke old-Host access to the old
-   collection, old ciphertext or old private data blocks.
+   old collection owner/recovery keys, and its old passphrase and old `K_unlock` continue to
+   decrypt old data. The fresh collection isolates future backups; it does not revoke old-Host
+   access to the old collection, old ciphertext or old private data blocks.
 
 The old-Host-online path MAY obtain the complete old identity state from the authenticated old
 Host instead of the Backup Service, but it MUST use an equivalent isolated snapshot and MUST
@@ -649,14 +692,15 @@ MUST NOT be reported as success.
 
 ### 10.6 User participation
 
-The user confirms once at the start of migration and enters the recovery passphrase. After that,
-automatic worklist items run through unified v2 with no per-item recovery endpoint. Only policies
-explicitly marked `needs_user` prompt per item. Failures do not block unrelated successful items
-but MUST be recorded truthfully and MUST NOT be reported as success.
+The user confirms once at the start of migration and provides the recovery QR and passphrase
+needed to obtain `K_unlock`. After that, automatic worklist items run through unified v2 with no
+per-item recovery endpoint. Only policies explicitly marked `needs_user` prompt per item. Failures
+do not block unrelated successful items but MUST be recorded truthfully and MUST NOT be reported
+as success.
 
 ## 11. Security, failure and lifecycle
 
-Threats include object/ciphertext theft, offline passphrase guessing, catalog/object
+Threats include object/ciphertext theft, offline passphrase or `K_unlock` guessing, catalog/object
 substitution, catalog revision rollback, metadata inference (Host IDs, dates, sizes and digests),
 grant replay, old-Host reactivation, duplicate issuance and backup-service compromise.
 
@@ -669,38 +713,40 @@ Requirements:
 - no anonymous backup read/list; every read/list authenticated; access authority read-only;
   owner/recovery authority required for writes and catalog publication;
 - catalog metadata is sensitive (not secret) and visible to the service; the service MUST NOT
-  decrypt, log keys, request the passphrase or act as a global Person/anchor ledger;
+  decrypt, log keys, request the passphrase or `K_unlock`, or act as a global Person/anchor
+  ledger;
 - every object referenced by a published catalog is immutable and bound to its signed catalog
   revision; an authenticated owner/recovery write MAY replace an unreferenced orphan object at
   the same path only while no published catalog references it, atomically with catalog
-  validation. Clients MUST verify catalog signature/revision/ref/digest/AAD before use; a v1
-  envelope or backup_id endpoint MUST NOT be used as fallback;
+  validation. Clients MUST verify catalog signature/revision/ref/digest/AAD before use;
 - failed issuance/finalization MUST NOT return a receipt or success; a finalizer failure or
   forbidden mutation MUST compensate any new anchor; failures are retried with the same
   migration/predecessor idempotency while preserving truthful partial state;
 - after success, old Provider credentials are revoked, the new Host has its new HIA/PHB and active
   credentials, the source collection is an abandoned archive and future backups use a fresh
-  collection under the new Person authority and the rotated recovery authority. Old snapshots
-  remain retained in the source collection. A migration MUST NOT be reported complete while any
-  enumerated old-Host PersonIdentityCredential anchor remains active; the one-current-Host
-  invariant is conditional on complete Provider enumeration and verifier policy, not on a global
-  Person ledger;
+  collection with a fresh `K_unlock` and `catalog_salt` under the new Person authority and the
+  rotated recovery authority. Old snapshots remain retained in the source collection. A migration
+  MUST NOT be reported complete while any enumerated old-Host PersonIdentityCredential anchor
+  remains active; the one-current-Host invariant is conditional on complete Provider enumeration
+  and verifier policy, not on a global Person ledger;
 - the source collection's owner/recovery keys are not revoked by migration. Isolation relies on
-  the fresh collection, a rotated recovery authority and a new passphrase; old collection data
-  remains readable to holders of its old keys or passphrase;
+  the fresh collection, a fresh `K_unlock`/`catalog_salt`, and a rotated recovery authority; old
+  collection data remains readable to holders of its old keys, passphrase or `K_unlock`;
 - no server-side decryption backdoor and no fallback to `person_id` alone for migration.
 
 ## 12. Conformance checklist
 
-- [ ] Collection catalog has profile v2, signed canonical bytes, pinned authorities/KDF, an
-      owner signature on the initial revision, monotonic `catalog_revision`,
-      `previous_catalog_digest`, and rollback rejection.
+- [ ] Collection catalog has profile `aimail.person-backup.catalog`, required owner/recovery/access
+      authorities, `catalog_salt`, no KDF parameters, signed canonical bytes, an owner signature
+      on the initial revision, monotonic `catalog_revision`, `previous_catalog_digest`, and
+      rollback rejection.
 - [ ] Identity snapshots are per `(host_id, identity_version)` with unbroken parent chains;
       private blocks are per `(date, sequence)` with one timezone per date and independent AEAD.
-- [ ] No v1 `BackupScope`, `PersonBackupEnvelope`, `backup_id` envelope or `full` chunk design is
-      read, converted, served or used as a compatibility fallback.
-- [ ] KDF, per-object key/AAD/digest rules, passphrase zeroization and distinct collection
-      authorities hold; every read/list is authenticated and anonymous access is forbidden.
+- [ ] The fixed collection key schedule uses canonical nickname, passphrase, `K_unlock` and
+      `catalog_salt`; KDF costs are fixed in code; no passphrase-only or `K_unlock`-only entry
+      point exists. Per-object key/AAD/digest rules, passphrase and seed zeroization, and
+      distinct collection authorities hold; every read/list is authenticated and anonymous
+      access is forbidden.
 - [ ] Catalog signature and rollback guard are verified by clients; service rejects stale,
       conflicting or non-chained catalogs and overwritten referenced object refs; only an
       unreferenced orphan may be replaced by an authenticated owner/recovery PUT before a catalog
@@ -709,11 +755,12 @@ Requirements:
       missing private blocks never block identity migration or Host activation.
 - [ ] New Host has new HostSeed/HostKey/HostID, new Person authority and new HIA; old HostKey is
       never imported as current; old snapshots remain in the source archive.
-- [ ] After migration the new Host rotates the recovery-authority claim for every
-      recovery-capable current-generation Provider credential and creates a fresh collection
-      (new `backup_set_id`, new passphrase, new Person authority as owner, rotated recovery
-      authority). It never appends to the source collection; the source collection is recorded as
-      abandoned, not revoked.
+- [ ] After migration the new Host establishes the current-generation recovery authority and
+      creates a fresh collection (fresh `K_unlock`, fresh `catalog_salt`, new Person authority as
+      owner, current recovery authority); the passphrase may be reused only after the current
+      new-Profile policy. A new recovery QR is generated only for the new collection. It never
+      appends to the source collection; the source collection is recorded as abandoned, not
+      revoked.
 - [ ] ClaimUpgrade uses unified issuance v2, changes only `recovery_authority`, does not extend
       expiry, revokes its predecessor anchor, returns a ClaimUpgrade receipt with no migration
       fields, and is predecessor-atomic with HostMigration.

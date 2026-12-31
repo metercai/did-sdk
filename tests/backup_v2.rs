@@ -110,6 +110,10 @@ fn sign_catalog(mut catalog: BackupCatalog) -> BackupCatalog {
 
 #[test]
 fn backup_v2_collection_catalog_objects_and_material_binding() {
+    assert_eq!(
+        PERSON_BACKUP_STORE_SNAPSHOT_PROFILE,
+        "aimail.person-backup.store-snapshot"
+    );
     let base = base_fixture();
     let material = &base.material;
     let wrong_material = other_collection_material();
