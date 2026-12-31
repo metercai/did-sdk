@@ -39,7 +39,6 @@ pub const PERSON_BACKUP_PRIVATE_BLOCK_PROFILE: &str = "aimail.person-backup.priv
 
 const BACKUP_V2_NONCE_LEN: usize = 24;
 const BACKUP_V2_KEY_LEN: usize = 32;
-const BACKUP_V2_MAX_BACKUP_SET_ID_LEN: usize = 512;
 const BACKUP_V2_MAX_TEXT_LEN: usize = 512;
 
 const BACKUP_OBJECT_KEY_INFO: &[u8] = b"aimail.person-backup.object-key\0";
@@ -201,15 +200,13 @@ fn validate_text(field: &str, value: &str) -> Result<(), String> {
 }
 
 fn validate_backup_set_id(value: &str) -> Result<(), String> {
-    if value.is_empty()
-        || value.len() > BACKUP_V2_MAX_BACKUP_SET_ID_LEN
-        || value
+    if value.len() != 43
+        || !value
             .bytes()
-            .any(|b| b.is_ascii_control() || b == b'/' || b == b'\\')
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
         return Err(
-            "backup_set_id must be non-empty, at most 512 bytes, with no control characters or slashes"
-                .into(),
+            "backup_set_id must be the 43-character unpadded base64url collection handle".into(),
         );
     }
     Ok(())
