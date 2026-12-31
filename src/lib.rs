@@ -12,8 +12,12 @@ pub mod email_binding_vc;
 pub mod error;
 pub mod host;
 pub mod keyvault_core;
+pub mod nickname;
+pub mod passphrase;
+pub mod person_control;
 pub mod profile;
 pub mod provider;
+pub mod recovery_factor;
 pub mod sd;
 pub mod server_request;
 pub mod store;
@@ -65,6 +69,12 @@ pub use host::{
     HOST_TRUST_ROOTS_DOCUMENT_KIND, HOST_TRUST_ROOTS_SCHEMA, TrustRootSource, host_initialized,
     host_trust_roots,
 };
+pub use nickname::{CanonicalNickname, NICKNAME_MAX_SCALARS, NICKNAME_MIN_SCALARS, NicknameError};
+pub use passphrase::{
+    ExistingPassphrase, NEW_PASSPHRASE_MAX_BYTES, NEW_PASSPHRASE_MIN_BYTES,
+    NEW_PASSPHRASE_MIN_CLASSES, NEW_PASSPHRASE_MIN_ZXCVBN_SCORE, NewProfilePassphrase,
+    PASSPHRASE_CONTEXT_TOKEN_MIN_SCALARS, PassphraseContext, PassphraseError,
+};
 pub use profile::{
     AUTHORITY_DELEGATION_PROFILE, CredentialFormat, CredentialIssuerAuthority, CredentialKind,
     CredentialProfile, CredentialProfileKind, CredentialSubjectKind, DOMAIN_CONTROL_PROFILE,
@@ -80,6 +90,15 @@ pub use provider::{
     ServiceIdentityBinding, ServiceIdentityBindingAuthoritySigner, ServiceIdentityBindingClaims,
     claims_signing_input, issue_authority_delegation, issue_service_identity_binding,
     verify_chain_account_sr25519_authority_proof,
+};
+pub use recovery_factor::{
+    CATALOG_SALT_BYTES, COLLECTION_ACCESS_DOMAIN, COLLECTION_ARGON2_M_COST,
+    COLLECTION_ARGON2_P_COST, COLLECTION_ARGON2_T_COST, COLLECTION_HANDLE_DOMAIN,
+    COLLECTION_KDF_SALT_DOMAIN, COLLECTION_KEY_SCHEDULE_DOMAIN, COLLECTION_ROOT_DOMAIN,
+    CollectionKeyMaterial, K_UNLOCK_BYTES, KUnlock, OpenedRecoveryQr, RECOVERY_KEY_ID_BYTES,
+    RECOVERY_QR_ARGON2_M_COST, RECOVERY_QR_ARGON2_P_COST, RECOVERY_QR_ARGON2_T_COST,
+    RECOVERY_QR_HEADER, RECOVERY_QR_MAX_CHARS, RECOVERY_QR_MAX_PERSON_ID_BYTES,
+    RecoveryFactorError, RecoveryKeyId, RecoveryQr,
 };
 pub use resolver::DidResolver;
 pub use server_request::{
