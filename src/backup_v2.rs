@@ -1,15 +1,18 @@
-//! Track A backup v2: independent catalog, identity snapshots and private blocks.
+//! Person backup catalog, identity snapshots and private blocks.
 //!
-//! This module is deliberately separate from the v1 `did_sdk::backup` envelope. There is no v1
+//! This module is deliberately separate from the legacy `did_sdk::backup` envelope. There is no
 //! compatibility or conversion path. Objects are independently encrypted and authenticated so a
 //! client can download one host identity snapshot, or one dated private block, without the rest of
 //! the collection. A signed catalog binds object metadata and append-only revisions.
+//!
+//! All collection key material comes from [`CollectionKeyMaterial`]: the catalog stores the
+//! material's backup-set id and access authority, and object encryption uses its root key. There is
+//! no passphrase-only entry point and no self-reported KDF parameters.
 
 #![allow(missing_docs)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use argon2::{Algorithm, Argon2, Params, Version};
 use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -17,36 +20,31 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::PersonId;
+use crate::backup::BackupStoreSnapshot;
 use crate::backup::crypto::{decrypt_aead, encrypt_aead};
-use crate::backup::{BackupAccessAuthority, BackupStoreSnapshot, RecoveryPassphrase};
 use crate::keyvault_core::crypto::blake2::blake2b256;
 use crate::keyvault_core::crypto::decode_did_key_pubkey;
 use crate::keyvault_core::crypto::ed25519;
 use crate::keyvault_core::sd::{base64url_encode, canonical_base64url_decode, canonical_json};
+use crate::recovery_factor::{CATALOG_SALT_BYTES, CollectionKeyMaterial};
 
 /// Catalog profile.
-pub const PERSON_BACKUP_CATALOG_PROFILE: &str = "did-ddk.person-backup-catalog/v2";
+pub const PERSON_BACKUP_CATALOG_PROFILE: &str = "aimail.person-backup.catalog";
 /// Shared object envelope profile.
-pub const PERSON_BACKUP_OBJECT_PROFILE: &str = "did-ddk.person-backup-object/v2";
+pub const PERSON_BACKUP_OBJECT_PROFILE: &str = "aimail.person-backup.object";
 /// Identity snapshot plaintext payload profile.
-pub const PERSON_BACKUP_IDENTITY_SNAPSHOT_PROFILE: &str =
-    "did-ddk.person-backup-identity-snapshot/v2";
+pub const PERSON_BACKUP_IDENTITY_SNAPSHOT_PROFILE: &str = "aimail.person-backup.identity-snapshot";
 /// Private data block plaintext payload profile.
-pub const PERSON_BACKUP_PRIVATE_BLOCK_PROFILE: &str = "did-ddk.person-backup-private-block/v2";
+pub const PERSON_BACKUP_PRIVATE_BLOCK_PROFILE: &str = "aimail.person-backup.private-block";
 
-const BACKUP_V2_KDF_ALG: &str = "argon2id";
-const BACKUP_V2_ARGON2_M_COST: u32 = 65_536;
-const BACKUP_V2_ARGON2_T_COST: u32 = 3;
-const BACKUP_V2_ARGON2_P_COST: u32 = 1;
-const BACKUP_V2_KDF_SALT_LEN: usize = 16;
 const BACKUP_V2_NONCE_LEN: usize = 24;
 const BACKUP_V2_KEY_LEN: usize = 32;
 const BACKUP_V2_MAX_BACKUP_SET_ID_LEN: usize = 512;
 const BACKUP_V2_MAX_TEXT_LEN: usize = 512;
 
-const BACKUP_V2_OBJECT_KEY_INFO: &[u8] = b"aimail.person-backup-v2.object-key/v1\0";
-const BACKUP_V2_OBJECT_AAD_DOMAIN: &[u8] = b"aimail.person-backup-v2.object-aad/v1\0";
-const BACKUP_CATALOG_SIGNATURE_DOMAIN: &[u8] = b"PersonBackupCatalog-v2-owner\n";
+const BACKUP_OBJECT_KEY_INFO: &[u8] = b"aimail.person-backup.object-key\0";
+const BACKUP_OBJECT_AAD_DOMAIN: &[u8] = b"aimail.person-backup.object-aad\0";
+const BACKUP_CATALOG_SIGNATURE_DOMAIN: &[u8] = b"aimail.person-backup.catalog-signature\n";
 
 /// Backup v2 error.
 #[derive(Debug, Error)]
@@ -66,6 +64,9 @@ pub enum BackupV2Error {
     /// Catalog signature is missing or invalid.
     #[error("backup v2 catalog signature invalid: {0}")]
     CatalogSignature(String),
+    /// Collection key material does not match the catalog identity.
+    #[error("backup collection material does not match catalog: {0}")]
+    MaterialMismatch(String),
     /// Cryptography failed.
     #[error("backup v2 cryptography error: {0}")]
     Crypto(String),
@@ -92,88 +93,6 @@ pub enum BackupV2Error {
     /// Serialization failed.
     #[error("backup v2 serialization error: {0}")]
     Serialization(String),
-}
-
-/// Per-collection Argon2id parameters and random salt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BackupV2KdfParams {
-    /// Always `argon2id`.
-    pub alg: String,
-    /// Canonical unpadded base64url 16-byte per-collection salt.
-    pub salt: String,
-    /// Argon2id memory cost in KiB.
-    pub m_cost: u32,
-    /// Argon2id iterations.
-    pub t_cost: u32,
-    /// Argon2id parallelism.
-    pub p_cost: u32,
-}
-
-impl BackupV2KdfParams {
-    /// Generates fresh per-collection KDF salt using the v2 Argon2id defaults.
-    pub fn generate() -> Result<Self, BackupV2Error> {
-        let mut salt = [0u8; BACKUP_V2_KDF_SALT_LEN];
-        getrandom::fill(&mut salt)
-            .map_err(|error| BackupV2Error::Crypto(format!("v2 kdf salt: {error}")))?;
-        Ok(Self {
-            alg: BACKUP_V2_KDF_ALG.into(),
-            salt: base64url_encode(&salt),
-            m_cost: BACKUP_V2_ARGON2_M_COST,
-            t_cost: BACKUP_V2_ARGON2_T_COST,
-            p_cost: BACKUP_V2_ARGON2_P_COST,
-        })
-    }
-
-    /// Validates algorithm, salt length and safe Argon2id bounds.
-    pub fn validate(&self) -> Result<(), BackupV2Error> {
-        if self.alg != BACKUP_V2_KDF_ALG {
-            return Err(BackupV2Error::InvalidCatalog(format!(
-                "unsupported backup v2 KDF algorithm: {}",
-                self.alg
-            )));
-        }
-        let salt = canonical_base64url_decode(&self.salt).map_err(|error| {
-            BackupV2Error::InvalidCatalog(format!("invalid v2 KDF salt: {error}"))
-        })?;
-        if salt.len() != BACKUP_V2_KDF_SALT_LEN {
-            return Err(BackupV2Error::InvalidCatalog(format!(
-                "v2 KDF salt must decode to {BACKUP_V2_KDF_SALT_LEN} bytes"
-            )));
-        }
-        if self.m_cost < 19_456
-            || self.m_cost > 4 * 1024 * 1024
-            || self.t_cost < 2
-            || self.t_cost > 64
-            || self.p_cost == 0
-            || self.p_cost > 16
-            || self.m_cost < 8 * self.p_cost
-        {
-            return Err(BackupV2Error::InvalidCatalog(
-                "v2 KDF parameters are outside the accepted Argon2id bounds".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Derives the 32-byte collection root key: Argon2id(passphrase raw bytes, salt, v0x13).
-    pub fn derive_root_key(
-        &self,
-        passphrase: &RecoveryPassphrase,
-    ) -> Result<Zeroizing<[u8; BACKUP_V2_KEY_LEN]>, BackupV2Error> {
-        self.validate()?;
-        let salt = canonical_base64url_decode(&self.salt).map_err(|error| {
-            BackupV2Error::InvalidCatalog(format!("invalid v2 KDF salt: {error}"))
-        })?;
-        let params = Params::new(self.m_cost, self.t_cost, self.p_cost, Some(32))
-            .map_err(|error| BackupV2Error::Crypto(format!("v2 Argon2id params: {error}")))?;
-        let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-        let mut root = Zeroizing::new([0u8; BACKUP_V2_KEY_LEN]);
-        argon2
-            .hash_password_into(passphrase.as_bytes(), &salt, &mut root[..])
-            .map_err(|error| BackupV2Error::Crypto(format!("v2 Argon2id derivation: {error}")))?;
-        Ok(root)
-    }
 }
 
 /// Catalog entry for one immutable identity snapshot.
@@ -228,7 +147,7 @@ pub struct PrivateDataBlockRef {
 pub struct BackupCatalog {
     /// Always [`PERSON_BACKUP_CATALOG_PROFILE`].
     pub profile: String,
-    /// Collection identifier (also the deterministic access-authority input).
+    /// Collection identifier (the derived backup-set handle).
     pub backup_set_id: String,
     /// Person owning this collection.
     pub person_id: PersonId,
@@ -246,12 +165,12 @@ pub struct BackupCatalog {
     pub private_blocks: Vec<PrivateDataBlockRef>,
     /// Pinned owner authority Ed25519 did:key.
     pub owner_authority: String,
-    /// Optional recovery authority Ed25519 did:key.
-    pub recovery_authority: Option<String>,
-    /// Passphrase-derived read-only collection access authority Ed25519 did:key.
+    /// Required recovery authority Ed25519 did:key.
+    pub recovery_authority: String,
+    /// Read-only collection access authority Ed25519 did:key.
     pub backup_access_authority: String,
-    /// Per-collection KDF parameters and salt.
-    pub kdf: BackupV2KdfParams,
+    /// Canonical unpadded base64url of the 16-byte catalog salt used for the collection root key.
+    pub catalog_salt: String,
     /// Digest of the immediately preceding catalog (None for revision 1).
     pub previous_catalog_digest: Option<String>,
     /// Lowercase hex Ed25519 signature over the canonical unsigned catalog.
@@ -299,6 +218,17 @@ fn validate_backup_set_id(value: &str) -> Result<(), String> {
 fn validate_did_key(field: &str, value: &str) -> Result<(), String> {
     decode_did_key_pubkey(value)
         .map_err(|error| format!("{field} must be an Ed25519 did:key: {error}"))?;
+    Ok(())
+}
+
+fn validate_catalog_salt(value: &str) -> Result<(), String> {
+    let salt = canonical_base64url_decode(value)
+        .map_err(|error| format!("catalog_salt must be canonical unpadded base64url: {error}"))?;
+    if salt.len() != CATALOG_SALT_BYTES {
+        return Err(format!(
+            "catalog_salt must decode to {CATALOG_SALT_BYTES} bytes"
+        ));
+    }
     Ok(())
 }
 
@@ -419,18 +349,18 @@ fn object_context_bytes(
 }
 
 fn object_aad(context: &[u8]) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(BACKUP_V2_OBJECT_AAD_DOMAIN.len() + context.len());
-    aad.extend_from_slice(BACKUP_V2_OBJECT_AAD_DOMAIN);
+    let mut aad = Vec::with_capacity(BACKUP_OBJECT_AAD_DOMAIN.len() + context.len());
+    aad.extend_from_slice(BACKUP_OBJECT_AAD_DOMAIN);
     aad.extend_from_slice(context);
     aad
 }
 
 fn derive_object_key(
-    root_key: &Zeroizing<[u8; 32]>,
+    root_key: &[u8; BACKUP_V2_KEY_LEN],
     context: &[u8],
 ) -> Result<Zeroizing<[u8; 32]>, BackupV2Error> {
-    let mut info = Vec::with_capacity(BACKUP_V2_OBJECT_KEY_INFO.len() + context.len());
-    info.extend_from_slice(BACKUP_V2_OBJECT_KEY_INFO);
+    let mut info = Vec::with_capacity(BACKUP_OBJECT_KEY_INFO.len() + context.len());
+    info.extend_from_slice(BACKUP_OBJECT_KEY_INFO);
     info.extend_from_slice(context);
     let hkdf = Hkdf::<Sha256>::new(None, &root_key[..]);
     let mut key = Zeroizing::new([0u8; BACKUP_V2_KEY_LEN]);
@@ -471,26 +401,27 @@ fn validate_signature_hex(value: &str) -> bool {
 }
 
 impl BackupCatalog {
-    /// Builds a new empty revision-1 catalog and derives its deterministic access authority from
-    /// `passphrase + backup_set_id` via the shared [`BackupAccessAuthority`] helper.
+    /// Builds a new empty revision-1 catalog for the collection identified by `material`.
+    ///
+    /// The backup-set id and access authority are copied from `material` and verified to be stored
+    /// unchanged. `catalog_salt` must be the 16-byte catalog salt that was used to derive
+    /// `material`. Owner, recovery and access authorities must be valid Ed25519 did:keys and
+    /// pairwise distinct. The catalog stores no KDF parameters and no secret material.
     pub fn build(
-        passphrase: &RecoveryPassphrase,
-        backup_set_id: impl Into<String>,
+        material: &CollectionKeyMaterial,
+        catalog_salt: [u8; CATALOG_SALT_BYTES],
         person_id: PersonId,
         owner_authority: impl Into<String>,
-        recovery_authority: Option<String>,
+        recovery_authority: impl Into<String>,
         created_at: impl Into<String>,
     ) -> Result<Self, BackupV2Error> {
-        let backup_set_id = backup_set_id.into();
         let owner_authority = owner_authority.into();
+        let recovery_authority = recovery_authority.into();
         let created_at = created_at.into();
-        validate_backup_set_id(&backup_set_id).map_err(invalid_catalog)?;
         validate_created_at("created_at", &created_at).map_err(invalid_catalog)?;
-        let access_authority = BackupAccessAuthority::derive(passphrase, &backup_set_id)
-            .map_err(|error| BackupV2Error::Crypto(error.to_string()))?;
         let catalog = Self {
             profile: PERSON_BACKUP_CATALOG_PROFILE.into(),
-            backup_set_id,
+            backup_set_id: material.backup_set_id().to_owned(),
             person_id,
             catalog_revision: 1,
             created_at: created_at.clone(),
@@ -500,13 +431,31 @@ impl BackupCatalog {
             private_blocks: Vec::new(),
             owner_authority,
             recovery_authority,
-            backup_access_authority: access_authority.did().to_string(),
-            kdf: BackupV2KdfParams::generate()?,
+            backup_access_authority: material.access_authority().to_owned(),
+            catalog_salt: base64url_encode(&catalog_salt),
             previous_catalog_digest: None,
             owner_signature: None,
         };
         catalog.validate_structure()?;
+        catalog.verify_material_identity(material)?;
         Ok(catalog)
+    }
+
+    fn verify_material_identity(
+        &self,
+        material: &CollectionKeyMaterial,
+    ) -> Result<(), BackupV2Error> {
+        if material.backup_set_id() != self.backup_set_id {
+            return Err(BackupV2Error::MaterialMismatch(
+                "material backup_set_id does not match the catalog".into(),
+            ));
+        }
+        if material.access_authority() != self.backup_access_authority {
+            return Err(BackupV2Error::MaterialMismatch(
+                "material access authority does not match the catalog".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Next revision an appended object must use.
@@ -536,24 +485,26 @@ impl BackupCatalog {
         validate_created_at("created_at", &self.created_at).map_err(invalid_catalog)?;
         validate_created_at("updated_at", &self.updated_at).map_err(invalid_catalog)?;
         validate_did_key("owner_authority", &self.owner_authority).map_err(invalid_catalog)?;
-        if let Some(recovery_authority) = &self.recovery_authority {
-            validate_did_key("recovery_authority", recovery_authority).map_err(invalid_catalog)?;
-            if recovery_authority == &self.owner_authority {
-                return Err(invalid_catalog(
-                    "recovery_authority must differ from owner_authority",
-                ));
-            }
+        validate_did_key("recovery_authority", &self.recovery_authority)
+            .map_err(invalid_catalog)?;
+        if self.recovery_authority == self.owner_authority {
+            return Err(invalid_catalog(
+                "recovery_authority must differ from owner_authority",
+            ));
         }
         validate_did_key("backup_access_authority", &self.backup_access_authority)
             .map_err(invalid_catalog)?;
-        if self.backup_access_authority == self.owner_authority
-            || self.recovery_authority.as_deref() == Some(self.backup_access_authority.as_str())
-        {
+        if self.backup_access_authority == self.owner_authority {
             return Err(invalid_catalog(
-                "backup_access_authority must differ from owner_authority and recovery_authority",
+                "backup_access_authority must differ from owner_authority",
             ));
         }
-        self.kdf.validate()?;
+        if self.backup_access_authority == self.recovery_authority {
+            return Err(invalid_catalog(
+                "backup_access_authority must differ from recovery_authority",
+            ));
+        }
+        validate_catalog_salt(&self.catalog_salt).map_err(invalid_catalog)?;
         if let Some(previous_catalog_digest) = &self.previous_catalog_digest {
             validate_digest("previous_catalog_digest", previous_catalog_digest)
                 .map_err(invalid_catalog)?;
@@ -706,7 +657,7 @@ impl BackupCatalog {
     }
 
     /// Exact UTF-8 bytes signed by the catalog authority (all lines LF-terminated):
-    /// `PersonBackupCatalog-v2-owner\n{backup_set_id}\n{catalog_revision}\n{catalog_digest}\n{owner_authority}\n`.
+    /// `aimail.person-backup.catalog-signature\n{backup_set_id}\n{catalog_revision}\n{catalog_digest}\n{owner_authority}\n`.
     pub fn owner_signing_input(&self) -> Result<Vec<u8>, BackupV2Error> {
         self.validate_structure()?;
         let digest = self.catalog_digest()?;
@@ -726,7 +677,7 @@ impl BackupCatalog {
     /// Seals this catalog by attaching and immediately verifying an owner signature.
     pub fn seal(&mut self, authority: &str, signature: &[u8]) -> Result<(), BackupV2Error> {
         let is_owner = authority == self.owner_authority;
-        let is_recovery = self.recovery_authority.as_deref() == Some(authority);
+        let is_recovery = authority == self.recovery_authority;
         if !is_owner && !is_recovery {
             return Err(BackupV2Error::CatalogSignature(
                 "catalog signature authority must equal owner_authority or recovery_authority"
@@ -782,8 +733,9 @@ impl BackupCatalog {
         match self.verify_owner_signature() {
             Ok(()) => Ok(()),
             Err(owner_error) => {
-                if let Some(recovery_authority) = self.recovery_authority.as_deref()
-                    && self.verify_owner_signature_with(recovery_authority).is_ok()
+                if self
+                    .verify_owner_signature_with(&self.recovery_authority)
+                    .is_ok()
                 {
                     return Ok(());
                 }
@@ -950,7 +902,7 @@ impl BackupCatalog {
     /// Seals a new identity snapshot at `catalog_revision + 1` for this catalog.
     pub fn seal_identity_snapshot(
         &self,
-        passphrase: &RecoveryPassphrase,
+        material: &CollectionKeyMaterial,
         host_id: impl Into<String>,
         identity_version: u64,
         parent_version: Option<u64>,
@@ -959,7 +911,7 @@ impl BackupCatalog {
     ) -> Result<IdentitySnapshot, BackupV2Error> {
         IdentitySnapshot::seal(
             self,
-            passphrase,
+            material,
             host_id,
             identity_version,
             parent_version,
@@ -971,14 +923,14 @@ impl BackupCatalog {
     /// Seals a new private data block at `catalog_revision + 1` for this catalog.
     pub fn seal_private_block(
         &self,
-        passphrase: &RecoveryPassphrase,
+        material: &CollectionKeyMaterial,
         date: impl Into<String>,
         timezone: impl Into<String>,
         sequence: u64,
         created_at: impl Into<String>,
         data: serde_json::Value,
     ) -> Result<PrivateDataBlock, BackupV2Error> {
-        PrivateDataBlock::seal(self, passphrase, date, timezone, sequence, created_at, data)
+        PrivateDataBlock::seal(self, material, date, timezone, sequence, created_at, data)
     }
 }
 
@@ -1121,7 +1073,7 @@ impl IdentitySnapshot {
     #[allow(clippy::too_many_arguments)]
     pub fn seal(
         catalog: &BackupCatalog,
-        passphrase: &RecoveryPassphrase,
+        material: &CollectionKeyMaterial,
         host_id: impl Into<String>,
         identity_version: u64,
         parent_version: Option<u64>,
@@ -1129,6 +1081,7 @@ impl IdentitySnapshot {
         snapshot: BackupStoreSnapshot,
     ) -> Result<Self, BackupV2Error> {
         catalog.validate_structure()?;
+        catalog.verify_material_identity(material)?;
         let host_id = host_id.into();
         let created_at = created_at.into();
         let catalog_revision = catalog.next_catalog_revision()?;
@@ -1170,8 +1123,7 @@ impl IdentitySnapshot {
             size,
         );
         let aad = object_aad(&context);
-        let root = catalog.kdf.derive_root_key(passphrase)?;
-        let key = derive_object_key(&root, &context)?;
+        let key = derive_object_key(material.root_key(), &context)?;
         let ciphertext = encrypt_aead(&key, &nonce_bytes, &plaintext, &aad)
             .map_err(|error| BackupV2Error::Crypto(error.to_string()))?;
         let snapshot = Self {
@@ -1192,18 +1144,20 @@ impl IdentitySnapshot {
         Ok(snapshot)
     }
 
-    /// Opens and authenticates this snapshot against `catalog` and the recovery passphrase.
+    /// Opens and authenticates this snapshot against `catalog` and the collection key material.
     ///
-    /// Requires a valid signed catalog and an exact matching catalog reference (same host,
-    /// version, digest, size, created_at, parent_version and catalog_revision).
+    /// Requires a valid signed catalog, material whose backup-set id and access authority match the
+    /// catalog, and an exact matching catalog reference (same host, version, digest, size,
+    /// created_at, parent_version and catalog_revision).
     pub fn open(
         &self,
-        passphrase: &RecoveryPassphrase,
+        material: &CollectionKeyMaterial,
         catalog: &BackupCatalog,
     ) -> Result<IdentitySnapshotPayload, BackupV2Error> {
         self.validate_structure()?;
         catalog.validate_structure()?;
         catalog.verify_owner_or_recovery_signature()?;
+        catalog.verify_material_identity(material)?;
         if catalog.backup_set_id != self.backup_set_id || catalog.person_id != self.person_id {
             return Err(BackupV2Error::CatalogLookup(
                 "snapshot backup_set_id/person_id does not match catalog".into(),
@@ -1229,8 +1183,7 @@ impl IdentitySnapshot {
         }
         let context = self.aad_context()?;
         let aad = object_aad(&context);
-        let root = catalog.kdf.derive_root_key(passphrase)?;
-        let key = derive_object_key(&root, &context)?;
+        let key = derive_object_key(material.root_key(), &context)?;
         let nonce = decode_nonce(&self.nonce, invalid_snapshot)?;
         let ciphertext = decode_ciphertext(&self.ciphertext, invalid_snapshot)?;
         let plaintext = decrypt_aead(&key, &nonce, &ciphertext, &aad)
@@ -1396,7 +1349,7 @@ impl PrivateDataBlock {
     /// Seals one independent private data block at the catalog's next revision.
     pub fn seal(
         catalog: &BackupCatalog,
-        passphrase: &RecoveryPassphrase,
+        material: &CollectionKeyMaterial,
         date: impl Into<String>,
         timezone: impl Into<String>,
         sequence: u64,
@@ -1404,6 +1357,7 @@ impl PrivateDataBlock {
         data: serde_json::Value,
     ) -> Result<Self, BackupV2Error> {
         catalog.validate_structure()?;
+        catalog.verify_material_identity(material)?;
         let date = date.into();
         let timezone = timezone.into();
         let created_at = created_at.into();
@@ -1446,8 +1400,7 @@ impl PrivateDataBlock {
             size,
         );
         let aad = object_aad(&context);
-        let root = catalog.kdf.derive_root_key(passphrase)?;
-        let key = derive_object_key(&root, &context)?;
+        let key = derive_object_key(material.root_key(), &context)?;
         let ciphertext = encrypt_aead(&key, &nonce_bytes, &plaintext, &aad)
             .map_err(|error| BackupV2Error::Crypto(error.to_string()))?;
         let block = Self {
@@ -1471,12 +1424,13 @@ impl PrivateDataBlock {
     /// Opens and authenticates this private data block against the signed catalog.
     pub fn open(
         &self,
-        passphrase: &RecoveryPassphrase,
+        material: &CollectionKeyMaterial,
         catalog: &BackupCatalog,
     ) -> Result<PrivateDataBlockPayload, BackupV2Error> {
         self.validate_structure()?;
         catalog.validate_structure()?;
         catalog.verify_owner_or_recovery_signature()?;
+        catalog.verify_material_identity(material)?;
         if catalog.backup_set_id != self.backup_set_id || catalog.person_id != self.person_id {
             return Err(BackupV2Error::CatalogLookup(
                 "private block backup_set_id/person_id does not match catalog".into(),
@@ -1503,8 +1457,7 @@ impl PrivateDataBlock {
         }
         let context = self.aad_context();
         let aad = object_aad(&context);
-        let root = catalog.kdf.derive_root_key(passphrase)?;
-        let key = derive_object_key(&root, &context)?;
+        let key = derive_object_key(material.root_key(), &context)?;
         let nonce = decode_nonce(&self.nonce, invalid_block)?;
         let ciphertext = decode_ciphertext(&self.ciphertext, invalid_block)?;
         let plaintext = decrypt_aead(&key, &nonce, &ciphertext, &aad)

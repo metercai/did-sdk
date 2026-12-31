@@ -29,6 +29,11 @@
 //! only the derived material in zeroizing memory for the lifetime of the value; it has no
 //! `Serialize` implementation and its `Debug` redacts the seeds and root key.
 //!
+//! The access seed also signs access requests through
+//! [`CollectionKeyMaterial::sign_access_request`] and
+//! [`CollectionKeyMaterial::sign_access_request_hex`]. Signing adds no secret type, persistence or
+//! serializable state.
+//!
 //! [`RecoveryQr`] is the one recovery QR format. Its header is the fixed two bytes `0x41 0x51`;
 //! there is no version suffix or alternate layout:
 //!
@@ -60,7 +65,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::crypto::ed25519::public_key_from_seed;
+use crate::crypto::ed25519::{public_key_from_seed, sign_with_seed};
 use crate::crypto::encode_did_key;
 use crate::keyvault_core::sd::{base64url_encode, canonical_base64url_decode};
 use crate::nickname::CanonicalNickname;
@@ -343,6 +348,24 @@ impl CollectionKeyMaterial {
     #[must_use]
     pub fn access_authority(&self) -> &str {
         &self.access_authority
+    }
+
+    /// Signs an access-request message with the collection access authority.
+    ///
+    /// The Ed25519 signature uses the existing derived access seed, which is never exposed or
+    /// persisted. Callers must apply their own domain separation to access-request messages.
+    #[must_use]
+    pub fn sign_access_request(&self, message: &[u8]) -> [u8; 64] {
+        let signature = sign_with_seed(self.access_seed(), message);
+        let mut signature_bytes = [0u8; 64];
+        signature_bytes.copy_from_slice(&signature);
+        signature_bytes
+    }
+
+    /// Lowercase hexadecimal form of [`Self::sign_access_request`].
+    #[must_use]
+    pub fn sign_access_request_hex(&self, message: &[u8]) -> String {
+        hex::encode(self.sign_access_request(message))
     }
 
     /// 32-byte collection root key bound to the catalog salt.
@@ -962,6 +985,34 @@ mod tests {
         assert!(!debug.contains(&hex::encode(material.root_key())));
         assert!(debug.contains(material.backup_set_id()));
         assert!(debug.contains(material.access_authority()));
+    }
+
+    #[test]
+    fn access_request_signing_uses_the_access_seed_without_exposing_it() {
+        use crate::crypto::ed25519::verify;
+
+        let passphrase = ExistingPassphrase::new(PASSPHRASE);
+        let material = test_cost_material(NICKNAME, &passphrase, &unlock(0x42), &CATALOG_SALT);
+        let message = b"aimail.person-backup.access-request\ncollection-read";
+        let signature = material.sign_access_request(message);
+        let public_key = public_key_from_seed(material.access_seed());
+
+        assert_eq!(signature.len(), 64);
+        assert!(verify(&public_key, message, &signature));
+        assert_eq!(
+            material.sign_access_request_hex(message),
+            hex::encode(signature)
+        );
+        assert_eq!(material.sign_access_request_hex(message).len(), 128);
+        assert_eq!(material.sign_access_request(message), signature);
+        assert_ne!(
+            material.sign_access_request(b"different message"),
+            signature
+        );
+
+        let debug = format!("{material:?}");
+        assert!(!debug.contains(&hex::encode(material.access_seed())));
+        assert!(!debug.contains(&hex::encode(signature)));
     }
 
     #[test]
