@@ -187,9 +187,10 @@ impl RecoveryFactorError {
 
 /// A 32-byte `K_unlock` secret.
 ///
-/// Only [`KUnlock::generate`] can create a value through the public API. The bytes are private,
-/// zeroized on drop, never rendered by `Debug`, and this type is neither `Clone` nor
-/// serializable.
+/// New collections use [`KUnlock::generate`]. [`KUnlock::from_device_store_bytes`] exists only
+/// to reload the same secret from a device-bound protected store; it must never be used to
+/// persist or transfer the secret anywhere else. The bytes are private, zeroized on drop, never
+/// rendered by `Debug`, and this type is neither `Clone` nor serializable.
 pub struct KUnlock(Zeroizing<[u8; K_UNLOCK_BYTES]>);
 
 impl KUnlock {
@@ -198,6 +199,23 @@ impl KUnlock {
         let mut unlock = Self(Zeroizing::new([0u8; K_UNLOCK_BYTES]));
         getrandom::fill(&mut unlock.0[..]).map_err(|_| RecoveryFactorError::EntropyUnavailable)?;
         Ok(unlock)
+    }
+
+    /// Copies the secret bytes for storage in a device-bound, non-exported protected store.
+    ///
+    /// The copy is zeroizing. Callers must not write it to ordinary application storage, logs,
+    /// backups, snapshots or any exported key vault.
+    #[must_use]
+    pub fn copy_for_device_store(&self) -> Zeroizing<[u8; K_UNLOCK_BYTES]> {
+        Zeroizing::new(*self.as_bytes())
+    }
+
+    /// Reloads a `K_unlock` previously copied for a device-bound protected store.
+    ///
+    /// This constructor is not for creating a new collection; use [`Self::generate`] for that.
+    #[must_use]
+    pub fn from_device_store_bytes(bytes: [u8; K_UNLOCK_BYTES]) -> Self {
+        Self::from_bytes(bytes)
     }
 
     pub(crate) fn from_bytes(bytes: [u8; K_UNLOCK_BYTES]) -> Self {
@@ -850,6 +868,17 @@ mod tests {
         let debug = format!("{fixed:?}");
         assert_eq!(debug, "KUnlock(<redacted>)");
         assert!(!debug.contains("abababab"));
+    }
+
+    #[test]
+    fn kunlock_device_store_roundtrip_keeps_exact_bytes_private_in_debug() {
+        let unlock = KUnlock::generate().unwrap();
+        let bytes = unlock.copy_for_device_store();
+        let restored = KUnlock::from_device_store_bytes(*bytes);
+        assert_eq!(unlock.as_bytes(), restored.as_bytes());
+        let debug = format!("{restored:?}");
+        assert_eq!(debug, "KUnlock(<redacted>)");
+        assert!(!debug.contains(&hex::encode(unlock.as_bytes())));
     }
 
     #[test]
