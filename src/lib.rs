@@ -16,7 +16,6 @@ pub mod host;
 pub mod issuance_policy;
 pub mod issuance_v2;
 pub mod keyvault_core;
-pub mod migration;
 pub mod nickname;
 pub mod passphrase;
 pub mod person;
@@ -83,15 +82,6 @@ pub use issuance_policy::{
     IssuancePolicy, IssuancePolicyContext, IssuancePolicyDecision, IssuancePolicyError,
     IssuancePolicyRef, IssuancePolicyRegistry, IssuanceReason, effective_valid_until,
     evaluate_optional_registry,
-};
-pub use migration::{
-    MigrationGrantAction, MigrationGrantError, MigrationGrantSignatures, MigrationGrantSignerRole,
-    MigrationNewHost, MigrationOldHost, PERSON_HOST_MIGRATION_GRANT_PROFILE,
-    PERSON_HOST_MIGRATION_GRANT_SIGNING_DOMAIN, PersonHostMigrationGrant,
-    PersonIdentityReissueDecision, PersonIdentityReissueError, PersonIdentityReissueInput,
-    PersonIdentityReissuePlan, PersonServiceRelationshipReissueDecision,
-    PersonServiceRelationshipReissueError, PersonServiceRelationshipReissueInput,
-    PersonServiceRelationshipReissuePlan,
 };
 pub use nickname::{CanonicalNickname, NICKNAME_MAX_SCALARS, NICKNAME_MIN_SCALARS, NicknameError};
 pub use passphrase::{

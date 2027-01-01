@@ -38,10 +38,6 @@ pub enum IssuanceReason {
     Ordinary,
     /// Ordinary first issuance through the v2 unified pipeline.
     Fresh,
-    /// Reissue after a Host migration grant (Provider/Service/Gateway policy may differ).
-    HostMigrationReissue,
-    /// Reissue for a claim upgrade with reason-specific evidence.
-    ClaimUpgrade,
     /// Reissue for renewal with reason-specific evidence.
     Renewal,
 }
@@ -114,17 +110,12 @@ pub struct IssuancePolicyContext {
     pub credential_type: String,
     /// Why this issuance is happening. Existing pre-v2 paths default to
     /// [`IssuanceReason::Ordinary`]; v2 Fresh sets [`IssuanceReason::Fresh`], and
-    /// v2 reissue paths carry their exact reason (`HostMigrationReissue`,
-    /// `ClaimUpgrade` or `Renewal`).
+    /// v2 reissue paths carry their exact reason (`Renewal`).
     pub issuance_reason: IssuanceReason,
     /// Predecessor credential replaced by a v2 Reissue.
     pub predecessor: Option<crate::issuance_v2::PredecessorCredentialRef>,
-    /// Host-migration grant id for a v2 `HostMigrationReissue`.
-    pub migration_id: Option<String>,
-    /// Complete grant/evidence digest for a v2 Reissue.
+    /// Complete authorization/evidence digest for a v2 Reissue.
     pub authorization_digest: Option<String>,
-    /// New Host target for a v2 `HostMigrationReissue`.
-    pub expected_new_host: Option<crate::host::HostRef>,
 }
 
 impl IssuancePolicyContext {
@@ -152,14 +143,12 @@ impl IssuancePolicyContext {
             credential_type: credential_type.into(),
             issuance_reason: IssuanceReason::Ordinary,
             predecessor: None,
-            migration_id: None,
             authorization_digest: None,
-            expected_new_host: None,
         }
     }
 
-    /// Sets the issuance reason so issuer policies can distinguish ordinary issuance from a
-    /// host-migration reissue.
+    /// Sets the issuance reason so issuer policies can distinguish ordinary
+    /// issuance from a v2 Fresh or Renewal issuance.
     #[must_use]
     pub fn with_issuance_reason(mut self, issuance_reason: IssuanceReason) -> Self {
         self.issuance_reason = issuance_reason;
@@ -647,13 +636,28 @@ mod tests {
     }
 
     #[test]
-    fn issuance_reason_defaults_to_ordinary_and_can_be_set_for_migration() {
+    fn issuance_reason_defaults_to_ordinary_and_can_be_set_for_renewal() {
         let ctx = context();
         assert_eq!(ctx.issuance_reason, IssuanceReason::Ordinary);
-        let migration = ctx.with_issuance_reason(IssuanceReason::HostMigrationReissue);
-        assert_eq!(
-            migration.issuance_reason,
-            IssuanceReason::HostMigrationReissue
-        );
+        let renewal = ctx.with_issuance_reason(IssuanceReason::Renewal);
+        assert_eq!(renewal.issuance_reason, IssuanceReason::Renewal);
+    }
+
+    #[test]
+    fn removed_legacy_reasons_are_not_accepted_on_the_wire() {
+        assert!(matches!(
+            serde_json::from_str::<IssuanceReason>("\"ordinary\""),
+            Ok(IssuanceReason::Ordinary)
+        ));
+        assert!(matches!(
+            serde_json::from_str::<IssuanceReason>("\"fresh\""),
+            Ok(IssuanceReason::Fresh)
+        ));
+        assert!(matches!(
+            serde_json::from_str::<IssuanceReason>("\"renewal\""),
+            Ok(IssuanceReason::Renewal)
+        ));
+        assert!(serde_json::from_str::<IssuanceReason>("\"host_migration_reissue\"").is_err());
+        assert!(serde_json::from_str::<IssuanceReason>("\"claim_upgrade\"").is_err());
     }
 }

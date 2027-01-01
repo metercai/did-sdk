@@ -11,10 +11,8 @@ use async_trait::async_trait;
 use did_sdk::issuance_v2::{
     IssuanceAnchorMode, IssuanceOrigin, IssuanceRequest, IssuanceV2Error, PredecessorCredentialRef,
     ProfileReissueDispatcher, ReissueAuthorization, ReissueSuccessor, ReissueValidator,
-    host_migration_grant_digest,
 };
 use did_sdk::keyvault_core::MemoryKeystore;
-use did_sdk::migration::{MigrationGrantAction, MigrationNewHost, MigrationOldHost};
 use did_sdk::server_request::AutoConfirmHandler;
 use did_sdk::{
     AnchorIntent, CredentialAnchorProvider, CredentialIssuer, DidSdk, DidSdkConfig, DidSdkError,
@@ -22,7 +20,6 @@ use did_sdk::{
     IssuancePolicyDecision, IssuancePolicyError, IssuancePolicyRef, IssuancePolicyRegistry,
     ServiceCredentialRequest, Signature, SigningContext, build_did_sdk_with_vault, host, vc_hash,
 };
-use did_sdk::{PersonHostMigrationGrant, PersonId};
 use secrecy::SecretString;
 use serde_json::{Value, json};
 
@@ -283,21 +280,9 @@ fn predecessor(issuer: &str) -> PredecessorCredentialRef {
     PredecessorCredentialRef::new("ab".repeat(32), "anchor:old", issuer).unwrap()
 }
 
-fn expected_new_host() -> host::HostRef {
-    host::HostRef {
-        host_id: host::host_id_from_key_seed(&[0x42; 32]),
-        host_key_binding_hash: format!("blake2b:{}", "cd".repeat(32)),
-    }
-}
-
-fn host_migration_authorization(issuer: &str) -> ReissueAuthorization {
-    ReissueAuthorization::host_migration(
-        predecessor(issuer),
-        "migration-v2-1",
-        format!("blake2b:{}", "ef".repeat(32)),
-        expected_new_host(),
-    )
-    .unwrap()
+fn renewal_authorization(issuer: &str) -> ReissueAuthorization {
+    ReissueAuthorization::renewal(predecessor(issuer), format!("blake2b:{}", "ef".repeat(32)))
+        .unwrap()
 }
 
 const EMAIL_ANCHOR_ID: &str = "anchor:email-preserved-1";
@@ -384,9 +369,7 @@ async fn fresh_issuance_uses_shared_policy_context_and_returns_fresh_receipt() {
     assert_eq!(result.receipt.policy_version, 7);
     assert_eq!(result.receipt.profile, PROFILE);
     assert!(result.receipt.predecessor.is_none());
-    assert!(result.receipt.migration_id.is_none());
     assert!(result.receipt.authorization_digest.is_none());
-    assert!(result.receipt.expected_new_host.is_none());
     assert_eq!(result.receipt.effective_valid_until, Some(1_900_000_000));
     assert_eq!(result.receipt.new_credential.issuer, did);
     assert_eq!(
@@ -424,9 +407,12 @@ async fn fresh_issuance_uses_shared_policy_context_and_returns_fresh_receipt() {
     assert_eq!(context.requested_valid_until, Some(2_051_222_400));
     assert_eq!(context.attribute("display_name"), Some("Alice"));
     assert!(context.predecessor.is_none());
-    assert!(context.migration_id.is_none());
     assert!(context.authorization_digest.is_none());
-    assert!(context.expected_new_host.is_none());
+
+    // Fresh receipts no longer carry Host-migration-only fields.
+    let receipt_value = serde_json::to_value(&result.receipt).unwrap();
+    assert!(receipt_value.get("migration_id").is_none());
+    assert!(receipt_value.get("expected_new_host").is_none());
 
     // The receipt survives wire serialization with its reason and policy identity.
     let roundtrip: did_sdk::issuance_v2::IssuanceReceipt =
@@ -454,7 +440,7 @@ async fn reissue_uses_same_policy_context_and_returns_predecessor_and_anchor_rec
         claims(Some(&new_host), "Alice on new host"),
         Some(2_000_000_000),
     );
-    let authorization = host_migration_authorization(&did);
+    let authorization = renewal_authorization(&did);
     let request =
         IssuanceRequest::reissue_intent(&did, PROFILE, CREDENTIAL_TYPE, authorization.clone())
             .unwrap();
@@ -466,23 +452,15 @@ async fn reissue_uses_same_policy_context_and_returns_predecessor_and_anchor_rec
     assert_eq!(validator.calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         authorized.policy_context().issuance_reason(),
-        did_sdk::IssuanceReason::HostMigrationReissue
+        did_sdk::IssuanceReason::Renewal
     );
     assert_eq!(
         authorized.policy_context().predecessor(),
         Some(&authorization.predecessor)
     );
     assert_eq!(
-        authorized.policy_context().migration_id(),
-        Some("migration-v2-1")
-    );
-    assert_eq!(
-        authorized.policy_context().grant_digest(),
+        authorized.policy_context().authorization_digest(),
         Some(authorization.authorization_digest.as_str())
-    );
-    assert_eq!(
-        authorized.policy_context().expected_new_host(),
-        Some(&expected_new_host())
     );
 
     let result = sdk
@@ -493,21 +471,16 @@ async fn reissue_uses_same_policy_context_and_returns_predecessor_and_anchor_rec
     assert_eq!(anchor.create_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         result.receipt.issuance_reason,
-        did_sdk::IssuanceReason::HostMigrationReissue
+        did_sdk::IssuanceReason::Renewal
     );
     assert_eq!(
         result.receipt.predecessor.as_ref(),
         Some(&authorization.predecessor)
     );
     assert_eq!(
-        result.receipt.migration_id.as_deref(),
-        Some("migration-v2-1")
-    );
-    assert_eq!(
         result.receipt.authorization_digest.as_deref(),
         Some(authorization.authorization_digest.as_str())
     );
-    assert_eq!(result.receipt.expected_new_host, Some(expected_new_host()));
     assert_eq!(result.receipt.new_credential.issuer, did);
     assert_eq!(
         result.receipt.new_credential.vc_hash,
@@ -528,20 +501,15 @@ async fn reissue_uses_same_policy_context_and_returns_predecessor_and_anchor_rec
     let contexts = policy.contexts();
     assert_eq!(contexts.len(), 1);
     let context = &contexts[0];
-    assert_eq!(
-        context.issuance_reason,
-        did_sdk::IssuanceReason::HostMigrationReissue
-    );
+    assert_eq!(context.issuance_reason, did_sdk::IssuanceReason::Renewal);
     assert_eq!(
         context.predecessor.as_ref(),
         Some(&authorization.predecessor)
     );
-    assert_eq!(context.migration_id.as_deref(), Some("migration-v2-1"));
     assert_eq!(
         context.authorization_digest.as_deref(),
         Some(authorization.authorization_digest.as_str())
     );
-    assert_eq!(context.expected_new_host, Some(expected_new_host()));
     // One policy evaluation for both dispatch and signing; signing cannot re-evaluate with a Fresh context.
     assert_eq!(context.issuance_reason, result.receipt.issuance_reason);
 }
@@ -562,7 +530,7 @@ async fn dispatcher_rejects_crossed_origins_and_wrong_validator_profile() {
         Err(IssuanceV2Error::InvalidOrigin(_))
     ));
 
-    let authorization = host_migration_authorization(&did);
+    let authorization = renewal_authorization(&did);
     let reissue =
         IssuanceRequest::reissue_intent(&did, PROFILE, CREDENTIAL_TYPE, authorization.clone())
             .unwrap();
@@ -581,13 +549,11 @@ async fn dispatcher_rejects_crossed_origins_and_wrong_validator_profile() {
     ));
     assert_eq!(wrong_validator.calls.load(Ordering::SeqCst), 0);
 
-    // A HostMigrationReissue without its required migration id fails before policy/validator work.
+    // A malformed Renewal authorization fails before policy/validator work.
     let bad_authorization = ReissueAuthorization {
-        reason: did_sdk::IssuanceReason::HostMigrationReissue,
+        reason: did_sdk::IssuanceReason::Renewal,
         predecessor: predecessor(&did),
-        authorization_digest: format!("blake2b:{}", "ef".repeat(32)),
-        migration_id: None,
-        expected_new_host: Some(expected_new_host()),
+        authorization_digest: "not-a-digest".into(),
     };
     let bad_origin = IssuanceOrigin::Reissue {
         authorization: bad_authorization,
@@ -675,7 +641,7 @@ async fn missing_unknown_or_denying_policy_fails_closed_and_signing_rechecks_ins
     sdk.set_issuance_policy_registry(fresh_only_registry.clone());
     let dispatcher = sdk.issuance_v2_dispatcher().unwrap();
     let validator = FixedSuccessorValidator::new(PROFILE, claims(None, "Alice"), None);
-    let authorization = host_migration_authorization(&did);
+    let authorization = renewal_authorization(&did);
     let reissue =
         IssuanceRequest::reissue_intent(&did, PROFILE, CREDENTIAL_TYPE, authorization).unwrap();
     assert!(matches!(
@@ -723,7 +689,7 @@ async fn missing_unknown_or_denying_policy_fails_closed_and_signing_rechecks_ins
 }
 
 #[tokio::test]
-async fn claim_upgrade_and_renewal_reasons_share_the_reissue_pipeline_and_receipts() {
+async fn renewal_reason_shares_the_reissue_pipeline_and_receipts() {
     let dir = tempfile::tempdir().unwrap();
     let sdk = sdk(dir.path());
     sdk.set_request_handler(Arc::new(AutoConfirmHandler));
@@ -739,80 +705,64 @@ async fn claim_upgrade_and_renewal_reasons_share_the_reissue_pipeline_and_receip
     let anchor = TestAnchorProvider::new();
     let validator =
         FixedSuccessorValidator::new(PROFILE, claims(None, "Alice"), Some(1_999_999_999));
-
-    let cases = [
-        (
-            ReissueAuthorization::claim_upgrade(
-                predecessor(&did),
-                format!("blake2b:{}", "11".repeat(32)),
-            )
-            .unwrap(),
-            did_sdk::IssuanceReason::ClaimUpgrade,
-        ),
-        (
-            ReissueAuthorization::renewal(
-                predecessor(&did),
-                format!("blake2b:{}", "22".repeat(32)),
-            )
-            .unwrap(),
-            did_sdk::IssuanceReason::Renewal,
-        ),
-    ];
-
-    for (authorization, reason) in cases {
-        let request =
-            IssuanceRequest::reissue_intent(&did, PROFILE, CREDENTIAL_TYPE, authorization.clone())
-                .unwrap();
-        let authorized = dispatcher
-            .authorize_reissue(request, &validator, &())
-            .await
+    let authorization =
+        ReissueAuthorization::renewal(predecessor(&did), format!("blake2b:{}", "22".repeat(32)))
             .unwrap();
-        assert_eq!(authorized.policy_context().issuance_reason(), reason);
-        assert_eq!(
-            authorized.policy_context().predecessor(),
-            Some(&authorization.predecessor)
-        );
-        assert!(authorized.policy_context().migration_id().is_none());
-        assert_eq!(
-            authorized.policy_context().grant_digest(),
-            Some(authorization.authorization_digest.as_str())
-        );
-        assert!(authorized.policy_context().expected_new_host().is_none());
 
-        let result = sdk
-            .issue_authorized_v2(issuer.clone(), authorized, Some(anchor.clone()))
-            .await
+    let request =
+        IssuanceRequest::reissue_intent(&did, PROFILE, CREDENTIAL_TYPE, authorization.clone())
             .unwrap();
-        assert_eq!(result.receipt.issuance_reason, reason);
-        assert_eq!(
-            result.receipt.predecessor.as_ref(),
-            Some(&authorization.predecessor)
-        );
-        assert_eq!(
-            result.receipt.authorization_digest.as_deref(),
-            Some(authorization.authorization_digest.as_str())
-        );
-        assert!(result.receipt.migration_id.is_none());
-        assert!(result.receipt.expected_new_host.is_none());
-        assert!(result.receipt.new_anchor.is_some());
-    }
-
-    assert_eq!(issuer.sign_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(anchor.create_calls.load(Ordering::SeqCst), 2);
-    let contexts = policy.contexts();
-    assert_eq!(contexts.len(), 2);
+    let authorized = dispatcher
+        .authorize_reissue(request, &validator, &())
+        .await
+        .unwrap();
     assert_eq!(
-        contexts[0].issuance_reason,
-        did_sdk::IssuanceReason::ClaimUpgrade
+        authorized.policy_context().issuance_reason(),
+        did_sdk::IssuanceReason::Renewal
     );
     assert_eq!(
-        contexts[1].issuance_reason,
+        authorized.policy_context().predecessor(),
+        Some(&authorization.predecessor)
+    );
+    assert_eq!(
+        authorized.policy_context().authorization_digest(),
+        Some(authorization.authorization_digest.as_str())
+    );
+
+    let result = sdk
+        .issue_authorized_v2(issuer.clone(), authorized, Some(anchor.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.receipt.issuance_reason,
         did_sdk::IssuanceReason::Renewal
+    );
+    assert_eq!(
+        result.receipt.predecessor.as_ref(),
+        Some(&authorization.predecessor)
+    );
+    assert_eq!(
+        result.receipt.authorization_digest.as_deref(),
+        Some(authorization.authorization_digest.as_str())
+    );
+    assert!(result.receipt.new_anchor.is_some());
+
+    assert_eq!(issuer.sign_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(anchor.create_calls.load(Ordering::SeqCst), 1);
+    let contexts = policy.contexts();
+    assert_eq!(contexts.len(), 1);
+    assert_eq!(
+        contexts[0].issuance_reason,
+        did_sdk::IssuanceReason::Renewal
+    );
+    assert_eq!(
+        contexts[0].authorization_digest.as_deref(),
+        Some(authorization.authorization_digest.as_str())
     );
 }
 
 #[test]
-fn metadata_validation_and_host_migration_grant_digest_are_consistent() {
+fn metadata_validation_rejects_non_reissue_reasons_and_bad_digests() {
     assert!(matches!(
         PredecessorCredentialRef::new("not-a-hash", "anchor:old", "did:web:provider.example"),
         Err(IssuanceV2Error::InvalidPredecessor(_))
@@ -820,94 +770,47 @@ fn metadata_validation_and_host_migration_grant_digest_are_consistent() {
     let predecessor =
         PredecessorCredentialRef::new("ab".repeat(32), "anchor:old", "did:web:provider.example")
             .unwrap();
-    assert!(ReissueAuthorization::claim_upgrade(predecessor, "not-a-digest").is_err());
-    assert!(
-        ReissueAuthorization::host_migration(
-            PredecessorCredentialRef::new(
-                "ab".repeat(32),
-                "anchor:old",
-                "did:web:provider.example"
-            )
-            .unwrap(),
-            "",
-            format!("blake2b:{}", "ef".repeat(32)),
-            expected_new_host(),
-        )
-        .is_err()
-    );
-    assert!(
-        ReissueAuthorization {
-            reason: did_sdk::IssuanceReason::Fresh,
-            predecessor: PredecessorCredentialRef::new(
-                "ab".repeat(32),
-                "anchor:old",
-                "did:web:provider.example",
-            )
-            .unwrap(),
-            authorization_digest: format!("blake2b:{}", "ef".repeat(32)),
-            migration_id: None,
-            expected_new_host: None,
-        }
-        .validate()
-        .is_err()
-    );
+    let digest = format!("blake2b:{}", "ef".repeat(32));
+    assert!(ReissueAuthorization::renewal(predecessor.clone(), "not-a-digest").is_err());
+    assert!(ReissueAuthorization::renewal(predecessor.clone(), digest.clone()).is_ok());
+    for reason in [
+        did_sdk::IssuanceReason::Fresh,
+        did_sdk::IssuanceReason::Ordinary,
+    ] {
+        assert!(
+            ReissueAuthorization {
+                reason,
+                predecessor: predecessor.clone(),
+                authorization_digest: digest.clone(),
+            }
+            .validate()
+            .is_err()
+        );
+    }
+}
 
-    let person_id = PersonId::parse("person:0123456789abcdef0123456789abcdef").unwrap();
-    let binding_hash = format!("blake2b:{}", "cd".repeat(32));
-    let grant = PersonHostMigrationGrant::new(
-        "migration-digest-1",
-        person_id,
-        MigrationOldHost {
-            host_id: host::host_id_from_key_seed(&[1; 32]),
-            host_key_binding_hash: binding_hash.clone(),
-            person_authority: host::host_id_from_key_seed(&[2; 32]),
-            credential_anchor_refs: Vec::new(),
-        },
-        MigrationNewHost {
-            host_id: host::host_id_from_key_seed(&[3; 32]),
-            host_key_binding_hash: binding_hash,
-            person_authority: host::host_id_from_key_seed(&[4; 32]),
-            host_identity_anchor_id: "anchor:new-host".into(),
-        },
-        "challenge-1",
-        100,
-        200,
-        [MigrationGrantAction::ProviderIdentityReissue]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
-    let digest = host_migration_grant_digest(&grant).unwrap();
-    assert!(digest.starts_with("blake2b:"));
-    assert_eq!(digest.len(), "blake2b:".len() + 64);
-    assert_eq!(digest, host_migration_grant_digest(&grant).unwrap());
+#[test]
+fn removed_legacy_reasons_and_migration_fields_are_rejected_on_the_wire() {
+    for legacy in ["host_migration_reissue", "claim_upgrade"] {
+        assert!(serde_json::from_str::<did_sdk::IssuanceReason>(&format!("\"{legacy}\"")).is_err());
+    }
+    let predecessor =
+        PredecessorCredentialRef::new("ab".repeat(32), "anchor:old", "did:web:provider.example")
+            .unwrap();
+    let authorization =
+        ReissueAuthorization::renewal(predecessor, format!("blake2b:{}", "ef".repeat(32))).unwrap();
+    let value = serde_json::to_value(&authorization).unwrap();
+    assert!(value.get("migration_id").is_none());
+    assert!(value.get("expected_new_host").is_none());
 
-    let authorization = ReissueAuthorization::from_host_migration_grant(
-        PredecessorCredentialRef::new(
-            "ab".repeat(32),
-            "anchor:old",
-            host::host_id_from_key_seed(&[5; 32]),
-        )
-        .unwrap(),
-        &grant,
-    )
-    .unwrap();
-    assert_eq!(
-        authorization.reason,
-        did_sdk::IssuanceReason::HostMigrationReissue
-    );
-    assert_eq!(
-        authorization.migration_id.as_deref(),
-        Some("migration-digest-1")
-    );
-    assert_eq!(authorization.authorization_digest, digest);
-    assert_eq!(
-        authorization.expected_new_host,
-        Some(host::HostRef {
-            host_id: grant.new_host.host_id.clone(),
-            host_key_binding_hash: grant.new_host.host_key_binding_hash.clone(),
-        })
-    );
+    for field in ["migration_id", "expected_new_host"] {
+        let mut old_shape = value.clone();
+        old_shape[field] = json!("legacy");
+        assert!(serde_json::from_value::<ReissueAuthorization>(old_shape).is_err());
+    }
+    let mut removed_reason = value;
+    removed_reason["reason"] = json!("host_migration_reissue");
+    assert!(serde_json::from_value::<ReissueAuthorization>(removed_reason).is_err());
 }
 
 #[tokio::test]
@@ -1137,16 +1040,8 @@ async fn email_binding_reissue_profile_finalizer_hashes_host_proof_and_keeps_no_
     let predecessor =
         PredecessorCredentialRef::new("ab".repeat(32), EMAIL_ANCHOR_ID, did.clone()).unwrap();
     let expected_predecessor = predecessor.clone();
-    let authorization = ReissueAuthorization::host_migration(
-        predecessor,
-        "migration-email-v2-1",
-        format!("blake2b:{}", "ef".repeat(32)),
-        host::HostRef {
-            host_id: subject_host.clone(),
-            host_key_binding_hash: format!("blake2b:{}", "77".repeat(32)),
-        },
-    )
-    .unwrap();
+    let authorization =
+        ReissueAuthorization::renewal(predecessor, format!("blake2b:{}", "ef".repeat(32))).unwrap();
     let request = IssuanceRequest::reissue_intent(
         &did,
         EMAIL_BINDING_VC_PROFILE,
@@ -1187,17 +1082,13 @@ async fn email_binding_reissue_profile_finalizer_hashes_host_proof_and_keeps_no_
     assert!(result.receipt.new_anchor.is_none());
     assert_eq!(
         result.receipt.issuance_reason,
-        did_sdk::IssuanceReason::HostMigrationReissue
+        did_sdk::IssuanceReason::Renewal
     );
     assert_eq!(result.receipt.policy_id, "issuance-v2-policy");
     assert_eq!(result.receipt.policy_version, 1);
     assert_eq!(
         result.receipt.predecessor.as_ref(),
         Some(&expected_predecessor)
-    );
-    assert_eq!(
-        result.receipt.migration_id.as_deref(),
-        Some("migration-email-v2-1")
     );
     let final_hash = vc_hash(&result.issued.credential).unwrap();
     assert_eq!(result.receipt.new_credential.vc_hash, final_hash);

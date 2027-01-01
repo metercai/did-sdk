@@ -20,24 +20,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::host::HostRef;
 pub use crate::issuance_policy::IssuanceReason;
 use crate::issuance_policy::{
     IssuancePolicyContext, IssuancePolicyError, IssuancePolicyRef, IssuancePolicyRegistry,
     requested_valid_until_from_rfc3339,
 };
-use crate::keyvault_core::crypto::blake2::blake2b256;
-use crate::keyvault_core::sd::canonical_json;
-use crate::migration::PersonHostMigrationGrant;
 use crate::vc::{ServiceCredentialRequest, ServiceIssuedCredential};
 use crate::{
     CredentialAnchorProvider, CredentialFormat, CredentialIssuer, CredentialKind, DidSdk,
     DidSdkError, EMAIL_BINDING_VC_PROFILE, EMAIL_BINDING_VC_TYPE, VerifiableCredential,
 };
-
-/// Domain separation for the digest of a complete signed Host-migration grant.
-pub const HOST_MIGRATION_GRANT_DIGEST_DOMAIN: &[u8] =
-    b"aimail.issuance-v2.host-migration-grant-digest/v1";
 
 /// The predecessor credential replaced by a Reissue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,12 +73,8 @@ impl PredecessorCredentialRef {
 
 /// The authorization and predecessor evidence for a Reissue origin.
 ///
-/// `authorization_digest` binds the complete authorization evidence. For
-/// `HostMigrationReissue`, use [`Self::from_host_migration_grant`] (or
-/// [`host_migration_grant_digest`]) so it is the domain-separated digest of the
-/// complete signed grant and `migration_id`/`expected_new_host` are copied from
-/// that grant. `ClaimUpgrade` and `Renewal` use their own evidence digest and
-/// must not carry Host-migration-only fields.
+/// `authorization_digest` binds the complete authorization evidence for the
+/// selected reissue reason. `Renewal` carries its own evidence digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReissueAuthorization {
@@ -94,15 +82,8 @@ pub struct ReissueAuthorization {
     pub reason: IssuanceReason,
     /// Exact predecessor credential and anchor being replaced.
     pub predecessor: PredecessorCredentialRef,
-    /// Digest of the complete signed grant or other reason-specific evidence.
+    /// Digest of the complete reason-specific authorization evidence.
     pub authorization_digest: String,
-    /// Host-migration grant id. Required exactly for `HostMigrationReissue`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub migration_id: Option<String>,
-    /// New Host target from the Host-migration grant. Required exactly for
-    /// `HostMigrationReissue`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_new_host: Option<HostRef>,
 }
 
 impl ReissueAuthorization {
@@ -115,31 +96,7 @@ impl ReissueAuthorization {
         )
         .map_err(|error| IssuanceV2Error::InvalidAuthorization(error.to_string()))?;
         match self.reason {
-            IssuanceReason::HostMigrationReissue => {
-                let migration_id = self.migration_id.as_deref().ok_or_else(|| {
-                    IssuanceV2Error::InvalidAuthorization(
-                        "HostMigrationReissue requires migration_id".into(),
-                    )
-                })?;
-                crate::validate_field("authorization.migration_id", migration_id)
-                    .map_err(|error| IssuanceV2Error::InvalidAuthorization(error.to_string()))?;
-                let expected_new_host = self.expected_new_host.as_ref().ok_or_else(|| {
-                    IssuanceV2Error::InvalidAuthorization(
-                        "HostMigrationReissue requires expected_new_host".into(),
-                    )
-                })?;
-                expected_new_host
-                    .validate()
-                    .map_err(|error| IssuanceV2Error::InvalidAuthorization(error.to_string()))?;
-            }
-            IssuanceReason::ClaimUpgrade | IssuanceReason::Renewal => {
-                if self.migration_id.is_some() || self.expected_new_host.is_some() {
-                    return Err(IssuanceV2Error::InvalidAuthorization(
-                        "migration_id/expected_new_host are only valid for HostMigrationReissue"
-                            .into(),
-                    ));
-                }
-            }
+            IssuanceReason::Renewal => {}
             IssuanceReason::Fresh | IssuanceReason::Ordinary => {
                 return Err(IssuanceV2Error::InvalidAuthorization(format!(
                     "reason {:?} is not a reissue reason",
@@ -148,59 +105,6 @@ impl ReissueAuthorization {
             }
         }
         Ok(())
-    }
-
-    /// Builds a Host-migration reissue authorization from explicit fields.
-    pub fn host_migration(
-        predecessor: PredecessorCredentialRef,
-        migration_id: impl Into<String>,
-        grant_digest: impl Into<String>,
-        expected_new_host: HostRef,
-    ) -> Result<Self, IssuanceV2Error> {
-        let value = Self {
-            reason: IssuanceReason::HostMigrationReissue,
-            predecessor,
-            authorization_digest: grant_digest.into(),
-            migration_id: Some(migration_id.into()),
-            expected_new_host: Some(expected_new_host),
-        };
-        value.validate()?;
-        Ok(value)
-    }
-
-    /// Builds a Host-migration authorization whose digest, migration id and new
-    /// Host target are derived from the complete signed grant.
-    pub fn from_host_migration_grant(
-        predecessor: PredecessorCredentialRef,
-        grant: &PersonHostMigrationGrant,
-    ) -> Result<Self, IssuanceV2Error> {
-        let expected_new_host = HostRef {
-            host_id: grant.new_host.host_id.clone(),
-            host_key_binding_hash: grant.new_host.host_key_binding_hash.clone(),
-        };
-        let grant_digest = host_migration_grant_digest(grant)?;
-        Self::host_migration(
-            predecessor,
-            grant.migration_id.clone(),
-            grant_digest,
-            expected_new_host,
-        )
-    }
-
-    /// Builds a ClaimUpgrade authorization from its evidence digest.
-    pub fn claim_upgrade(
-        predecessor: PredecessorCredentialRef,
-        evidence_digest: impl Into<String>,
-    ) -> Result<Self, IssuanceV2Error> {
-        let value = Self {
-            reason: IssuanceReason::ClaimUpgrade,
-            predecessor,
-            authorization_digest: evidence_digest.into(),
-            migration_id: None,
-            expected_new_host: None,
-        };
-        value.validate()?;
-        Ok(value)
     }
 
     /// Builds a Renewal authorization from its evidence digest.
@@ -212,30 +116,10 @@ impl ReissueAuthorization {
             reason: IssuanceReason::Renewal,
             predecessor,
             authorization_digest: evidence_digest.into(),
-            migration_id: None,
-            expected_new_host: None,
         };
         value.validate()?;
         Ok(value)
     }
-}
-
-/// Domain-separated digest of a complete Host-migration grant, including its
-/// signatures. Callers may persist this value with the issuance receipt.
-pub fn host_migration_grant_digest(
-    grant: &PersonHostMigrationGrant,
-) -> Result<String, IssuanceV2Error> {
-    grant
-        .validate_structure()
-        .map_err(|error| IssuanceV2Error::InvalidAuthorization(error.to_string()))?;
-    let value = serde_json::to_value(grant)
-        .map_err(|error| IssuanceV2Error::InvalidAuthorization(error.to_string()))?;
-    let mut input = Vec::new();
-    input.extend_from_slice(HOST_MIGRATION_GRANT_DIGEST_DOMAIN);
-    input.push(b'\n');
-    input.extend_from_slice(canonical_json(&value).as_bytes());
-    input.push(b'\n');
-    Ok(format!("blake2b:{}", hex::encode(blake2b256(&input))))
 }
 
 /// Why an issuance is happening. `Fresh` is ordinary first issuance; the other
@@ -647,7 +531,7 @@ impl ReissueSuccessor {
 /// handling.
 #[async_trait]
 pub trait ReissueValidator {
-    /// Typed evidence needed by this profile (anchors, grants, old bindings...).
+    /// Typed evidence needed by this profile (anchors, old bindings, receipts...).
     type Evidence;
 
     /// Exact issuer policy profile served by this validator.
@@ -663,7 +547,7 @@ pub trait ReissueValidator {
 }
 
 /// The v2 policy context: all legacy issuer policy inputs plus explicit origin,
-/// predecessor, migration id, authorization/grant digest and expected new Host.
+/// predecessor and authorization/evidence digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssuancePolicyContextV2 {
     policy_context: IssuancePolicyContext,
@@ -696,9 +580,7 @@ impl IssuancePolicyContextV2 {
         policy_context.issuance_reason = origin.reason();
         policy_context.predecessor = origin.predecessor().cloned();
         if let Some(authorization) = origin.authorization() {
-            policy_context.migration_id = authorization.migration_id.clone();
             policy_context.authorization_digest = Some(authorization.authorization_digest.clone());
-            policy_context.expected_new_host = authorization.expected_new_host.clone();
         }
         Ok(Self {
             policy_context,
@@ -745,19 +627,9 @@ impl IssuancePolicyContextV2 {
         self.policy_context.predecessor.as_ref()
     }
 
-    /// Host-migration grant id for HostMigrationReissue.
-    pub fn migration_id(&self) -> Option<&str> {
-        self.policy_context.migration_id.as_deref()
-    }
-
-    /// Grant or reason-specific evidence digest for Reissue.
-    pub fn grant_digest(&self) -> Option<&str> {
+    /// Authorization/evidence digest for Reissue.
+    pub fn authorization_digest(&self) -> Option<&str> {
         self.policy_context.authorization_digest.as_deref()
-    }
-
-    /// Expected new Host for HostMigrationReissue.
-    pub fn expected_new_host(&self) -> Option<&HostRef> {
-        self.policy_context.expected_new_host.as_ref()
     }
 }
 
@@ -795,12 +667,8 @@ pub struct IssuanceReceipt {
     pub issuance_reason: IssuanceReason,
     /// Replaced predecessor, present exactly for Reissue.
     pub predecessor: Option<PredecessorCredentialRef>,
-    /// Host-migration grant id, when applicable.
-    pub migration_id: Option<String>,
-    /// Grant or other reissue evidence digest, when applicable.
+    /// Reissue authorization/evidence digest, when applicable.
     pub authorization_digest: Option<String>,
-    /// New Host target of a Host-migration reissue, when applicable.
-    pub expected_new_host: Option<HostRef>,
     /// Newly issued credential reference.
     pub new_credential: IssuedCredentialRef,
     /// Newly created anchor, when the issuance path created one.
@@ -944,9 +812,7 @@ impl AuthorizedIssuance {
             policy_version: self.policy.version,
             issuance_reason: self.request.origin.reason(),
             predecessor: self.request.origin.predecessor().cloned(),
-            migration_id: authorization.and_then(|value| value.migration_id.clone()),
             authorization_digest: authorization.map(|value| value.authorization_digest.clone()),
-            expected_new_host: authorization.and_then(|value| value.expected_new_host.clone()),
             new_credential: IssuedCredentialRef {
                 vc_hash,
                 issuer: credential.issuer.clone(),
@@ -1085,282 +951,6 @@ impl ProfileReissueDispatcher {
             policy,
             max_valid_until,
         })
-    }
-}
-
-/// Shared Host-migration checks used by the built-in profile adapters. The
-/// profile evaluator remains authoritative for old credential/anchor facts;
-/// this helper pins the v2 authorization and proposed successor identity to the
-/// exact grant and predecessor.
-#[allow(clippy::too_many_arguments)]
-fn validate_host_migration_binding(
-    request: &IssuanceRequest,
-    authorization: &ReissueAuthorization,
-    grant: &PersonHostMigrationGrant,
-    old_anchor_id: &str,
-    old_vc_hash: &str,
-    old_issuer: &str,
-    expected_profile: &str,
-    expected_credential_type: &str,
-    required_action: crate::migration::MigrationGrantAction,
-) -> Result<(), IssuanceV2Error> {
-    let reject = |detail: String| IssuanceV2Error::ReissueRejected(detail);
-    if authorization.reason != IssuanceReason::HostMigrationReissue {
-        return Err(reject(
-            "Host-migration adapter requires reason HostMigrationReissue".into(),
-        ));
-    }
-    if !grant.scope.contains(&required_action) {
-        return Err(reject(format!(
-            "migration grant scope does not include {required_action:?}"
-        )));
-    }
-    if request.origin.authorization() != Some(authorization) {
-        return Err(reject(
-            "request origin does not carry the checked reissue authorization".into(),
-        ));
-    }
-    if request.issuer != old_issuer || authorization.predecessor.issuer != old_issuer {
-        return Err(reject(format!(
-            "reissue issuer {} must equal predecessor issuer {old_issuer}",
-            request.issuer
-        )));
-    }
-    if request.profile != expected_profile || request.credential_type != expected_credential_type {
-        return Err(reject(format!(
-            "reissue request must be profile {expected_profile} / type {expected_credential_type}"
-        )));
-    }
-    if authorization.predecessor.anchor_id != old_anchor_id {
-        return Err(reject(format!(
-            "authorization predecessor anchor {} does not match old anchor {old_anchor_id}",
-            authorization.predecessor.anchor_id
-        )));
-    }
-    if authorization.predecessor.vc_hash != old_vc_hash {
-        return Err(reject(format!(
-            "authorization predecessor vc_hash {} does not match old vc_hash {old_vc_hash}",
-            authorization.predecessor.vc_hash
-        )));
-    }
-    if authorization.migration_id.as_deref() != Some(grant.migration_id.as_str()) {
-        return Err(reject(format!(
-            "authorization migration_id does not match grant migration_id {}",
-            grant.migration_id
-        )));
-    }
-    let expected_new_host = HostRef {
-        host_id: grant.new_host.host_id.clone(),
-        host_key_binding_hash: grant.new_host.host_key_binding_hash.clone(),
-    };
-    if authorization.expected_new_host.as_ref() != Some(&expected_new_host) {
-        return Err(reject(
-            "authorization expected_new_host does not match grant.new_host".into(),
-        ));
-    }
-    let expected_digest = host_migration_grant_digest(grant)?;
-    if authorization.authorization_digest != expected_digest {
-        return Err(reject(
-            "authorization digest does not match the complete signed migration grant".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// Built-in Provider PersonIdentityCredential reissue validator adapter.
-///
-/// It calls [`DidSdk::evaluate_person_identity_reissue`] and pins the dispatch
-/// authorization to that evaluated plan before returning canonical successor
-/// claims. Replay (`AlreadyIssued`) is rejected here; the Provider must perform
-/// its own ledger replay handling before requesting a new issuance.
-pub struct PersonIdentityReissueValidator<'a> {
-    sdk: &'a DidSdk,
-    input: crate::migration::PersonIdentityReissueInput<'a>,
-}
-
-impl<'a> PersonIdentityReissueValidator<'a> {
-    /// Wraps one typed Provider identity reissue input.
-    pub fn new(sdk: &'a DidSdk, input: crate::migration::PersonIdentityReissueInput<'a>) -> Self {
-        Self { sdk, input }
-    }
-}
-
-#[async_trait]
-impl ReissueValidator for PersonIdentityReissueValidator<'_> {
-    type Evidence = ();
-
-    fn profile(&self) -> &str {
-        crate::profile::PERSON_IDENTITY_CREDENTIAL_PROFILE
-    }
-
-    async fn validate(
-        &self,
-        request: &IssuanceRequest,
-        authorization: &ReissueAuthorization,
-        _evidence: &Self::Evidence,
-    ) -> Result<ReissueSuccessor, IssuanceV2Error> {
-        let decision = self
-            .sdk
-            .evaluate_person_identity_reissue(&self.input)
-            .await
-            .map_err(|error| IssuanceV2Error::ReissueRejected(error.to_string()))?;
-        let plan = match decision {
-            crate::migration::PersonIdentityReissueDecision::Issue(plan) => plan,
-            crate::migration::PersonIdentityReissueDecision::AlreadyIssued { .. } => {
-                return Err(IssuanceV2Error::ReissueRejected(
-                    "migration_id was already issued for this Person identity predecessor".into(),
-                ));
-            }
-        };
-        let old_issuer = self.input.old_credential.credential().issuer.as_str();
-        validate_host_migration_binding(
-            request,
-            authorization,
-            self.input.grant,
-            &plan.old_anchor_id,
-            &plan.old_vc_hash,
-            old_issuer,
-            crate::profile::PERSON_IDENTITY_CREDENTIAL_PROFILE,
-            crate::PERSON_IDENTITY_CREDENTIAL_TYPE,
-            crate::migration::MigrationGrantAction::ProviderIdentityReissue,
-        )?;
-        let successor_claims = person_identity_successor_claims(&plan.request, self.input.grant)?;
-        let requested_valid_until = plan
-            .request
-            .expiration_date
-            .as_deref()
-            .map(requested_valid_until_from_rfc3339)
-            .transpose()
-            .map_err(|error| IssuanceV2Error::InvalidSuccessor(error.to_string()))?;
-        Ok(ReissueSuccessor::new(
-            crate::PERSON_IDENTITY_CREDENTIAL_TYPE,
-            successor_claims,
-            requested_valid_until,
-        ))
-    }
-}
-
-fn person_identity_successor_claims(
-    request: &crate::PersonIdentityCredentialIssueRequest,
-    grant: &PersonHostMigrationGrant,
-) -> Result<Value, IssuanceV2Error> {
-    let mut subject = serde_json::Map::new();
-    subject.insert(
-        "profile".into(),
-        Value::String(crate::profile::PERSON_IDENTITY_CREDENTIAL_PROFILE.into()),
-    );
-    subject.insert(
-        "person_id".into(),
-        Value::String(request.person_id.as_str().to_string()),
-    );
-    subject.insert(
-        "person_authority".into(),
-        Value::String(request.person_authority.clone()),
-    );
-    subject.insert("host_id".into(), Value::String(request.host_id.clone()));
-    if request.host_id != grant.new_host.host_id
-        || request.person_authority != grant.new_host.person_authority
-    {
-        return Err(IssuanceV2Error::InvalidSuccessor(
-            "Provider reissue plan does not target grant.new_host".into(),
-        ));
-    }
-    subject.insert(
-        "assurance".into(),
-        Value::String(request.assurance.as_str().into()),
-    );
-    if let Some(display_name) = &request.display_name {
-        subject.insert("display_name".into(), Value::String(display_name.clone()));
-    }
-    if let Some(recovery_authority) = &request.recovery_authority {
-        subject.insert(
-            "recovery_authority".into(),
-            Value::String(recovery_authority.clone()),
-        );
-    }
-    Ok(Value::Object(subject))
-}
-
-/// Built-in Service PersonServiceRelationshipVC reissue validator adapter.
-///
-/// It calls [`DidSdk::evaluate_person_service_relationship_reissue`] and pins
-/// the dispatch authorization to that evaluated plan before returning canonical
-/// replacement relationship claims. Replay (`AlreadyIssued`) is rejected here;
-/// the Service must perform its own ledger replay handling before requesting a
-/// new issuance.
-pub struct PersonServiceRelationshipReissueValidator<'a> {
-    sdk: &'a DidSdk,
-    input: crate::migration::PersonServiceRelationshipReissueInput<'a>,
-}
-
-impl<'a> PersonServiceRelationshipReissueValidator<'a> {
-    /// Wraps one typed Service relationship reissue input.
-    pub fn new(
-        sdk: &'a DidSdk,
-        input: crate::migration::PersonServiceRelationshipReissueInput<'a>,
-    ) -> Self {
-        Self { sdk, input }
-    }
-}
-
-#[async_trait]
-impl ReissueValidator for PersonServiceRelationshipReissueValidator<'_> {
-    type Evidence = ();
-
-    fn profile(&self) -> &str {
-        crate::profile::PERSON_SERVICE_RELATIONSHIP_PROFILE
-    }
-
-    async fn validate(
-        &self,
-        request: &IssuanceRequest,
-        authorization: &ReissueAuthorization,
-        _evidence: &Self::Evidence,
-    ) -> Result<ReissueSuccessor, IssuanceV2Error> {
-        let decision = self
-            .sdk
-            .evaluate_person_service_relationship_reissue(&self.input)
-            .await
-            .map_err(|error| IssuanceV2Error::ReissueRejected(error.to_string()))?;
-        let plan = match decision {
-            crate::migration::PersonServiceRelationshipReissueDecision::Issue(plan) => plan,
-            crate::migration::PersonServiceRelationshipReissueDecision::AlreadyIssued {
-                ..
-            } => {
-                return Err(IssuanceV2Error::ReissueRejected(
-                    "migration_id was already issued for this Service relationship predecessor"
-                        .into(),
-                ));
-            }
-        };
-        let old_issuer = self.input.old_relationship.credential().issuer.as_str();
-        validate_host_migration_binding(
-            request,
-            authorization,
-            self.input.grant,
-            &plan.old_anchor_id,
-            &plan.old_vc_hash,
-            old_issuer,
-            crate::profile::PERSON_SERVICE_RELATIONSHIP_PROFILE,
-            crate::PERSON_SERVICE_RELATIONSHIP_VC_TYPE,
-            crate::migration::MigrationGrantAction::ServiceRelationshipReissue,
-        )?;
-        let mut claims = serde_json::to_value(&plan.claims)
-            .map_err(|error| IssuanceV2Error::InvalidSuccessor(error.to_string()))?;
-        let object = claims.as_object_mut().ok_or_else(|| {
-            IssuanceV2Error::InvalidSuccessor(
-                "relationship claims must serialize to an object".into(),
-            )
-        })?;
-        object.insert(
-            "profile".into(),
-            Value::String(crate::profile::PERSON_SERVICE_RELATIONSHIP_PROFILE.into()),
-        );
-        Ok(ReissueSuccessor::new(
-            crate::PERSON_SERVICE_RELATIONSHIP_VC_TYPE,
-            claims,
-            Some(plan.claims.valid_until),
-        ))
     }
 }
 

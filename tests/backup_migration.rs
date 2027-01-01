@@ -1,4 +1,4 @@
-//! Current store snapshot, KeyVault backup extension and Host migration grant tests.
+//! Current store snapshot and KeyVault backup extension tests.
 
 #![allow(
     clippy::expect_used,
@@ -9,22 +9,14 @@
 use std::sync::Arc;
 
 use did_sdk::backup::{BackupError, BackupKeyVault, BackupKeyVaultEntry, BackupStoreSnapshot};
-use did_sdk::host::host_id_from_key_seed;
-use did_sdk::keyvault_core::crypto::ed25519::sign_with_seed;
 use did_sdk::keyvault_core::sd::base64url_encode;
 use did_sdk::keyvault_core::{KeyNamespace, KeyVault, KeyVaultError, MemoryKeystore, PublicKey};
 use did_sdk::{
-    AutoConfirmHandler, DidSdkConfig, MigrationGrantAction, MigrationGrantError,
-    MigrationGrantSignerRole, MigrationNewHost, MigrationOldHost,
-    PERSON_BACKUP_STORE_SNAPSHOT_PROFILE, PERSON_HOST_MIGRATION_GRANT_SIGNING_DOMAIN,
-    PersonHostMigrationGrant, PersonId, build_did_sdk_with_vault,
+    AutoConfirmHandler, DidSdkConfig, PERSON_BACKUP_STORE_SNAPSHOT_PROFILE,
+    build_did_sdk_with_vault,
 };
 use secrecy::SecretString;
 use serde_json::json;
-
-fn binding_hash(byte: u8) -> String {
-    format!("blake2b:{}", format!("{byte:02x}").repeat(32))
-}
 
 fn empty_snapshot() -> BackupStoreSnapshot {
     BackupStoreSnapshot {
@@ -148,183 +140,4 @@ async fn snapshot_export_roundtrip_reimport_is_read_only() {
     assert_eq!(sdk.list_local_dids(), dids_before);
     assert_eq!(sdk.list_vcs().await.unwrap(), vcs_before);
     assert_eq!(vault.list_keys(None).await.unwrap(), keys_before);
-}
-
-#[test]
-fn migration_grant_signatures_scope_expiry_and_new_host_binding() {
-    let old_host_seed = [0x21; 32];
-    let new_host_seed = [0x22; 32];
-    let old_authority_seed = [0x11; 32];
-    let new_authority_seed = [0x12; 32];
-    let recovery_seed = [0x13; 32];
-    let old_authority = host_id_from_key_seed(&old_authority_seed);
-    let new_authority = host_id_from_key_seed(&new_authority_seed);
-    let recovery_authority = host_id_from_key_seed(&recovery_seed);
-    let old_host_id = host_id_from_key_seed(&old_host_seed);
-    let new_host_id = host_id_from_key_seed(&new_host_seed);
-
-    let old_host = MigrationOldHost {
-        host_id: old_host_id.clone(),
-        host_key_binding_hash: binding_hash(0x11),
-        person_authority: old_authority.clone(),
-        credential_anchor_refs: vec!["anchor:old-person-credential".into()],
-    };
-    let new_host = MigrationNewHost {
-        host_id: new_host_id.clone(),
-        host_key_binding_hash: binding_hash(0x22),
-        person_authority: new_authority.clone(),
-        host_identity_anchor_id: "anchor:new-host-hia".into(),
-    };
-    let person_id = PersonId::parse("person:0123456789abcdef0123456789abcdef").unwrap();
-    let mut grant = PersonHostMigrationGrant::new(
-        "migration-1",
-        person_id.clone(),
-        old_host.clone(),
-        new_host.clone(),
-        "challenge-one-time",
-        100,
-        200,
-        MigrationGrantAction::all(),
-    )
-    .unwrap();
-    let signing_input = grant.signing_input().unwrap();
-    assert!(
-        signing_input
-            .starts_with(format!("{PERSON_HOST_MIGRATION_GRANT_SIGNING_DOMAIN}\n").as_bytes())
-    );
-    assert!(String::from_utf8_lossy(&signing_input).contains("\"migration_id\":\"migration-1\""));
-    assert!(String::from_utf8_lossy(&signing_input).contains("\"host_identity_anchor_id\""));
-    assert!(!String::from_utf8_lossy(&signing_input).contains("signatures"));
-
-    grant
-        .set_signature(
-            MigrationGrantSignerRole::OldPersonAuthority,
-            &sign_with_seed(&old_authority_seed, &signing_input),
-        )
-        .unwrap();
-    assert!(matches!(
-        grant.verify_authorized(None),
-        Err(MigrationGrantError::MissingSignature(_))
-    ));
-    grant
-        .set_signature(
-            MigrationGrantSignerRole::NewHostKey,
-            &sign_with_seed(&new_host_seed, &signing_input),
-        )
-        .unwrap();
-    grant.verify_authorized(None).unwrap();
-    grant.verify_active(150, None).unwrap();
-    assert!(matches!(
-        grant.verify_active(99, None),
-        Err(MigrationGrantError::NotYetValid { .. })
-    ));
-    assert!(matches!(
-        grant.verify_active(200, None),
-        Err(MigrationGrantError::Expired { .. })
-    ));
-
-    let mut old_host_signed = grant.clone();
-    old_host_signed
-        .set_signature(
-            MigrationGrantSignerRole::OldHostKey,
-            &sign_with_seed(&old_host_seed, &signing_input),
-        )
-        .unwrap();
-    old_host_signed.verify_authorized(None).unwrap();
-    let mut wrong_old_host = grant.clone();
-    wrong_old_host
-        .set_signature(
-            MigrationGrantSignerRole::OldHostKey,
-            &sign_with_seed(&old_authority_seed, &signing_input),
-        )
-        .unwrap();
-    assert!(wrong_old_host.verify_authorized(None).is_err());
-
-    let mut tampered = grant.clone();
-    tampered.challenge = "a-different-challenge".into();
-    assert!(matches!(
-        tampered.verify_authorized(None),
-        Err(MigrationGrantError::InvalidSignature(_))
-    ));
-
-    let mut recovery_grant = grant.clone();
-    recovery_grant.signatures.old_person_authority = None;
-    recovery_grant
-        .set_signature(
-            MigrationGrantSignerRole::RecoveryAuthority,
-            &sign_with_seed(&recovery_seed, &signing_input),
-        )
-        .unwrap();
-    assert!(matches!(
-        recovery_grant.verify_authorized(None),
-        Err(MigrationGrantError::RecoveryAuthorityMissing)
-    ));
-    recovery_grant
-        .verify_authorized(Some(&recovery_authority))
-        .unwrap();
-    assert!(
-        recovery_grant
-            .verify_authorized(Some(&old_authority))
-            .is_err()
-    );
-
-    let first_digest = grant.new_host_binding_digest().unwrap();
-    assert_eq!(first_digest, grant.new_host_binding_digest().unwrap());
-    assert!(grant.binds_new_host(&new_host));
-    let mut other_new_host = new_host.clone();
-    other_new_host.host_identity_anchor_id = "anchor:other-host-hia".into();
-    let other_grant = PersonHostMigrationGrant::new(
-        "migration-1",
-        person_id,
-        old_host,
-        other_new_host,
-        "challenge-one-time",
-        100,
-        200,
-        MigrationGrantAction::all(),
-    )
-    .unwrap();
-    assert_ne!(first_digest, other_grant.new_host_binding_digest().unwrap());
-
-    let mut same_host = new_host.clone();
-    same_host.host_id = old_host_id.clone();
-    assert!(
-        PersonHostMigrationGrant::new(
-            "migration-same-host",
-            PersonId::parse("person:abc").unwrap(),
-            MigrationOldHost {
-                host_id: old_host_id.clone(),
-                host_key_binding_hash: binding_hash(0x11),
-                person_authority: old_authority.clone(),
-                credential_anchor_refs: Vec::new(),
-            },
-            same_host,
-            "challenge",
-            100,
-            200,
-            MigrationGrantAction::all(),
-        )
-        .is_err()
-    );
-    let mut same_authority = new_host;
-    same_authority.host_id = new_host_id;
-    same_authority.person_authority = old_authority.clone();
-    assert!(
-        PersonHostMigrationGrant::new(
-            "migration-same-authority",
-            PersonId::parse("person:abc").unwrap(),
-            MigrationOldHost {
-                host_id: old_host_id,
-                host_key_binding_hash: binding_hash(0x11),
-                person_authority: old_authority,
-                credential_anchor_refs: Vec::new(),
-            },
-            same_authority,
-            "challenge",
-            100,
-            200,
-            MigrationGrantAction::all(),
-        )
-        .is_err()
-    );
 }
