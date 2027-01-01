@@ -792,6 +792,18 @@ PersonControlState recovery transitions and unified issuance v2. The did-sdk sur
   Recovery-driven Provider/Service reissues bind the receipt's current authorities and
   transition digest. The Person Backup Service, Provider/Service recovery endpoints and App
   orchestration remain outside did-sdk.
+  Permanent deletion is the typed `PersonDeletionBody { person_id, previous_epoch,
+  previous_state_digest, nonce, issued_at }` / `PersonDeletion { body, host_key_signature,
+  recovery_authority_signature }` pair plus `PersonDeletionReceipt` and
+  `AttestedPersonDeletionReceipt`. The current HostKey and current recovery authority sign
+  distinct deletion domains; a credential, HIA, Provider or anchor alone cannot authorize
+  deletion. `PersonDeletion::verify_for_state` requires the exact Person, epoch and state digest
+  and both signatures; `validate_freshness` bounds `issued_at` to ±300 seconds at first
+  acceptance, while an exact replay of the stored deletion returns the durable receipt without an
+  age check. `verify_attested_person_deletion_receipt` verifies the pinned-root proof, nonce,
+  Person and receipt shape. One active Host can host at most one non-deleted Person; chain-owner
+  enforces that invariant and tombstones deleted PersonIDs, while did-sdk exposes the signed
+  objects and verification helpers.
 
 ## 4. Verification, security invariants and fail-closed rules
 

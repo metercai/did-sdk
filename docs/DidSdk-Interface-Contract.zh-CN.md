@@ -716,6 +716,16 @@ v2。did-sdk 接口包括：
   `HostCurrentCredential` 加匹配的 HostKey proof；高风险操作必须在线向链主验证。恢复驱动的
   Provider/Service 重签绑定回执的当前 authority 与 transition digest。Person Backup Service、
   Provider/Service 恢复端点与 App 编排仍在 did-sdk 之外。
+  永久删除由类型化 `PersonDeletionBody { person_id, previous_epoch, previous_state_digest,
+  nonce, issued_at }` / `PersonDeletion { body, host_key_signature,
+  recovery_authority_signature }` 以及 `PersonDeletionReceipt`、
+  `AttestedPersonDeletionReceipt` 表示。当前 HostKey 与当前 recovery authority 分别在独立的
+  删除域签名；凭证、HIA、Provider 或 anchor 单独都不能授权删除。
+  `PersonDeletion::verify_for_state` 要求精确 Person、epoch、state digest 及两个签名；
+  `validate_freshness` 在首次接受时将 `issued_at` 限制在 ±300 秒内，而已存储删除的精确
+  重放直接返回持久回执、不检查时效。`verify_attested_person_deletion_receipt` 验证 pinned-root
+  证明、nonce、Person 与回执形状。同一 active Host 至多承载一个未删除 Person；该不变量由
+  chain-owner 执行，删除后的 PersonID 写入 tombstone；did-sdk 提供签名对象与验证 helper。
 
 ## 4. 验证、安全不变量与失败关闭规则
 

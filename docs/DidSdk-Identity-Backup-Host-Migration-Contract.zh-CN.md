@@ -57,6 +57,12 @@
   backup head。它是 Person 当前性与活动集合的唯一权威。
 - **RecoveryTransition**：由 R0 签名、H1 接受并由 R1 提供持有证明的恢复转换，在下一 epoch 原子
   替换当前 Host 权威。其链主证明的 **RecoveryTransitionReceipt** 记录前后状态。
+- **PersonDeletion**：由当前 HostKey 与当前 recovery authority 共同签名的
+  `PersonDeletion { body, host_key_signature, recovery_authority_signature }`，body 为
+  `{ person_id, previous_epoch, previous_state_digest, nonce, issued_at }`。它是永久删除 Person
+  而不迁移的唯一协议对象。其链主证明的 **PersonDeletionReceipt** 记录被删除 Person、epoch、
+  state digest、释放的 Host、时间与 deletion digest。chain-owner 将已接受删除与回执存入持久
+  tombstone。
 - **Person recovery authority**（`recovery_authority`）：从当前状态签署 RecoveryTransition 的
   独立 Ed25519 did:key。其 seed 在加密 identity snapshot 内受集合密钥计划保护；公钥通过
   Provider 签发的可选 `credentialSubject.recovery_authority` claim 绑定，当前登记与恢复签发
@@ -105,6 +111,15 @@
    每次成功的 v2 签发都有固定九字段回执。
 10. 源集合作为归档保留，不被追溯撤销。新一代使用全新集合；旧持有者仍可用旧密钥、旧口令与
     旧 `K_unlock` 解密旧集合。
+11. 同一 Host 同一时间至多承载一个未删除 Person。初始登记必须拒绝已属于另一个 Person 的
+    active Host；RecoveryTransition 必须拒绝已被占用的目标 Host。同一 Person 注册的精确重放，
+    或最后一次已接受转换的精确重放，仍在占用检查之前判定为幂等。转换在原子提交时释放旧
+    Host；删除立即释放其 Host。
+12. 删除必须由当前 HostKey 与当前 recovery authority 在独立删除域分别签名；首次接受必须
+    精确匹配当前 Person、epoch、state digest、当前 Host 级证据与 `issued_at` 时效。被
+    tombstone 的 PersonID 必须被登记拒绝，且不得再恢复或获得凭证、高风险操作与 backup-head
+    写入。已接受签名删除的精确重放返回存储回执；该 Person 的任何不同删除均冲突。tombstone
+    与 active Host 唯一性属于 chain-owner canonical state、snapshots 与 restores。
 
 ## 4. Backup Collection 与 Catalog
 
@@ -375,6 +390,17 @@ POST /person-backups/{backup_set_id}/catalog/publish
   head，并在锚定新集合时原子替换 active collection/head。
 - Service relationship 恢复重签在 claims 中绑定 `person_authority`、`recovery_authority` 与
   `recovery_transition_digest`。这三个字段是恢复路径的必需字段，不是调用方可选断言。
+- `PersonDeletion` 携带 `body { person_id, previous_epoch, previous_state_digest, nonce,
+  issued_at }`，当前 HostKey 在 `aimail.person-control.person-deletion.host-key` 域签名，当前
+  recovery authority 在 `aimail.person-control.person-deletion.recovery-authority` 域签名；
+  body digest 使用 `aimail.person-control.person-deletion`。`verify_for_state` 绑定精确当前
+  state 与两个当前 authority。chain-owner 还重新验证 HIA/HostKeyBinding 证据，并在首次接受时
+  要求 `issued_at` 处于 ±300 秒内。响应是 chain-owner 证明的 `PersonDeletionReceipt
+  { person_id, previous_epoch, previous_state_digest, host_id, retired_at, deletion_digest }`，
+  attestation 域为 `aimail.person-control.person-deletion-receipt.attestation`；它持久保存且
+  精确重放幂等。失败、过期、签名错误或 body 不同的删除请求不得移除 PCS。chain-owner tombstone
+  以 PersonID 为键，保存已接受签名删除、前一 recovery authority 与回执，阻止该 Person 复活、
+  恢复、获取凭证、执行高风险操作或写 head，同时其原 Host 保持空闲可复用。
 
 ## 8. 恢复与备份顺序
 

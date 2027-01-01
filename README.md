@@ -65,8 +65,10 @@ assembly and chain access) are provided by outside SDKs and are outside this rep
   Provider policy inputs, `PersonHostBinding` over `host.principal-binding/v2`, and the combined
   fail-closed Person identity chain verification helper. `did_sdk::person_control` provides the
   authoritative `PersonControlState`, `RecoveryTransition`/attested receipt, short-lived
-  `HostCurrentCredential`, backup-head anchoring and high-risk Host-operation types. The concrete
-  Provider and Provider Registry stay outside did-sdk.
+  `HostCurrentCredential`, backup-head anchoring, high-risk Host-operation types and the
+  HostKey-plus-recovery-authority-signed `PersonDeletion`/attested receipt that permanently
+  retires a Person and frees its Host. The concrete Provider and Provider Registry stay outside
+  did-sdk.
 - **Person backup / recovery**: `did_sdk::recovery_factor` defines the current
   K_unlock-derived collection key schedule (canonical nickname, passphrase, 32-byte CSPRNG
   `K_unlock` and 16-byte catalog salt), the recovery QR and `CollectionKeyMaterial`.

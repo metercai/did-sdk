@@ -62,6 +62,12 @@ Non-goals:
 - **RecoveryTransition**: the R0-signed, H1-accepted and R1-proof-of-possession transition that
   atomically replaces the current-Host authority at the next epoch. Its chain-owner-attested
   **RecoveryTransitionReceipt** records the previous and current state.
+- **PersonDeletion**: the current-HostKey- and current-recovery-authority-signed object
+  `PersonDeletion { body, host_key_signature, recovery_authority_signature }` with body
+  `{ person_id, previous_epoch, previous_state_digest, nonce, issued_at }`. It is the only
+  protocol object that permanently retires a Person without migrating it. Its chain-owner-attested
+  **PersonDeletionReceipt** records the retired Person, epoch, state digest, freed Host, time and
+  deletion digest. Chain-owner keeps the accepted deletion and receipt in a durable tombstone.
 - **Person recovery authority** (`recovery_authority`): an independent Ed25519 did:key used to
   sign a RecoveryTransition from the current state. Its seed is backed up in the encrypted
   identity snapshot under the collection key schedule. Its public key is bound by the optional
@@ -116,6 +122,19 @@ Non-goals:
 10. The source collection is retained as an archive and is not retroactively revoked. The new
     generation uses a fresh collection; old holders may still decrypt the old collection with its
     old keys, passphrase and K_unlock.
+11. A Host can host at most one non-deleted Person at a time. Initial registration MUST reject a
+    Host already active for another Person, and a RecoveryTransition MUST reject an occupied
+    target Host. An exact replay of the same Person's registration, or of the last accepted
+    transition, remains idempotent and is checked before this occupancy rule. A transition
+    frees its old Host atomically; deletion frees its Host immediately.
+12. Deletion MUST be authorized by both the current HostKey and the current recovery authority
+    under distinct deletion-specific domains. It MUST require the exact current Person, epoch
+    and state digest, current Host-level evidence and `issued_at` freshness at first acceptance.
+    A tombstoned PersonID MUST be rejected by registration and MUST NOT be recoverable or able
+    to obtain credentials, operations or backup-head writes. An exact replay of the accepted
+    signed deletion returns the stored receipt; any different deletion for that Person
+    conflicts. Tombstones and active-Host uniqueness are part of chain-owner canonical state,
+    snapshots and restores.
 
 ## 4. Backup Collection and Catalog
 
@@ -434,6 +453,20 @@ POST /person-backups/{backup_set_id}/catalog/publish
 - A Service relationship recovery reissue binds `person_authority`, `recovery_authority` and
   `recovery_transition_digest` in its claims. These three fields are required for the recovery
   path, not optional caller assertions.
+- `PersonDeletion` carries `body { person_id, previous_epoch, previous_state_digest, nonce,
+  issued_at }`, a current HostKey signature under
+  `aimail.person-control.person-deletion.host-key` and a current recovery authority signature
+  under `aimail.person-control.person-deletion.recovery-authority`; the body digest uses
+  `aimail.person-control.person-deletion`. `verify_for_state` binds the exact current state and
+  both current authorities. Chain-owner also revalidates HIA/HostKeyBinding evidence and limits
+  `issued_at` to ±300 seconds on first acceptance. The response is a chain-owner-attested
+  `PersonDeletionReceipt { person_id, previous_epoch, previous_state_digest, host_id,
+  retired_at, deletion_digest }` under
+  `aimail.person-control.person-deletion-receipt.attestation`; it is durable and exact replay is
+  idempotent. Failed, stale, differently signed or differently bodied deletion requests MUST NOT
+  remove the PCS. The chain-owner tombstone is keyed by PersonID, stores the accepted signed
+  deletion, prior recovery authority and receipt, and prevents resurrection, recovery,
+  credentials, operations and head writes for that Person while leaving its former Host free.
 
 ## 8. Recovery and backup order
 

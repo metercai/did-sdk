@@ -28,6 +28,11 @@ pub const PERSON_CONTROL_CLOCK_SKEW_SECS: u64 = 30;
 pub const HOST_OPERATION_MAX_AGE_SECS: u64 = 300;
 /// Maximum accepted clock difference for a fresh chain-owner attestation.
 pub const PERSON_CONTROL_ATTESTATION_MAX_CLOCK_SKEW_SECS: u64 = 300;
+/// Maximum age (and future skew) accepted for a Person deletion at first acceptance.
+///
+/// An exact replay of an already-accepted deletion is not subject to this window; the durable
+/// receipt is returned instead. A different deletion for the same Person is always a conflict.
+pub const PERSON_DELETION_MAX_AGE_SECS: u64 = 300;
 /// Fixed KDF/auth signing-domain separator for the PersonControlState projection.
 pub const PERSON_CONTROL_STATE_DIGEST_DOMAIN: &str = "aimail.person-control.state";
 /// Signing domain for the initial registration body, as signed by H0.
@@ -54,6 +59,13 @@ pub const HOST_CURRENT_CREDENTIAL_REQUEST_DOMAIN: &str =
     "aimail.person-control.host-current-credential-request";
 /// Signing domain for a high-risk host operation.
 pub const HOST_OPERATION_DOMAIN: &str = "aimail.person-control.host-operation";
+/// Digest domain for a Person deletion body.
+pub const PERSON_DELETION_DIGEST_DOMAIN: &str = "aimail.person-control.person-deletion";
+/// Signing domain for the current HostKey's signature over a Person deletion body.
+pub const PERSON_DELETION_HOST_KEY_DOMAIN: &str = "aimail.person-control.person-deletion.host-key";
+/// Signing domain for the current recovery authority's signature over a Person deletion body.
+pub const PERSON_DELETION_RECOVERY_AUTHORITY_DOMAIN: &str =
+    "aimail.person-control.person-deletion.recovery-authority";
 /// Digest domain binding a high-risk host operation to one backup HTTP request.
 pub const HOST_OPERATION_REQUEST_DIGEST_DOMAIN: &str =
     "aimail.person-backup.host-operation-request";
@@ -62,6 +74,9 @@ pub const PERSON_CONTROL_STATE_ATTESTATION_DOMAIN: &str = "aimail.person-control
 /// Chain-owner attestation domain for recovery transition receipts.
 pub const RECOVERY_TRANSITION_RECEIPT_ATTESTATION_DOMAIN: &str =
     "aimail.person-control.recovery-transition-receipt.attestation";
+/// Chain-owner attestation domain for Person deletion receipts.
+pub const PERSON_DELETION_RECEIPT_ATTESTATION_DOMAIN: &str =
+    "aimail.person-control.person-deletion-receipt.attestation";
 /// Chain-owner attestation domain for host current credentials.
 pub const HOST_CURRENT_CREDENTIAL_ATTESTATION_DOMAIN: &str =
     "aimail.person-control.host-current-credential.attestation";
@@ -117,6 +132,12 @@ pub enum PersonControlError {
     /// A recovery transition does not apply to the current state.
     #[error("recovery transition does not apply to the current state: {0}")]
     TransitionMismatch(String),
+    /// A Person deletion does not apply to the current state.
+    #[error("Person deletion does not apply to the current state: {0}")]
+    DeletionMismatch(String),
+    /// A Person deletion is outside its accepted issuance window.
+    #[error("Person deletion issued_at is outside the accepted freshness window")]
+    DeletionStale,
     /// A backup head update conflicts with the active head.
     #[error("backup head update rejected: {0}")]
     HeadConflict(String),
@@ -960,6 +981,220 @@ impl RecoveryTransitionReceipt {
     }
 }
 
+/// Person deletion body signed by the current HostKey and the current recovery authority.
+///
+/// A deletion permanently retires one Person and frees its current Host. It is destructive and is
+/// deliberately not authorized by a credential, HIA, Provider or anchor alone: both independent
+/// current authorities must sign this exact body under their deletion-specific domains.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonDeletionBody {
+    /// PersonID being permanently deleted.
+    pub person_id: String,
+    /// Epoch being deleted.
+    pub previous_epoch: u64,
+    /// Exact previous authority state digest.
+    pub previous_state_digest: String,
+    /// Request nonce, also used as the deletion idempotency key.
+    pub nonce: String,
+    /// Request issuance time in Unix seconds.
+    pub issued_at: u64,
+}
+
+impl PersonDeletionBody {
+    /// Validate field shapes.
+    pub fn validate(&self) -> Result<(), PersonControlError> {
+        validate_person_id(&self.person_id)?;
+        if self.previous_epoch == 0 {
+            return Err(invalid("previous_epoch", "must be at least 1"));
+        }
+        validate_digest("previous_state_digest", &self.previous_state_digest)?;
+        validate_nonce("nonce", &self.nonce)?;
+        if self.issued_at == 0 {
+            return Err(invalid("issued_at", "must be a non-zero Unix timestamp"));
+        }
+        Ok(())
+    }
+
+    /// Exact bytes that the current HostKey signs for this deletion body.
+    pub fn host_key_signing_input(&self) -> Result<Vec<u8>, PersonControlError> {
+        signing_input(PERSON_DELETION_HOST_KEY_DOMAIN, self)
+    }
+
+    /// Exact bytes that the current recovery authority signs for this deletion body.
+    pub fn recovery_authority_signing_input(&self) -> Result<Vec<u8>, PersonControlError> {
+        signing_input(PERSON_DELETION_RECOVERY_AUTHORITY_DOMAIN, self)
+    }
+
+    /// Sign the deletion body with the current HostKey seed.
+    pub fn sign_host_key(&self, host_seed: &[u8; 32]) -> Result<String, PersonControlError> {
+        sign_object(PERSON_DELETION_HOST_KEY_DOMAIN, self, host_seed)
+    }
+
+    /// Sign the deletion body with the current recovery authority seed.
+    pub fn sign_recovery_authority(
+        &self,
+        recovery_authority_seed: &[u8; 32],
+    ) -> Result<String, PersonControlError> {
+        sign_object(
+            PERSON_DELETION_RECOVERY_AUTHORITY_DOMAIN,
+            self,
+            recovery_authority_seed,
+        )
+    }
+}
+
+/// Signed Person deletion submitted to chain-owner.
+///
+/// `host_key_signature` is produced by the current active HostKey and
+/// `recovery_authority_signature` by the current recovery authority. The chain-owner verifies
+/// both against the exact current `PersonControlState` before retiring the Person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonDeletion {
+    /// Fields bound by both signatures.
+    pub body: PersonDeletionBody,
+    /// Current HostKey signature over `body`.
+    pub host_key_signature: String,
+    /// Current recovery authority signature over `body`.
+    pub recovery_authority_signature: String,
+}
+
+impl PersonDeletion {
+    /// Build and sign a deletion body with the current HostKey and recovery authority seeds.
+    pub fn sign(
+        body: PersonDeletionBody,
+        host_seed: &[u8; 32],
+        recovery_authority_seed: &[u8; 32],
+    ) -> Result<Self, PersonControlError> {
+        body.validate()?;
+        let host_key_signature = body.sign_host_key(host_seed)?;
+        let recovery_authority_signature = body.sign_recovery_authority(recovery_authority_seed)?;
+        Ok(Self {
+            body,
+            host_key_signature,
+            recovery_authority_signature,
+        })
+    }
+
+    /// Digest of the deletion body, including its nonce and issued_at.
+    pub fn deletion_digest(&self) -> Result<String, PersonControlError> {
+        self.body.validate()?;
+        content_digest(PERSON_DELETION_DIGEST_DOMAIN, &self.body)
+    }
+
+    /// Verify both deletion signatures against the supplied HostID and recovery authority.
+    ///
+    /// This checks only signatures and field shapes. Chain-owner uses it for an exact replay
+    /// against the tombstone's previous authorities. Ordinary acceptance must use
+    /// [`Self::verify_for_state`], which additionally binds the exact current state.
+    pub fn verify_signatures(
+        &self,
+        current_host_id: &str,
+        current_recovery_authority: &str,
+    ) -> Result<(), PersonControlError> {
+        self.body.validate()?;
+        verify_object_signature_by_did(
+            PERSON_DELETION_HOST_KEY_DOMAIN,
+            &self.body,
+            current_host_id,
+            &self.host_key_signature,
+            "person_deletion_host_key",
+        )?;
+        verify_object_signature_by_did(
+            PERSON_DELETION_RECOVERY_AUTHORITY_DOMAIN,
+            &self.body,
+            current_recovery_authority,
+            &self.recovery_authority_signature,
+            "person_deletion_recovery_authority",
+        )?;
+        Ok(())
+    }
+
+    /// Verify both signatures and exact person/epoch/state-digest binding to `current`.
+    ///
+    /// This does not check `issued_at` freshness nor HostIdentityAnchor/HostKeyBinding
+    /// currentness. Chain-owner calls [`Self::validate_freshness`] at first acceptance and
+    /// validates Host-level evidence for the current active Host before applying the deletion.
+    /// An exact replay after deletion is checked against the stored tombstone instead.
+    pub fn verify_for_state(&self, current: &PersonControlState) -> Result<(), PersonControlError> {
+        self.body.validate()?;
+        current.validate()?;
+        if self.body.person_id != current.person_id {
+            return Err(PersonControlError::DeletionMismatch(
+                "person_id does not match".into(),
+            ));
+        }
+        if self.body.previous_epoch != current.epoch {
+            return Err(PersonControlError::DeletionMismatch(
+                "previous_epoch does not match the current epoch".into(),
+            ));
+        }
+        if self.body.previous_state_digest != current.state_digest {
+            return Err(PersonControlError::DeletionMismatch(
+                "previous_state_digest does not match the current state".into(),
+            ));
+        }
+        self.verify_signatures(&current.active_host.host_id, &current.recovery_authority)
+    }
+
+    /// Whether `issued_at` is inside the accepted deletion freshness window at `now`.
+    ///
+    /// The window is symmetric: up to [`PERSON_DELETION_MAX_AGE_SECS`] into the past or future.
+    /// It is checked only when the deletion is first accepted. An exact replay returns the
+    /// previously accepted receipt regardless of age.
+    #[must_use]
+    pub fn is_fresh_at(&self, now: u64) -> bool {
+        now.abs_diff(self.body.issued_at) <= PERSON_DELETION_MAX_AGE_SECS
+    }
+
+    /// Fail unless `issued_at` is inside the accepted freshness window at `now`.
+    pub fn validate_freshness(&self, now: u64) -> Result<(), PersonControlError> {
+        self.body.validate()?;
+        if !self.is_fresh_at(now) {
+            return Err(PersonControlError::DeletionStale);
+        }
+        Ok(())
+    }
+}
+
+/// Chain-owner-attested Person deletion receipt.
+///
+/// The receipt is durable evidence that the Person was permanently retired and its Host freed.
+/// It is returned by the deletion route and stored in the chain-owner tombstone. It can be
+/// presented later, so attestation verification does not apply a read-response freshness window;
+/// its `deletion_digest` still binds the exact accepted deletion body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonDeletionReceipt {
+    /// PersonID permanently deleted.
+    pub person_id: String,
+    /// Epoch retired by the deletion.
+    pub previous_epoch: u64,
+    /// Exact authority state digest retired by the deletion.
+    pub previous_state_digest: String,
+    /// HostID freed by the deletion.
+    pub host_id: String,
+    /// Chain-owner Unix time when the deletion was accepted.
+    pub retired_at: u64,
+    /// Digest of the accepted deletion body, including its nonce and issued_at.
+    pub deletion_digest: String,
+}
+
+impl PersonDeletionReceipt {
+    /// Validate shapes and the digest/authority field invariants of a deletion receipt.
+    pub fn validate(&self) -> Result<(), PersonControlError> {
+        validate_person_id(&self.person_id)?;
+        if self.previous_epoch == 0 {
+            return Err(invalid("previous_epoch", "must be at least 1"));
+        }
+        validate_digest("previous_state_digest", &self.previous_state_digest)?;
+        validate_ed25519_did_key("host_id", &self.host_id)?;
+        validate_digest("deletion_digest", &self.deletion_digest)?;
+        Ok(())
+    }
+}
+
 /// Backup head anchor fields signed by the current HostKey.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1508,6 +1743,16 @@ pub struct AttestedRecoveryTransitionReceipt {
     pub proof: AnchorProof,
 }
 
+/// Chain-owner-attested Person deletion receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttestedPersonDeletionReceipt {
+    /// Exact serialized receipt JSON covered by `proof`.
+    pub receipt_json: String,
+    /// Chain-owner attestation proof.
+    pub proof: AnchorProof,
+}
+
 /// Chain-owner-attested Host current credential.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1640,6 +1885,37 @@ pub fn verify_attested_recovery_transition_receipt(
     )?;
     let receipt: RecoveryTransitionReceipt = parse_record(&attested.receipt_json, "receipt")?;
     receipt.validate()?;
+    Ok(receipt)
+}
+
+/// Verify the chain-owner attestation on a Person deletion receipt.
+///
+/// The proof must be signed by `trust_root`, carry `expected_nonce` (the request nonce), and
+/// cover a receipt for `expected_person_id`. The receipt is durable and may be replayed after
+/// acceptance, so no read-response freshness window is applied. The caller must also bind it to
+/// the exact submitted deletion by comparing `deletion_digest`, `previous_epoch` and
+/// `previous_state_digest`, and may compare `host_id` with its last known current Host.
+pub fn verify_attested_person_deletion_receipt(
+    attested: &AttestedPersonDeletionReceipt,
+    trust_root: &str,
+    expected_person_id: &str,
+    expected_nonce: &str,
+) -> Result<PersonDeletionReceipt, PersonControlError> {
+    verify_attestation_proof(
+        PERSON_DELETION_RECEIPT_ATTESTATION_DOMAIN,
+        &attested.receipt_json,
+        &attested.proof,
+        trust_root,
+        Some(expected_nonce),
+        None,
+    )?;
+    let receipt: PersonDeletionReceipt = parse_record(&attested.receipt_json, "receipt")?;
+    receipt.validate()?;
+    if receipt.person_id != expected_person_id {
+        return Err(PersonControlError::AttestationInvalid(
+            "deletion receipt person_id does not match the expected Person".into(),
+        ));
+    }
     Ok(receipt)
 }
 
@@ -1798,6 +2074,20 @@ mod tests {
             .unwrap(),
             body,
         }
+    }
+
+    fn deletion_body(state: &PersonControlState) -> PersonDeletionBody {
+        PersonDeletionBody {
+            person_id: state.person_id.clone(),
+            previous_epoch: state.epoch,
+            previous_state_digest: state.state_digest.clone(),
+            nonce: NONCE.into(),
+            issued_at: NOW,
+        }
+    }
+
+    fn signed_deletion(state: &PersonControlState) -> PersonDeletion {
+        PersonDeletion::sign(deletion_body(state), &HOST_SEED, &R0_SEED).unwrap()
     }
 
     fn anchor_proof<T: Serialize>(
@@ -2423,15 +2713,262 @@ mod tests {
     }
 
     #[test]
-    fn shared_host_proves_only_its_own_person() {
+    fn deletion_requires_exact_state_and_both_current_authorities() {
+        let state = initial_state();
+        let deletion = signed_deletion(&state);
+        assert!(deletion.verify_for_state(&state).is_ok());
+        assert_eq!(
+            deletion.deletion_digest().unwrap(),
+            deletion.deletion_digest().unwrap()
+        );
+        assert!(deletion.deletion_digest().unwrap().starts_with("blake2b:"));
+
+        let mut wrong_person = deletion.clone();
+        wrong_person.body.person_id = "person:fedcba9876543210fedcba9876543210".into();
+        assert!(matches!(
+            wrong_person.verify_for_state(&state),
+            Err(PersonControlError::DeletionMismatch(_))
+        ));
+
+        let mut wrong_epoch = deletion.clone();
+        wrong_epoch.body.previous_epoch += 1;
+        assert_eq!(
+            wrong_epoch.verify_for_state(&state),
+            Err(PersonControlError::DeletionMismatch(
+                "previous_epoch does not match the current epoch".into()
+            ))
+        );
+
+        let mut wrong_digest = deletion.clone();
+        wrong_digest.body.previous_state_digest = hkb_hash(0xee);
+        assert_eq!(
+            wrong_digest.verify_for_state(&state),
+            Err(PersonControlError::DeletionMismatch(
+                "previous_state_digest does not match the current state".into()
+            ))
+        );
+
+        let mut wrong_host = deletion.clone();
+        wrong_host.host_key_signature = deletion.body.sign_host_key(&H1_SEED).unwrap();
+        assert_eq!(
+            wrong_host.verify_for_state(&state),
+            Err(PersonControlError::InvalidSignature(
+                "person_deletion_host_key"
+            ))
+        );
+
+        let mut wrong_recovery = deletion.clone();
+        wrong_recovery.recovery_authority_signature =
+            deletion.body.sign_recovery_authority(&R1_SEED).unwrap();
+        assert_eq!(
+            wrong_recovery.verify_for_state(&state),
+            Err(PersonControlError::InvalidSignature(
+                "person_deletion_recovery_authority"
+            ))
+        );
+
+        let mut transition_domain_host = deletion.clone();
+        transition_domain_host.host_key_signature = sign_object(
+            RECOVERY_TRANSITION_HOST_KEY_DOMAIN,
+            &deletion.body,
+            &HOST_SEED,
+        )
+        .unwrap();
+        assert_eq!(
+            transition_domain_host.verify_for_state(&state),
+            Err(PersonControlError::InvalidSignature(
+                "person_deletion_host_key"
+            ))
+        );
+
+        let mut transition_domain_recovery = deletion.clone();
+        transition_domain_recovery.recovery_authority_signature = sign_object(
+            RECOVERY_TRANSITION_OLD_RECOVERY_AUTHORITY_DOMAIN,
+            &deletion.body,
+            &R0_SEED,
+        )
+        .unwrap();
+        assert_eq!(
+            transition_domain_recovery.verify_for_state(&state),
+            Err(PersonControlError::InvalidSignature(
+                "person_deletion_recovery_authority"
+            ))
+        );
+
+        let mut changed_digest = deletion.clone();
+        changed_digest.body.nonce = "00112233445566778899aabbccddee00".into();
+        assert_ne!(
+            changed_digest.deletion_digest().unwrap(),
+            deletion.deletion_digest().unwrap()
+        );
+        let mut changed_issued_at = deletion.clone();
+        changed_issued_at.body.issued_at += 1;
+        assert_ne!(
+            changed_issued_at.deletion_digest().unwrap(),
+            deletion.deletion_digest().unwrap()
+        );
+
+        let next = signed_transition(transition_body(&state))
+            .advance(&state)
+            .unwrap();
+        assert_eq!(
+            deletion.verify_for_state(&next),
+            Err(PersonControlError::DeletionMismatch(
+                "previous_epoch does not match the current epoch".into()
+            ))
+        );
+        let mut next_body = deletion_body(&next);
+        next_body.nonce = "00112233445566778899aabbccddee01".into();
+        let next_deletion = PersonDeletion::sign(next_body, &H1_SEED, &R1_SEED).unwrap();
+        assert!(next_deletion.verify_for_state(&next).is_ok());
+        assert!(matches!(
+            next_deletion.verify_for_state(&state),
+            Err(PersonControlError::DeletionMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn deletion_freshness_is_bounded_at_first_acceptance() {
+        let state = initial_state();
+        let deletion = signed_deletion(&state);
+        assert!(deletion.is_fresh_at(NOW));
+        assert!(deletion.is_fresh_at(NOW - PERSON_DELETION_MAX_AGE_SECS));
+        assert!(deletion.is_fresh_at(NOW + PERSON_DELETION_MAX_AGE_SECS));
+        assert!(deletion.validate_freshness(NOW).is_ok());
+        assert!(!deletion.is_fresh_at(NOW - PERSON_DELETION_MAX_AGE_SECS - 1));
+        assert_eq!(
+            deletion.validate_freshness(NOW - PERSON_DELETION_MAX_AGE_SECS - 1),
+            Err(PersonControlError::DeletionStale)
+        );
+        assert_eq!(
+            deletion.validate_freshness(NOW + PERSON_DELETION_MAX_AGE_SECS + 1),
+            Err(PersonControlError::DeletionStale)
+        );
+
+        let mut zero = deletion_body(&state);
+        zero.issued_at = 0;
+        assert!(matches!(
+            zero.validate(),
+            Err(PersonControlError::InvalidField {
+                field: "issued_at",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn deletion_receipt_attestation_binds_person_nonce_and_exact_record() {
+        let state = initial_state();
+        let deletion = signed_deletion(&state);
+        let receipt = PersonDeletionReceipt {
+            person_id: state.person_id.clone(),
+            previous_epoch: state.epoch,
+            previous_state_digest: state.state_digest.clone(),
+            host_id: state.active_host.host_id.clone(),
+            retired_at: NOW,
+            deletion_digest: deletion.deletion_digest().unwrap(),
+        };
+        receipt.validate().unwrap();
+        let (receipt_json, proof) = anchor_proof(
+            PERSON_DELETION_RECEIPT_ATTESTATION_DOMAIN,
+            NONCE,
+            NOW,
+            &receipt,
+        );
+        let attested = AttestedPersonDeletionReceipt {
+            receipt_json,
+            proof,
+        };
+        let verified = verify_attested_person_deletion_receipt(
+            &attested,
+            &chain_owner_root(),
+            &state.person_id,
+            NONCE,
+        )
+        .unwrap();
+        assert_eq!(verified, receipt);
+        assert_eq!(
+            verified.previous_state_digest,
+            deletion.body.previous_state_digest
+        );
+        assert_eq!(
+            verified.deletion_digest,
+            deletion.deletion_digest().unwrap()
+        );
+        assert_eq!(
+            verify_attested_person_deletion_receipt(
+                &attested,
+                &chain_owner_root(),
+                &state.person_id,
+                "00112233445566778899aabbccddee99"
+            ),
+            Err(PersonControlError::NonceMismatch)
+        );
+        assert!(matches!(
+            verify_attested_person_deletion_receipt(
+                &attested,
+                &chain_owner_root(),
+                "person:someone-else",
+                NONCE
+            ),
+            Err(PersonControlError::AttestationInvalid(_))
+        ));
+        let mut wrong_root = attested.clone();
+        wrong_root.proof.signer = host_id_from_key_seed(&HOST_SEED);
+        assert_eq!(
+            verify_attested_person_deletion_receipt(
+                &wrong_root,
+                &chain_owner_root(),
+                &state.person_id,
+                NONCE
+            ),
+            Err(PersonControlError::UntrustedSigner)
+        );
+
+        let mut tampered_receipt = receipt.clone();
+        tampered_receipt.host_id = host_id_from_key_seed(&H1_SEED);
+        let tampered = AttestedPersonDeletionReceipt {
+            receipt_json: serde_json::to_string(&tampered_receipt).unwrap(),
+            proof: attested.proof.clone(),
+        };
+        assert!(matches!(
+            verify_attested_person_deletion_receipt(
+                &tampered,
+                &chain_owner_root(),
+                &state.person_id,
+                NONCE
+            ),
+            Err(PersonControlError::AttestationInvalid(_))
+        ));
+        let mut bad_host = receipt;
+        bad_host.host_id = "did:web:not-a-host-key".into();
+        assert!(matches!(
+            bad_host.validate(),
+            Err(PersonControlError::InvalidField {
+                field: "host_id",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn reused_host_proves_only_its_own_person() {
         let state_a = initial_state();
+        // A's transition retires H0 and frees it for another Person. chain-owner enforces that
+        // no two non-deleted states are active on H0 at once; the old state here is historical.
+        let next_a = signed_transition(transition_body(&state_a))
+            .advance(&state_a)
+            .unwrap();
+        assert!(next_a.has_active_host(&transition_body(&state_a).new_active_host));
         let mut body_b = registration_body();
         body_b.person_id = "person:fedcba9876543210fedcba9876543210".into();
         body_b.canonical_nickname = "person b".into();
         let state_b = PersonControlState::initial(&body_b).unwrap();
         assert_eq!(state_a.active_host.host_id, state_b.active_host.host_id);
         assert_eq!(state_a.active_host.hia_id, state_b.active_host.hia_id);
-        // A HostKey request/credential for A does not match B's PCS.
+        assert_ne!(state_a.active_host.host_id, next_a.active_host.host_id);
+        // A HostKey request/credential for the retired A state does not match B's PCS on the
+        // reused Host.
         let request = HostCurrentCredentialRequest::sign(
             HostCurrentCredentialRequestBody {
                 person_id: state_a.person_id.clone(),
@@ -2449,11 +2986,6 @@ mod tests {
         let credential_a = HostCurrentCredential::issue(&state_a, NOW).unwrap();
         assert!(credential_a.matches_state(&state_a));
         assert!(!credential_a.matches_state(&state_b));
-        // Switching Person A does not alter Person B's current Host authority.
-        let next_a = signed_transition(transition_body(&state_a))
-            .advance(&state_a)
-            .unwrap();
-        assert!(next_a.has_active_host(&transition_body(&state_a).new_active_host));
         assert!(state_b.has_active_host(&state_b.active_host));
     }
 

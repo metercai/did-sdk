@@ -54,8 +54,9 @@ profile VC 组装、链访问）由外部 SDK 提供，不在本仓库范围内�
   Provider 策略输入、基于 `host.principal-binding/v2` 的 `PersonHostBinding`，以及组合式失败
   关闭 Person 身份链验证 helper。`did_sdk::person_control` 提供权威的
   `PersonControlState`、`RecoveryTransition`/经链主证明的回执、短期
-  `HostCurrentCredential`、backup head 锚定与高风险 Host operation 类型。具体 Provider 与
-  Provider Registry 仍在 did-sdk 之外。
+  `HostCurrentCredential`、backup head 锚定、高风险 Host operation 类型，以及由 HostKey 与
+  recovery authority 共同签名、永久删除 Person 并释放其 Host 的 `PersonDeletion`/经链主
+  证明回执。具体 Provider 与 Provider Registry 仍在 did-sdk 之外。
 - **身份备份 / 恢复**：`did_sdk::recovery_factor` 定义当前由 K_unlock 派生的集合密钥计划
   （canonical 昵称、口令、32 字节 CSPRNG `K_unlock` 与 16 字节 catalog salt）、恢复 QR 与
   `CollectionKeyMaterial`。`did_sdk::backup_v2` 提供 Person Backup Collection：带必需
