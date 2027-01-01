@@ -52,23 +52,29 @@ profile VC 组装、链访问）由外部 SDK 提供，不在本仓库范围内�
 - **Person 核心（第一阶段）**：`did_sdk::person` 提供 `PersonId`/`Person`、typed
   `credential.person-identity/v1` 与 `credential.person-service-relationship/v1` W3C VC helper、
   Provider 策略输入、基于 `host.principal-binding/v2` 的 `PersonHostBinding`，以及组合式失败
-  关闭 Person 身份链验证 helper。具体 Provider 与 Provider Registry 仍在 did-sdk 之外。
-- **身份备份 / Host 迁移**：`did_sdk::recovery_factor` 定义当前由 K_unlock 派生的集合密钥计划
+  关闭 Person 身份链验证 helper。`did_sdk::person_control` 提供权威的
+  `PersonControlState`、`RecoveryTransition`/经链主证明的回执、短期
+  `HostCurrentCredential`、backup head 锚定与高风险 Host operation 类型。具体 Provider 与
+  Provider Registry 仍在 did-sdk 之外。
+- **身份备份 / 恢复**：`did_sdk::recovery_factor` 定义当前由 K_unlock 派生的集合密钥计划
   （canonical 昵称、口令、32 字节 CSPRNG `K_unlock` 与 16 字节 catalog salt）、恢复 QR 与
   `CollectionKeyMaterial`。`did_sdk::backup_v2` 提供 Person Backup Collection：带必需
   owner/recovery/access authority 与 catalog salt 的签名、只追加 catalog；按 Host 分版本的
-  identity snapshot；按日期+sequence 的独立 AEAD private block；以及回滚拒绝。迁移先取
+  identity snapshot；按日期+sequence 的独立 AEAD private block；以及回滚拒绝。恢复先取
   identity snapshot，之后可按需下载 private block。`did_sdk::backup` 仅保留当前
   `BackupStoreSnapshot`、`BackupKeyVault`/`BackupKeyVaultEntry` 导出边界与 `BackupError`；
   快照可能含可导出密钥种子，只能序列化在已封装的 identity snapshot 内。
-  `did_sdk::migration` 提供 `PersonHostMigrationGrant` 签名/验证与重签 profile evaluator；
-  PersonIdentityCredential claim 含可选 `recovery_authority`。备份服务与 App/Provider 迁移流程
-  仍在 did-sdk 之外。
-- **统一签发 v2**：`did_sdk::issuance_v2` 在活动版本化 issuer policy 下提供唯一的 Fresh/Reissue
-  签发管线：共享 profile 验证器、不透明 policy 授权 token、含 policy id/version 的回执、显式
-  anchor mode，以及可在最终凭证 hash 前纳入 EmailBindingVC Host proof 的签后 finalizer。默认
-  mode 要求新 anchor；只有显式 EmailBindingVC preserved-anchor mode 可保留既有 Host 无关
-  anchor 且不创建新顶层 anchor。
+  当前 Person 的恢复使用链主证明的 `PersonControlState` 与 `RecoveryTransition` 回执，随后以当前
+  Person/recovery authority 和 transition digest 重签 Provider PersonIdentityCredential 与
+  Service PersonServiceRelationshipVC。备份服务与 App/Provider 恢复流程仍在 did-sdk 之外。
+- **统一签发 v2**：`did_sdk::issuance_v2` 在活动版本化 issuer policy 下提供 Fresh/Reissue
+  签发管线。当前 issuance reason 为 `Fresh` 与 `Renewal`（`Ordinary` 仍是前 v2 的兼容默认值，
+  v2 永不发出）；回执固定包含九个字段 `profile`、`policy_id`、`policy_version`、
+  `issuance_reason`、`predecessor`、`authorization_digest`、`new_credential`、`new_anchor` 与
+  `effective_valid_until`。管线提供共享 policy 评估、不透明授权 token、显式 anchor mode，以及
+  可在最终凭证 hash 前纳入 EmailBindingVC Host proof 的签后 finalizer。默认 mode 要求新
+  anchor；只有显式 EmailBindingVC preserved-anchor mode 可保留既有 Host 无关 anchor 且不创建新
+  顶层 anchor。
 
 ## 确认处理器
 
@@ -158,4 +164,4 @@ VC 签发与加密存储、选择性披露与 VP 校验。说明见
 
 - [DidSdk Interface Contract](docs/DidSdk-Interface-Contract.md)
 - [Selective Disclosure Interoperability](docs/DidSdk-Interface-Contract.md#selective-disclosure)
-- [身份备份与 Host 迁移契约](docs/DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md) — K_unlock 派生 Backup Collection、Host 迁移与统一签发 v2
+- [Person 备份与恢复契约](docs/DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md) — K_unlock 派生 Backup Collection、PersonControlState 恢复与统一签发 v2

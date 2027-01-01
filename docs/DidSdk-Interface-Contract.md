@@ -3,9 +3,9 @@
 **English** · [简体中文](DidSdk-Interface-Contract.zh-CN.md)
 
 `did-sdk` 0.8.0 (v8) · Normative · 2026-12-30 · core did-sdk interface contract, including
-the Phase 1 Person core, K_unlock-derived Person Backup Collection and unified issuance v2
-amendments. See also:
-[Identity Backup and Host Migration Contract](DidSdk-Identity-Backup-Host-Migration-Contract.md).
+the Phase 1 Person core, PersonControlState recovery, K_unlock-derived Person Backup Collection
+and unified issuance v2 amendments. See also:
+[Person Backup and Recovery Contract](DidSdk-Identity-Backup-Host-Migration-Contract.md).
 
 `did-sdk` is a client-side trust engine for DID, VC-wallet, selective-disclosure and Anchor
 evidence verification. It is a library, not a server, chain node, network daemon or registry client.
@@ -24,6 +24,9 @@ evidence verification. It is a library, not a server, chain node, network daemon
 - the Phase 1 Person core: stable `PersonId` / Person authority, `PersonIdentityCredential`,
   Provider verification/selection inputs and policy, `PersonHostBinding`, and
   `PersonServiceRelationshipVC`;
+- `person_control`: authoritative `PersonControlState`, `RecoveryTransition` and its
+  chain-owner-attested receipt, short-lived `HostCurrentCredential`, backup-head anchoring and
+  high-risk Host-operation verification types;
 - the Person Backup Collection core (signed catalog, per-Host identity snapshots, date/sequence
   private blocks, K_unlock-derived keys and read-access authority) and the unified issuance v2
   model;
@@ -291,12 +294,13 @@ must have top-level `anchor_id` on the existing `IssuedVc` anchor with the exist
 `DidSdk::issue_person_identity_credential` requires a host-supplied `CredentialAnchorProvider`
 and uses the standard `issue_service_vc(..., anchor: Some(...))` confirmation/anchor/sign
 sequence. The typed wrapper preserves extra subject claims. Multiple credentials for the same
-Person/Host may coexist and are verified independently. For the backup/migration extension, an
-optional Provider-signed `credentialSubject.recovery_authority` (an Ed25519 did:key, distinct
-from the Person authority and HostID) binds a backup-able recovery authority used only for
-`PersonHostMigrationGrant` and by the independent Person Backup Service. Missing claim = that
-credential cannot use the lost-device recovery path; the offline old-Host path is unaffected.
-See [identity backup and Host migration](DidSdk-Identity-Backup-Host-Migration-Contract.md).
+Person/Host may coexist and are verified independently. An optional Provider-signed
+`credentialSubject.recovery_authority` (an Ed25519 did:key, distinct from the Person authority and
+HostID; mandatory in current enrollment and recovery issuance) binds the Person recovery authority
+used by `PersonControlState` recovery transitions and by backup collections. Recovery requires a
+chain-owner-attested `RecoveryTransition` receipt and reissues the credential with the current
+Person/recovery authorities and transition digest. A credential without the claim cannot act as
+the registered recovery authority for that flow. See [Person backup and recovery](DidSdk-Identity-Backup-Host-Migration-Contract.md).
 
 `PersonIdentityProvider` is the App-side Provider interface supplying metadata only
 (`provider_id`, `issuer_did`, `assurance`). The concrete Provider (including the Phase 1 Simple
@@ -673,20 +677,20 @@ anchor governance and core signature/proof/anchor checks. Each issuer installs i
 registry; chain-owner is not a global issuance-policy authority. Pre-v2 generic helpers
 (`issue_service_vc` and its typed/native issuer paths, `issue_self_asserted_vc`,
 `issue_selective_vc` and the authority-signer hooks) retain their optional-policy behavior where
-used outside the v2 contract. Unified issuance v2 and every Host-migration reissue require an
-active registered policy and fail closed otherwise; they MUST NOT use the pre-v2
+used outside the v2 contract. Unified issuance v2 requires an active registered policy and fails
+closed otherwise; it MUST NOT use the pre-v2
 optional-policy/`Ordinary` path as a bypass.
 
 `did_sdk::issuance_policy` (re-exported at the crate root) defines:
 
 - `IssuancePolicyRef { policy_id, version }` — immutable policy reference; non-empty id, positive
   version and unique `(id, version)` definitions.
-- `IssuanceReason::{Fresh, HostMigrationReissue, ClaimUpgrade, Renewal}` for v2, plus legacy
-  `Ordinary` for pre-v2 callers. V2 never emits `Ordinary`.
+- `IssuanceReason::{Fresh, Renewal}` for v2, plus legacy `Ordinary` for pre-v2 callers. V2 never
+  emits `Ordinary`.
 - `IssuancePolicyContext`: the existing issuer/subject/profile/claims/attributes/
   requested_valid_until/credential_kind/credential_format/credential_type fields plus
-  `issuance_reason`, `predecessor`, `migration_id`, `authorization_digest` and
-  `expected_new_host`. V2 W3C issuance uses `CredentialKind::Vc` and `CredentialFormat::W3cVc`.
+  `issuance_reason`, `predecessor` and `authorization_digest`. V2 W3C issuance uses
+  `CredentialKind::Vc` and `CredentialFormat::W3cVc`.
 - `IssuancePolicy`: `policy_id()`, `version()`, `evaluate(&IssuancePolicyContext) ->
   IssuancePolicyDecision`. `Allow { max_valid_until }` caps effective expiry to the earlier of
   requested validity and the cap (the cap alone when no expiry was requested); `Deny` fails the
@@ -699,16 +703,14 @@ optional-policy/`Ordinary` path as a bypass.
   id/version and definition match the authorization token.
 
 `did_sdk::issuance_v2` is the single Fresh/Reissue W3C issuance path required by this contract.
-The [Identity Backup and Host Migration Contract §9](DidSdk-Identity-Backup-Host-Migration-Contract.md#9-unified-issuance-v2-and-observability)
+The [Person Backup and Recovery Contract §9](DidSdk-Identity-Backup-Host-Migration-Contract.md#9-unified-issuance-v2-and-observability)
 is normative for its origin, shared-check, policy, receipt, preserved-anchor and finalizer rules.
 Its public surface includes:
 
 - `IssuanceOrigin::{Fresh, Reissue { authorization }}`, `IssuanceReason`,
   `PredecessorCredentialRef { vc_hash, anchor_id, issuer }`, `ReissueAuthorization { reason,
-  predecessor, authorization_digest, migration_id, expected_new_host }` and constructors
-  `host_migration`, `from_host_migration_grant`, `claim_upgrade`, `renewal`. HostMigrationReissue
-  requires migration id and expected new Host from the signed grant; ClaimUpgrade/Renewal use
-  their own evidence digest and no migration fields.
+  predecessor, authorization_digest }` and constructor `renewal`. `Renewal` is the only Reissue
+  reason and requires an exact predecessor plus its evidence digest.
 - `IssuanceRequest` with issuer, profile, credential type, claims, requested validity, origin,
   optional disclosure/credentialStatus data and explicit `anchor_mode`; constructors `fresh`,
   `reissue_intent`, builder `with_anchor_mode` and `preserving_existing_anchor`.
@@ -718,21 +720,23 @@ Its public surface includes:
   only this mode permits `anchor: None`, produces no top-level anchor and records
   `new_anchor: None`. No profile is silently exempt.
 - Async `ReissueValidator`, `ProfileReissueDispatcher::authorize_fresh`/`authorize_reissue`, and
-  opaque, non-cloneable `AuthorizedIssuance` carrying request/context/policy/cap. Built-in
-  PersonIdentity and Service relationship validators wrap the existing profile evaluators;
-  Gateway supplies its EmailBinding validator.
-- `IssuanceReceipt` / `IssuanceResult` with policy id/version, reason, predecessor, migration
-  metadata when applicable, final credential reference and new anchor. Receipts are produced after
-  successful signing/finalization and must be persisted/replayed by the issuer ledger.
+  opaque, non-cloneable `AuthorizedIssuance` carrying request/context/policy/cap. did-sdk defines
+  the validator trait but supplies no built-in profile validators; each issuer/profile owner
+  supplies its own.
+- `IssuanceReceipt` / `IssuanceResult` with the fixed nine fields `profile`, `policy_id`,
+  `policy_version`, `issuance_reason`, `predecessor`, `authorization_digest`, `new_credential`,
+  `new_anchor` and `effective_valid_until`. Receipts are produced after successful
+  signing/finalization and must be persisted/replayed by the issuer ledger.
 - `DidSdk::issue_authorized_v2`, `issue_authorized_v2_profile`, `issue_fresh_service_vc_v2` and
   `issue_fresh_service_vc_v2_profile`. The `_profile` methods take
   `FnOnce(&mut VerifiableCredential) -> Result<(), DidSdkError> + Send`; the finalizer runs after
   issuer proof/anchor creation but before the receipt, may only attach/replace `host_proof`, and a
   failure or forbidden field mutation compensates a newly created anchor.
 
-The shared dispatcher MUST perform the common authorization, predecessor/anchor currentness,
-Host/Person/HKB consistency, validity-cap and replay checks; profile validators add only profile
-checks. `AuthorizedIssuance` must not be reinterpreted as Fresh and its claims/cap must not be
+The shared dispatcher MUST validate requests/origins, resolve and enforce the required policy,
+apply the validity cap and bind the opaque authorization to one request. Profile-specific
+validators supply reason evidence and successor checks. `AuthorizedIssuance` must not be
+reinterpreted as Fresh and its claims/cap must not be
 replaced before signing. `issue_fresh_service_vc_v2` and `issue_authorized_v2` require a new anchor
 under their default mode; only an explicit preserved-anchor token may sign with `anchor: None`.
 
@@ -740,12 +744,12 @@ The native authority-signer paths for Principal/Person HostBinding, ServiceIdent
 AuthorityDelegation may still expose optional registries through `issuance_policy_registry()`;
 those pre-v2 authority-signing paths are outside the unified W3C issuance-v2 model.
 
-### 3.7 Person backup and Host migration core
+### 3.7 Person backup and recovery core
 
 The normative model is the
-[DidSdk Identity Backup and Host Migration Contract](DidSdk-Identity-Backup-Host-Migration-Contract.md),
-including its identity-first/private-later migration order, catalog/object authentication and
-unified issuance v2. The did-sdk surface is:
+[Person Backup and Recovery Contract](DidSdk-Identity-Backup-Host-Migration-Contract.md),
+including its identity-first/private-later recovery order, catalog/object authentication,
+PersonControlState recovery transitions and unified issuance v2. The did-sdk surface is:
 
 - `did_sdk::recovery_factor`: `KUnlock`, `CollectionKeyMaterial`, `RecoveryKeyId`, `RecoveryQr`
   and `RecoveryFactorError`. `CollectionKeyMaterial` requires the canonical nickname, a typed
@@ -777,11 +781,17 @@ unified issuance v2. The did-sdk surface is:
   read-only; non-exportable hardware keys are metadata only and never fabricate secrets. A
   snapshot may contain exportable key seeds and MUST only be serialized inside a sealed identity
   snapshot.
-- `did_sdk::migration` provides `PersonHostMigrationGrant` (old/new Host, action scope, challenge,
-  expiry, role signatures, domain-separated signing input, verification and
-  `new_host_binding_digest`), `recovery_authority` claim support and the profile evaluators used
-  by the issuance-v2 validators. The Person Backup Service, issuer HTTP endpoints,
-  MigrationWorklist and App orchestration remain outside did-sdk.
+- `did_sdk::person_control` provides the authoritative, chain-owner-attested
+  `PersonControlState`, initial registration, `RecoveryTransition` and `RecoveryTransitionReceipt`
+  types, short-lived `HostCurrentCredential`, backup-head anchoring (`BackupHeadAnchor`) and
+  high-risk Host-operation proof/verification types. A recovery transition atomically replaces the
+  active Host/HIA/HostKeyBinding/Person authority and recovery authority at the next epoch; R0,
+  H1 and R1 signatures and the exact previous state digest are required, and the attested receipt
+  binds the previous and current state. Ordinary Person operations use a HostCurrentCredential
+  with a matching HostKey proof; high-risk operations require online chain-owner verification.
+  Recovery-driven Provider/Service reissues bind the receipt's current authorities and
+  transition digest. The Person Backup Service, Provider/Service recovery endpoints and App
+  orchestration remain outside did-sdk.
 
 ## 4. Verification, security invariants and fail-closed rules
 
@@ -863,6 +873,13 @@ The following invariants are normative:
   bypass the Fresh policy context or be reinterpreted as Fresh. The default NewAnchor mode
   requires an anchor provider for both origins; only the explicit EmailBindingVC preserved-anchor
   mode may sign without a new anchor, and its receipt has no `new_anchor`.
+- Person currentness, active Host/HIA/HostKeyBinding/Person authority and the active backup
+  head are taken only from the chain-owner-attested `PersonControlState`; a
+  `HostCurrentCredential` is bound to a matching HostKey execution proof and is not a bearer
+  token. High-risk operations require fresh online chain-owner Host-operation verification. A
+  recovery transition must bind the exact previous state digest and is effective only through
+  its attested receipt; a retired Host remains rejected even while its old credential/anchor is
+  otherwise valid.
 - Person Backup Collection catalogs are signed, immutable revision chains with rollback rejection
   and object/catalog cross-binding. Identity snapshots and private blocks remain independently
   authenticated; no private block is required to perform identity recovery. Collection handles,
@@ -914,6 +931,12 @@ The following are removed and have no compatibility path:
   only HostKeyAgreement and `host.license-delivery/v1`.
 - **Scalar trust roots** (`attestation_trust_root`) and source-bound trust selectors. The only
   source is the Host-signed `host-trust-roots` document.
+- **Person Host-migration grant and ClaimUpgrade surfaces**: `did_sdk::migration`,
+  `PersonHostMigrationGrant`, the `HostMigrationReissue`/`ClaimUpgrade` issuance reasons and
+  validators, `migration_id`/`expected_new_host` fields, `from_host_migration_grant` and
+  `host_migration_grant_digest`, and the old v1 backup-envelope APIs are removed. Current recovery
+  uses `person_control` PCS plus the RecoveryTransition receipt and the K_unlock-derived backup
+  format; there is no grant-based or old-envelope fallback.
 
 ## 7. References
 

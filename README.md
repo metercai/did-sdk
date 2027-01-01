@@ -63,27 +63,33 @@ assembly and chain access) are provided by outside SDKs and are outside this rep
 - **Person core (Phase 1)**: `did_sdk::person` provides `PersonId`/`Person`, typed
   `credential.person-identity/v1` and `credential.person-service-relationship/v1` W3C VC helpers,
   Provider policy inputs, `PersonHostBinding` over `host.principal-binding/v2`, and the combined
-  fail-closed Person identity chain verification helper. The concrete Provider and Provider
-  Registry stay outside did-sdk.
-- **Person backup / Host migration**: `did_sdk::recovery_factor` defines the current
+  fail-closed Person identity chain verification helper. `did_sdk::person_control` provides the
+  authoritative `PersonControlState`, `RecoveryTransition`/attested receipt, short-lived
+  `HostCurrentCredential`, backup-head anchoring and high-risk Host-operation types. The concrete
+  Provider and Provider Registry stay outside did-sdk.
+- **Person backup / recovery**: `did_sdk::recovery_factor` defines the current
   K_unlock-derived collection key schedule (canonical nickname, passphrase, 32-byte CSPRNG
   `K_unlock` and 16-byte catalog salt), the recovery QR and `CollectionKeyMaterial`.
   `did_sdk::backup_v2` provides Person Backup Collections: a signed, append-only catalog with
   required owner/recovery/access authorities and catalog salt; per-Host versioned identity
   snapshots; date+sequence private data blocks as independent AEAD objects; and rollback
-  rejection. Identity snapshots migrate first; private blocks can be downloaded later.
+  rejection. Recovery reads the identity snapshot first; private blocks can be downloaded later.
   `did_sdk::backup` contains only the current `BackupStoreSnapshot`,
   `BackupKeyVault`/`BackupKeyVaultEntry` export boundary and `BackupError`; snapshots may contain
   exportable key seeds and must be serialized only inside a sealed identity snapshot.
-  `did_sdk::migration` provides `PersonHostMigrationGrant` signing/verification and reissue
-  profile evaluators; Person IdentityCredential claims include optional `recovery_authority`.
-  The backup service and App/provider migration flows remain outside did-sdk.
-- **Unified issuance v2**: `did_sdk::issuance_v2` provides one Fresh/Reissue issuance pipeline under
-  an active, versioned issuer policy: shared profile validators, opaque policy-authorization
-  tokens, policy-id/version receipts, explicit anchor modes and a post-sign finalizer so an
-  EmailBindingVC Host proof is covered by the final credential hash. The default mode requires a
-  new anchor; only the explicit EmailBindingVC preserved-anchor mode may retain its existing
-  host-independent anchor with no new top-level anchor.
+  Recovery of a current Person uses the chain-owner-attested `PersonControlState` and
+  `RecoveryTransition` receipt, followed by reissue of the Provider PersonIdentityCredential and
+  Service PersonServiceRelationshipVC with the current Person/recovery authorities and transition
+  digest. The backup service and App/provider recovery flows remain outside did-sdk.
+- **Unified issuance v2**: `did_sdk::issuance_v2` provides the Fresh/Reissue issuance pipeline
+  under an active, versioned issuer policy. Current issuance reasons are `Fresh` and `Renewal`
+  (`Ordinary` remains the legacy pre-v2 default and is never emitted by v2); receipts have the
+  fixed nine fields `profile`, `policy_id`, `policy_version`, `issuance_reason`, `predecessor`,
+  `authorization_digest`, `new_credential`, `new_anchor` and `effective_valid_until`. The
+  pipeline provides shared policy evaluation, opaque authorization tokens, explicit anchor modes
+  and a post-sign finalizer so an EmailBindingVC Host proof is covered by the final credential
+  hash. The default mode requires a new anchor; only the explicit EmailBindingVC preserved-anchor
+  mode may retain its existing host-independent anchor with no new top-level anchor.
 
 ## Confirmation handler
 
@@ -191,4 +197,4 @@ Each release publishes all three languages for the same four targets:
 
 - [DidSdk Interface Contract](docs/DidSdk-Interface-Contract.md)
 - [Selective Disclosure Interoperability](docs/DidSdk-Interface-Contract.md#selective-disclosure)
-- [Identity Backup and Host Migration Contract](docs/DidSdk-Identity-Backup-Host-Migration-Contract.md) — K_unlock-derived Backup Collection, Host migration and unified issuance v2
+- [Person Backup and Recovery Contract](docs/DidSdk-Identity-Backup-Host-Migration-Contract.md) — K_unlock-derived Backup Collection, PersonControlState recovery and unified issuance v2

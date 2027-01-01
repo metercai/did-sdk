@@ -1,18 +1,21 @@
-# DidSdk Identity Backup and Host Migration Contract
+# DidSdk Person Backup and Recovery Contract
 
 **English** · [简体中文](DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md)
 
 `did-sdk` 0.8.0 · Normative · 2026-12-30 · **Current design**
 
-> Status. This is the current consolidated design. `did-sdk` provides the Person Backup Collection
-> core, migration grants and profile evaluators, and the unified issuance v2 dispatcher, signing
-> and audit receipts. The independent Person Backup Service, issuer HTTP endpoints,
-> MigrationWorklist execution and App UI remain outside did-sdk. All backup data uses the single
-> current K_unlock-derived Person Backup Collection format.
-
-This contract is authoritative for Person backup, Host migration and unified issuance v2. Where
-it conflicts with the [DidSdk Interface Contract](DidSdk-Interface-Contract.md) on those
-subjects, this contract prevails.
+> Status. This is the current consolidated contract for Person backup and recovery. `did-sdk`
+> provides the K_unlock-derived Person Backup Collection core, chain-owner-attested
+> `PersonControlState` recovery transitions, current-Host credentials, backup-head anchoring and
+> the unified issuance v2 pipeline. The independent Person Backup Service, Provider/Service HTTP
+> endpoints and App orchestration remain outside did-sdk. All backup data uses the single current
+> K_unlock-derived format.
+>
+> Removed surfaces: `did_sdk::migration`, `PersonHostMigrationGrant`, the
+> `HostMigrationReissue`/`ClaimUpgrade` issuance reasons and validators,
+> `migration_id`/`expected_new_host` fields, grant helpers and the old v1 backup-envelope APIs are
+> not part of this contract and MUST NOT be used. Recovery is governed by the
+> PersonControlState/RecoveryTransition receipt described here.
 
 ## 1. Normative language and scope
 
@@ -23,102 +26,96 @@ Scope:
 - Person Backup Collection: authenticated catalog, per-Host versioned identity snapshots,
   date-and-sequence private data blocks, independent object retrieval, the K_unlock-derived
   collection key schedule, recovery QR and read-access authority;
-- migration of one stable `person_id` between Hosts for the old-Host-online and old-Host-lost
-  paths, with a new HostKey/HostID and a new Person authority key;
-- reissue of still-valid old-Host credentials and their anchors through unified issuance v2,
-  including policy, shared validation, anchor mode, receipts and audit observability;
-- the boundary of the independently operated Person Backup Service;
-- post-migration recovery-authority rotation and creation of a fresh backup collection under the
-  new Person authority, rotated recovery authority, fresh `K_unlock` and fresh catalog salt; the
-  passphrase may be reused only after passing the current new-Profile policy.
+- PersonControlState as the single current-Host authority; RecoveryTransition and its
+  chain-owner-attested receipt; short-lived HostCurrentCredential; backup-head anchoring and
+  high-risk Host-operation verification;
+- recovery-driven reissue of the Provider PersonIdentityCredential and Service
+  PersonServiceRelationshipVC using the attested recovery receipt;
+- unified issuance v2: Fresh and Renewal issuance under a required active versioned policy,
+  opaque authorization, explicit anchor modes and the fixed nine-field receipt;
+- the boundary of the independently operated Person Backup Service.
 
 Non-goals:
 
-- no client-rebind; the old HostKey/HostID MUST NOT become the new Host's current identity;
+- no legacy Host-migration grant, recovery-claim upgrade, removed issuance reason or old backup
+  envelope is read, converted, served or used as a fallback;
+- no client-rebind and no reuse of a retired HostKey/HostID as the current Host;
 - no global Person ledger, Person data registry or chain-owner global issuance-policy registry;
-- no change to Provider, Service or Gateway trust policies outside their own versioned policies;
-- this revision does not define object retirement/tombstone APIs or service retention policy;
-- ordinary mail/document sync is outside this contract; the App owns the contents of private
-  blocks.
+- no object retirement/tombstone API or service retention policy in this revision;
+- ordinary mail/document sync is outside this contract; the App owns private-block contents.
 
-## 2. Terms and credential model
+## 2. Terms
 
-- **Person** is an immutable `person_id`; it does not change across Hosts. A Host migration
-  creates a new Person authority key while preserving `person_id`.
-- **Old Host / New Host**: each HostID is the Ed25519 `did:key` of that Host's one fixed
-  HostKey and HostSeed. The new Host MUST generate its own HostSeed, HostKey, HostID and new
-  Person authority key. The old HostSeed/HostKey MUST NOT be installed as the new current Host.
-- **Migration snapshot**: an identity snapshot opened through `backup_v2` as an isolated
-  `IdentitySnapshotPayload`. It is used only for confirmation, signatures and recovery; it MUST
-  NOT be used as the current HostRuntime or as a new-Host credential.
-- **Migration session**: one lifecycle identified by `migration_id`.
-- **Issuer**: the Provider, Service or Gateway/address authority that signs a VC. chain-owner
-  governs anchors; it is not a VC issuer. Each issuer owns its in-process versioned issuance
-  policies.
-- **Person recovery authority** (`recovery_authority`): an independent Ed25519 did:key generated
-  for recovery/migration. It MUST be backup-able, and its seed is protected by the recovery
-  collection's encrypted identity snapshot under the K_unlock-derived key schedule. Its public key
-  is bound through the optional
-  `credentialSubject.recovery_authority` claim in a Provider-issued PersonIdentityCredential. It
-  may sign `PersonHostMigrationGrant` and collection-authority operations, never ordinary Person
-  operations. A lost-old-Host migration accepts it only through the Provider's versioned recovery
-  policy; the new Host's credential carries it or rotates it by policy.
-- **Credential taxonomy**: `CredentialKind` has exactly `Anchor` and `Vc`. A VC is W3C
-  (`W3cVc`) or non-W3C/native (`ProviderVc`). HostExecutionProof, HostRef, anchor ids and VC
-  hashes are references/evidence, not credentials.
-- **Backup Collection (`backup_set_id`)**: one Person backup set shared by all its Host identity
+- **Person** is an immutable `person_id`. A recovery replaces the current Host and Person
+  authority while preserving `person_id`.
+- **Current Host / recovery Host**: each HostID is the Ed25519 `did:key` of that Host's one fixed
+  HostKey. A recovery Host MUST generate a new HostSeed, HostKey, HostID, HostIdentityAnchor and
+  Person authority. The retired HostKey/HostID MUST NOT be installed as the current Host.
+- **K_unlock**: the 32-byte CSPRNG collection secret. Collection handle, access authority and
+  root key require canonical nickname, passphrase, `K_unlock` and catalog salt together.
+- **Recovery QR**: the single encrypted recovery format defined by `did_sdk::recovery_factor`. It
+  carries the Person ID hint, `K_unlock`, recovery key id and generation, and requires the
+  passphrase to open.
+- **PersonControlState**: the chain-owner-attested record of one Person's epoch, exact current
+  Host/HIA/HostKeyBinding/Person authority, current recovery authority, active backup-set id and
+  current backup head. It is the sole authority for Person currentness and the active collection.
+- **RecoveryTransition**: the R0-signed, H1-accepted and R1-proof-of-possession transition that
+  atomically replaces the current-Host authority at the next epoch. Its chain-owner-attested
+  **RecoveryTransitionReceipt** records the previous and current state.
+- **Person recovery authority** (`recovery_authority`): an independent Ed25519 did:key used to
+  sign a RecoveryTransition from the current state. Its seed is backed up in the encrypted
+  identity snapshot under the collection key schedule. Its public key is bound by the optional
+  Provider-issued `credentialSubject.recovery_authority` claim; current enrollment and recovery
+  issuance carry it.
+- **Backup Collection (`backup_set_id`)**: one Person backup set shared by its Host identity
   snapshots and private data blocks. It has one canonical nickname/passphrase/`K_unlock`/
   `catalog_salt` key schedule, one read-only access authority and one owner/recovery authority
   pair.
 - **Backup Catalog**: the authenticated, append-only index of the collection's identity snapshots
   and private data blocks. Its profile is `aimail.person-backup.catalog`.
 - **Identity Snapshot**: an independently encrypted object for exactly one
-  `(host_id, identity_version)`. It contains the complete did-sdk store snapshot for that Host.
-- **Private Data Block**: an independently encrypted object for exactly one `(date, sequence)`
-  in the collection's private-data namespace.
-- **K_unlock**: the 32-byte CSPRNG collection secret. The handle, access authority and root key
-  require canonical nickname, passphrase, `K_unlock` and catalog salt together.
-- **Recovery QR**: the single encrypted recovery format defined by `did_sdk::recovery_factor`. It
-  carries the Person ID hint, `K_unlock`, recovery key id and generation, and requires the
-  passphrase to open.
+  `(host_id, identity_version)`, containing the complete did-sdk store snapshot for that Host.
+- **Private Data Block**: an independently encrypted object for exactly one `(date, sequence)` in
+  the collection's private-data namespace.
 - **Owner authority**: the collection owner Ed25519 did:key pinned at collection creation,
-  normally the Person authority. It is not automatically replaced when a Host migration changes
-  the Person authority.
-- **Collection read-access authority**: the Ed25519 did:key of the access seed from the current
-  collection key schedule, used only for authenticated reads/lists.
+  normally the current Person authority. It is not changed in place by a recovery.
+- **Collection read-access authority**: the Ed25519 did:key of the access seed from the collection
+  key schedule, used only for authenticated reads/lists.
+- **Recovery-driven reissue**: Provider PersonIdentityCredential or Service
+  PersonServiceRelationshipVC issuance after an accepted RecoveryTransition. The new claims bind
+  the receipt's current Person/recovery authorities and transition digest.
 
 ## 3. Invariants
 
-1. One Person has at most one valid Host at a time. All old-Host PersonIdentityCredential
-   anchors MUST be revoked before (or atomically with) issuing the new Host credential.
-   Host-independent anchors preserved by profile policy (for example the EmailBinding anchor
-   referenced by EmailBindingVC) are not old-Host credential anchors and are not revoked merely
-   because the Host changed.
-2. The new Host MUST have a new HostKey, HostID, HostIdentityAnchor and new Person authority key.
-   Old HostSeed/HostKey MUST NOT be imported as the current Host.
-3. Old Host credentials, bindings and anchors are history only after reissue; they MUST NOT pass
-   as current new-Host credentials. A preserved host-independent anchor keeps only its
-   host-independent role.
-4. Migration MUST be authorized by the old Person authority, the old HostKey where required, or
-   a Provider-attested `recovery_authority`. Knowing `person_id` is never sufficient.
-5. Evidence used for reissue MUST be active, unrevoked, unexpired and tied to the old Host at
-   migration time.
-6. Migration MUST NOT extend lifetime: the new validity MUST NOT exceed the old remaining
-   validity or the issuer's applicable policy cap.
-7. Migration MUST be idempotent, one-time and auditable: one `migration_id` maps to one target
-   new Host and cannot be replayed to another target or another predecessor.
-8. Backup objects are immutable; accepted catalog revisions are append-only and linked by
+1. `PersonControlState` is the only authority for the current Host/HIA/HostKeyBinding/Person
+   authority, current recovery authority and active backup collection/head. A retired Host MUST
+   NOT pass currentness even while its old credential and anchor remain valid.
+2. A RecoveryTransition MUST increment the epoch, bind the exact previous state digest, and name
+   a new Host/HIA/HostKeyBinding/Person authority and new recovery authority distinct from the
+   previous values. R0, H1 and R1 signatures are all required under distinct domains.
+3. Chain-owner applies an accepted transition atomically and attests the receipt containing the
+   previous and current state. Consumers MUST verify the attestation under pinned roots and match
+   the receipt to a fresh attested PersonControlState before treating A1/R1 as current.
+4. Only the current Host may anchor a backup head or perform high-risk Person operations.
+   Ordinary operations require a short-lived HostCurrentCredential paired with a matching
+   HostExecutionProof; a credential alone is not a bearer token. High-risk operations require
+   fresh online chain-owner Host-operation verification.
+5. Backup objects are immutable; accepted catalog revisions are append-only and linked by
    `previous_catalog_digest`; catalog rollback and object substitution MUST fail.
-9. Identity migration MUST require only one selected identity snapshot. Private blocks MUST NOT
-   be required to establish the new Host identity; they may be downloaded later, selectively or
-   in whole.
-10. Every unified-v2 issuance/reissue MUST be authorized by an active registered versioned
-    policy and MUST produce the policy-bound receipt defined in §9. A policy-required path with a
-    missing, unknown or denied policy fails closed.
-11. Collection handle, access authority and root key MUST be derived only through the current
-    fixed schedule from canonical nickname, passphrase, `K_unlock` and catalog salt. No
-    passphrase-only or `K_unlock`-only entry point and no catalog/request-supplied KDF parameters
-    are permitted.
+6. Identity recovery MUST require only one selected identity snapshot. Private blocks MUST NOT be
+   required to establish the new Host or complete recovery; they may be downloaded later.
+7. Collection handle, access authority and root key MUST be derived only through the fixed
+   schedule from canonical nickname, passphrase, `K_unlock` and catalog salt. There is no
+   passphrase-only or `K_unlock`-only entry point and no catalog/request-supplied KDF parameters.
+8. Recovery-driven Provider/Service reissues MUST bind the receipt's current Person authority,
+   recovery authority and transition digest in the signed credential. They use the current
+   anchored issuance path and issuer-local policy gate; they do not invent a removed issuance
+   reason or a second credential format.
+9. Unified issuance v2 uses only `Fresh` and `Renewal`; `Ordinary` is the legacy pre-v2 default
+   and is never emitted by v2. Every successful v2 issuance has the fixed nine-field receipt.
+10. The source collection is retained as an archive and is not retroactively revoked. The new
+    generation uses a fresh collection; old holders may still decrypt the old collection with its
+    old keys, passphrase and K_unlock.
 
 ## 4. Backup Collection and Catalog
 
@@ -149,16 +146,14 @@ canonical `snapshot_ref`, `digest`, plaintext `size` and the publishing `catalog
 
 The catalog is **authenticated canonical bytes, not an encrypted object**. Its Host IDs, dates,
 sizes, digests, revisions and authorities are visible to the storage service and MUST be treated
-as sensitive metadata, not as secret. Object payloads are encrypted; only the required
-object-envelope binding fields and catalog metadata are visible.
+as sensitive metadata, not as secret.
 
 `owner_authority`, `recovery_authority` and `backup_access_authority` MUST be distinct Ed25519
 did:keys. The catalog stores the `backup_set_id` and access authority derived by the collection
 key material unchanged; `recovery_authority` is mandatory. Collection authorities,
 `backup_set_id`, `person_id` and `catalog_salt` are pinned for the collection's lifetime; a later
-revision MUST NOT change them. Changing an authority or creating a collection with a different
-authority requires a new collection. The catalog carries no KDF algorithm or cost parameters:
-Argon2id costs are fixed in code and MUST NOT be supplied by a catalog, request or QR.
+revision MUST NOT change them. The catalog carries no KDF algorithm or cost parameters: Argon2id
+costs are fixed in code and MUST NOT be supplied by a catalog, request or QR.
 
 ### 4.2 Catalog authentication, revisions and rollback
 
@@ -176,7 +171,7 @@ aimail.person-backup.catalog-signature
 
 `owner_signature` is the 64-byte Ed25519 signature, encoded as 128 lowercase hex characters,
 over those bytes. Despite the field name, it may be produced by `owner_authority` or by the
-collection's registered `recovery_authority`; a recovery-signed revision does not replace
+collection's required `recovery_authority`; a recovery-signed revision does not replace
 `owner_authority`.
 
 - The first accepted catalog revision MUST be revision 1, owner-signed, empty (`identity=[]`,
@@ -207,19 +202,19 @@ The canonical reference is
   version for the same Host MUST be the previous latest + 1 and MUST name that version as
   `parent_version`. Versions form an unbroken per-Host chain; `identity_latest[host_id]` MUST name
   the latest published version.
-- A snapshot is the complete did-sdk store state for that Host plus the Person root/authority and
-  recovery material needed for recovery. It includes exportable KeyVault material, credential
-  store entries, DID/document records, anchor evidence and Host/Person/Address records. For
+- A snapshot is the complete did-sdk store state for that Host plus the current Person/recovery
+  material needed for recovery. It includes exportable KeyVault material, credential store
+  entries, DID/document records, anchor evidence and Host/Person/Address records. For
   non-exportable hardware keys only metadata is present; private keys MUST NOT be fabricated.
 - The snapshot plaintext payload contains `backup_set_id`, `person_id`, `host_id`,
   `identity_version`, `parent_version`, `created_at` and the complete store snapshot. Its object
-  is one atomic AEAD ciphertext; this revision does not define inner snapshot chunks.
-- A snapshot is independent: opening it requires only the signed catalog and the collection
-  key material derived from canonical nickname, passphrase, `K_unlock` and the catalog's
+  is one atomic AEAD ciphertext; the format does not define inner snapshot chunks.
+- A snapshot is independent: opening it requires only the signed catalog and the collection key
+  material derived from canonical nickname, passphrase, `K_unlock` and the catalog's
   `catalog_salt`, never any private data block. The material's backup-set id and access authority
   MUST equal the catalog's. A missing/truncated snapshot fails AEAD/digest verification and MUST
   NOT be replaced by another version without failing catalog checks.
-- Old Host snapshots remain history and are retained after migration. A new Host starts its own
+- Retired Host snapshots remain history in the source collection. A new Host starts its own
   chain at `(new_host_id, identity_version=1, parent_version=None)`.
 - Other private data is never part of an identity snapshot.
 
@@ -227,8 +222,8 @@ The canonical reference is
 
 The canonical reference is `private/{backup_set_id}/{date}/{sequence}` and
 `block_id = "private:{date}:{sequence}"`. Block profile:
-`aimail.person-backup.object` (envelope) and
-`aimail.person-backup.private-block` (plaintext payload).
+`aimail.person-backup.object` (envelope) and `aimail.person-backup.private-block` (plaintext
+payload).
 
 - `date` is a user-local natural day in `YYYY-MM-DD`; `timezone` is an IANA timezone recorded
   with the block. All blocks under one date MUST use the same timezone. Cross-timezone writes
@@ -243,7 +238,7 @@ The canonical reference is `private/{backup_set_id}/{date}/{sequence}` and
   snapshots.
 - The catalog has no completeness marker for private dates. A "complete" backup is an
   application-level statement that all desired identity snapshots and date blocks were included;
-  absence of one block is not an identity-migration failure.
+  absence of one block is not an identity-recovery failure.
 - Private data is never included in an identity snapshot. Snapshot and block opens remain
   independently possible; no cross-object plaintext reference or shared chunk is permitted.
 
@@ -362,12 +357,12 @@ example by a read-access-authority signature over request nonce, time, operation
 and object ref/revision. Anonymous downloads are forbidden; an unguessable `backup_set_id` is not
 authentication.
 
-## 6. Person Backup Service (independent service)
+## 6. Person Backup Service
 
 The Person Backup Service is an independently deployed ciphertext/objects store. It is not part of
-chain-owner, chain state, anchor governance or anchor audit, and does not read anchor records. It
-stores signed catalogs and encrypted objects and MUST NOT decrypt, log secrets or infer VC
-content. Its API is addressed by `backup_set_id`:
+chain-owner state, anchor governance or anchor audit. It stores signed catalogs and encrypted
+objects and MUST NOT decrypt, log secrets or infer VC content. Its API is addressed by
+`backup_set_id`:
 
 ```text
 GET  /person-backups/{backup_set_id}/catalog
@@ -387,393 +382,202 @@ POST /person-backups/{backup_set_id}/catalog/publish
   referenced object's public binding fields match the catalog entry. It MUST reject rollback and
   same-revision/different-digest catalogs. Each new catalog revision introduces exactly one new
   object.
-- **Objects:** PUT requires owner/recovery authority authentication and creates immutable object
-  bytes at the canonical ref. Reusing a ref with different bytes MUST be rejected. An object is
-  active only after its catalog revision is accepted; the publish step MUST be atomic with making
-  that revision the collection head. Clients MUST recheck object/catalog consistency after
-  download.
+- **High-risk writes and head changes:** PUT/publish and backup-head-affecting operations require
+  the current Host to sign a HostOperation and a fresh chain-owner current-Host verification; the
+  service MUST NOT trust an old HIA/anchor, a HostCurrentCredential alone or cached state. It
+  remains stateless about chain-owner databases and stores no head authority.
 - **Reads/lists:** GET/list requires authentication by the pinned read-access authority (owner or
   recovery authority may also authenticate reads if the service supports it). Anonymous reads are
-  forbidden. Read access MUST NOT authorize PUT/publish. The service MUST verify catalog
-  signatures and the object-envelope fields it can see; it cannot verify plaintext content and
-  MUST NOT treat a valid access signature as proof of object plaintext.
+  forbidden. Read access MUST NOT authorize PUT/publish. The service verifies catalog and
+  object-envelope fields but cannot verify plaintext content and MUST NOT treat a valid access
+  signature as proof of plaintext.
 - The service sees catalog metadata (Host IDs, dates, sizes, digests) and ciphertext. It MUST NOT
   log keys, attempt decryption, require the passphrase or `K_unlock`, or request a derived key. It
   MUST reject unknown catalog/object profiles and versions.
-- Operational limits (for example maximum catalog/object sizes, revision retention and rate
-  limits) are configurable and are not trust roots; exceeding them fails the request.
-- This revision defines no object retirement/tombstone semantics. A missing catalog ref is not
-  authorization to delete or replace an old revision/object.
+- Operational limits (maximum sizes, retention, rate limits) are configurable and are not trust
+  roots; exceeding them fails the request.
+- No object retirement/tombstone semantics are defined. A missing catalog ref is not authorization
+  to delete or replace an old revision/object.
 
-## 7. Migration authorization
+## 7. PersonControlState and recovery transitions
 
-After the new Host has initialized its new HostSeed/HostKey/HostID, HostIdentityAnchor and new
-Person authority public key, it creates an offer. When the old Host is online, the old Person
-authority signs the one-time grant. When the old Host is lost, a recovery authority whose public
-key is bound by the Provider in a current PersonIdentityCredential claim signs it; a
-non-exportable hardware Person authority cannot be used for that path.
+`did_sdk::person_control` defines the shared contract for Person current-Host authority:
 
-```text
-profile = "did-ddk.person-host-migration-grant/v1"
-migration_id
-person_id
-old_host = { host_id, host_key_binding_hash, person_authority, credential_anchor_refs[] }
-new_host = { host_id, host_key_binding_hash, person_authority, host_identity_anchor_id }
-challenge
-issued_at, expires_at
-scope = allowed migration actions
-signatures = (old_person_authority | recovery_authority), optional old_host_key, new_host_key
-```
+- `PersonControlState` contains `person_id`, `canonical_nickname`, `epoch`, `active_host`
+  (`host_id`, `hia_id`, `host_key_binding_hash`, `person_authority`), `recovery_authority`,
+  optional `active_backup_set_id`, optional `backup_head` (`revision`, `digest`, `anchored_at`),
+  optional `previous_state_digest` and `state_digest`. Epoch 1 is established by initial
+  registration; only a recovery transition increments it.
+- The chain-owner-attested state is the sole source of current Host, HIA, HostKeyBinding, Person
+  authority, recovery authority and active backup set/head. Consumers MUST verify the attestation
+  under pinned chain-owner roots and reject stale epochs, mismatched state digests, wrong
+  Person/Host and forged receipts.
+- `RecoveryTransition` carries a body with `person_id`, `previous_epoch`,
+  `previous_state_digest`, the complete new `active_host` (H1/HIA1/A1), `new_recovery_authority`
+  (R1), `nonce` and `issued_at`. It requires the old recovery authority R0 signature, the new
+  HostKey H1 acceptance and the new recovery authority R1 proof of possession over distinct
+  domains. Chain-owner verifies the exact previous state, validates Host-level evidence, applies
+  the transition atomically and emits/attests a `RecoveryTransitionReceipt`.
+- The receipt contains `person_id`, `transition_digest`, previous/current epochs, previous/current
+  state digests, previous/current `active_host` and previous/current recovery authorities. It is
+  the authoritative proof that A1/R1 replaced A0/R0; consumers MUST match it to a fresh PCS before
+  reissuing credentials or anchoring a new collection. Old Host/HIA/A0/R0 are not current after
+  acceptance.
+- `HostCurrentCredential` is a short-lived chain-owner-issued credential (fixed TTL and clock-skew
+  bounds) for ordinary Person operations. It MUST be paired with a matching HostKey execution
+  proof over the request; it is not a bearer token. High-risk operations MUST use a fresh online
+  chain-owner Host-operation verification bound to the exact operation/nonce/person/collection.
+- `BackupHeadAnchor` is signed by the active HostKey over `person_id`, `backup_set_id`,
+  `revision`, `digest`, `nonce` and `issued_at`. Chain-owner verifies the current Host and PCS,
+  updates the active head for the same collection monotonically, and atomically replaces the
+  active collection/head when a new collection is anchored.
+- A Service relationship recovery reissue binds `person_authority`, `recovery_authority` and
+  `recovery_transition_digest` in its claims. These three fields are required for the recovery
+  path, not optional caller assertions.
 
-Signatures MUST cover all fields under the grant's dedicated signature domain. The grant MUST be
-signed by the old Person authority or Provider-attested recovery authority; the new HostKey MUST
-sign acceptance; old HostKey retirement confirmation is optional per Provider policy. Each
-issuer MUST still verify its own anchor records, currentness and versioned issuance policy. A
-`migration_id` maps to one new Host and MUST be single-use/replay-protected by the issuer's
-ledger. Grants expire and concurrent migrations MUST be mutually exclusive. The grant MUST NOT
-contain the recovery passphrase.
+## 8. Recovery and backup order
 
-## 8. Backup recovery and migration order
-
-The following order is mandatory when migration uses a Person Backup Collection:
-
-1. The new Host is initialized with new HostSeed/HostKey/HostID, new Person authority and its own
-   HostIdentityAnchor. The user scans or provides the recovery QR and enters the canonical
-   nickname and passphrase. The client decrypts the QR to obtain the `person_id` hint, `K_unlock`
-   and generation, derives `backup_set_id` and the read-access authority with the current key
-   schedule, and uses authenticated reads to fetch the signed catalog. The catalog's
+1. The user scans or provides the current Recovery QR and enters the canonical nickname and
+   passphrase. The client decrypts the QR to obtain the `person_id` hint, `K_unlock` and
+   generation, derives `backup_set_id` and the read-access authority, and uses authenticated
+   reads to fetch the attested `PersonControlState` and signed catalog. The catalog's
    `catalog_salt` is required to derive the collection root key.
-2. Fetch and verify the signed catalog, enforce the rollback guard, and select the old Host's
-   latest published identity version (or an explicitly selected valid identity version). Verify
-   that the corresponding catalog entry is immutable and correctly referenced.
-3. Download **only that identity snapshot** and verify catalog ref, digest/size, object AAD and
-   plaintext integrity. Open it only through `backup_v2` with matching `CollectionKeyMaterial`
-   into an isolated `IdentitySnapshotPayload`, never into the active new Host store/runtime. This
-   snapshot supplies the old Person/Host credentials, anchors and recovery material needed for
-   the grant.
-4. Construct and validate the grant, run unified issuance v2 for the required Provider, Service
-   and Gateway profiles, and establish the new Host's PersonIdentityCredential, PersonHostBinding,
-   HostIdentityAnchor and other required new credentials. Old Host credential anchors MUST be
-   revoked before or atomically with the new issuance; preserved host-independent anchors follow
-   the profile rules in §9.4 and §10.
-5. **Only after identity migration succeeds**, download any required private data blocks by date
-   and sequence, selectively or in whole. Private blocks MUST NOT be a prerequisite for identity
-   migration, new Host activation or recovery-authority grant validation.
-6. The new Host MUST NOT append its own identity snapshot, or any catalog revision, to the
-   source collection. The source collection's owner/recovery authorities remain bound to the old
-   Host, so continuing to use that collection cannot isolate the migrated Host. After identity
-   migration the new Host MUST establish the new generation's owner/recovery authorities and
-   complete all required Provider/Service credential reissues before a backup is declared
-   recovery-ready. Every recovery-capable current-generation active Provider credential MUST
-   attest the same current recovery authority; incomplete coverage MUST remain pending/degraded
-   and MUST NOT fall back to an old recovery key.
-7. The new Host MUST create a fresh collection with a fresh CSPRNG `K_unlock` and fresh
-   `catalog_salt`. Its owner MUST be the new Person authority, its recovery authority MUST be the
-   current recovery authority, and its first identity snapshot MUST be
-   `(new_host_id, identity_version=1, parent_version=None)` in the new collection. The passphrase
-   MAY be reused only if it passes the current new-Profile policy; `K_unlock` and `catalog_salt`
-   MUST NOT be reused. It MUST NOT copy old encrypted objects, private blocks or obsolete
-   recovery seeds. The new snapshot MUST contain the current Host identity and current recovery
-   seed/evidence; old catalog states and obsolete migration evidence SHOULD be excluded. Creating
-   this snapshot MUST NOT wait for private data blocks. A new recovery QR MUST be generated only
-   after the new collection/head is established, and an old QR MUST NOT open the new collection.
-8. The source collection is abandoned and MAY be retained as an archive, but it is NOT
-   retroactively revoked, deleted or made read-only for the old Host: the old Host retains its
-   old collection owner/recovery keys, and its old passphrase and old `K_unlock` continue to
-   decrypt old data. The fresh collection isolates future backups; it does not revoke old-Host
-   access to the old collection, old ciphertext or old private data blocks.
-
-The old-Host-online path MAY obtain the complete old identity state from the authenticated old
-Host instead of the Backup Service, but it MUST use an equivalent isolated snapshot and MUST
-preserve the same identity-first/private-later boundary. Without an identity snapshot (or an
-authenticated online old-Host equivalent) and without a valid grant/recovery proof, migration
-MUST NOT rely on `person_id` alone; only an explicit Provider recovery policy applies.
-
-
-### 8.1 ClaimUpgrade and recovery-authority rotation
-
-`ClaimUpgrade` is a standard Reissue origin (`IssuanceReason::ClaimUpgrade`), distinct from
-`HostMigrationReissue`. It changes only the `recovery_authority` claim of the current
-`PersonIdentityCredential`; it MUST NOT change `person_id`, `person_authority`, `host_id`,
-assurance, display name, profile or other Provider-defined claims, and it MUST NOT extend
-credential expiry. The Provider MUST verify the current Host's HIA currentness, the old
-credential/anchor and PersonHostBinding chain, a current Person-authority authorization and
-proof of possession of the new recovery key; it MUST revoke the predecessor credential anchor and
-issue the replacement through unified issuance v2 with a `ClaimUpgrade` receipt containing the
-predecessor evidence and no Host-migration fields. A predecessor anchor MUST have at most one
-successor across ClaimUpgrade and HostMigration: a durable Provider ledger MUST reject a second,
-different operation for the same predecessor. Completed replay returns the stored receipt;
-resuming an owned pending row MUST NOT reuse a now-revoked anchor as fresh evidence. Legacy
-credentials without a recovery claim remain unrecoverable if the old Host is already lost; they
-MAY be upgraded only while an authorized current Host/Person authority is available.
+2. Verify the PCS attestation, catalog signature and rollback guard, and confirm the active
+   backup-set id/head match the PCS. Select the current Host's latest published identity version
+   (or an explicitly selected valid version), verify catalog ref, digest/size, object AAD and
+   plaintext integrity, and open it only with matching `CollectionKeyMaterial` into an isolated
+   value. Never import recovered state directly into the active Host store/runtime.
+3. When the current Host is lost, H1 establishes its new Host identity and generates A1/R1. The
+   recovery flow constructs `RecoveryTransition` signed by R0, H1 and R1, submits it to
+   chain-owner, verifies the attested `RecoveryTransitionReceipt`, and only then treats A1/R1 and
+   H1 as current. A failed or replayed transition MUST NOT partially replace local current
+   authority.
+4. Reissue the Provider PersonIdentityCredential and Service PersonServiceRelationshipVC through
+   their current anchored issuance paths and issuer-local policy gates. The new credentials bind
+   the receipt's A1, R1 and transition digest. Old Host credential anchors are revoked according
+   to Provider policy; Service relationship recovery revokes the old relationship anchor and does
+   not revoke the old Person credential anchor. The transition receipt, not a removed grant, is
+   the authority proof.
+5. After identity recovery/credential reissue, download any required private blocks by date and
+   sequence, selectively or in whole. Private blocks MUST NOT be a prerequisite for identity
+   recovery, Host activation or receipt validation.
+6. The new generation MUST create a fresh collection with a fresh CSPRNG `K_unlock`, fresh
+   `catalog_salt`, owner A1, recovery authority R1 and first identity snapshot
+   `(new_host_id, identity_version=1, parent_version=None)`. The passphrase MAY be reused only if
+   it passes the current new-Profile policy; `K_unlock` and `catalog_salt` MUST NOT be reused. It
+   MUST NOT copy old encrypted objects, private blocks or obsolete recovery seeds; the snapshot
+   carries the current Host identity and current recovery seed/evidence. A new Recovery QR is
+   generated only after the new collection/head is established.
+7. The source collection remains an archive. It is not retroactively revoked, deleted or made
+   read-only: holders of its old owner/recovery keys, old passphrase and old `K_unlock` may still
+   decrypt old data. The new collection isolates future backups.
 
 ## 9. Unified issuance v2 and observability
 
-### 9.1 One issuance model for Fresh and Reissue
+`did_sdk::issuance_v2` is the unified Fresh/Reissue pipeline under an active registered issuer
+policy.
 
-All new issuance and every Host-migration reissue under this contract MUST use unified issuance
-v2. Fresh and Reissue are origin values of the same operation; there MUST NOT be a separate
-recovery path/endpoint that bypasses versioned policy, shared validation, signing or the receipt.
+- `IssuanceReason` is exactly `Ordinary`, `Fresh` or `Renewal`. `Ordinary` is the legacy pre-v2
+  default and is never emitted by v2. `IssuanceOrigin` is `Fresh` or
+  `Reissue { authorization }`; a reissue carries `ReissueAuthorization { reason, predecessor,
+  authorization_digest }` with `reason = Renewal` and an exact `PredecessorCredentialRef
+  { vc_hash, anchor_id, issuer }`. `ReissueAuthorization::renewal` constructs it. There is no
+  migration/recovery-claim reason and no migration-id or expected-new-Host request field.
+- `IssuancePolicyContext` includes issuer, subject, profile, claims, scalar attributes, requested
+  validity, credential kind/format/type, `issuance_reason`, `predecessor` and
+  `authorization_digest`. `IssuancePolicyRegistry::check_required` has no no-policy allow and
+  `verify_active_ref` rechecks the active policy at signing.
+- `ProfileReissueDispatcher::authorize_fresh` and `authorize_reissue` enforce request/origin
+  validation, exact profile policy resolution/evaluation and the validity cap. `authorize_reissue`
+  takes a caller-supplied `ReissueValidator` and evidence; did-sdk defines the trait and
+  `ReissueSuccessor` but supplies no built-in Person/Service/Gateway validators. The returned
+  `AuthorizedIssuance` is opaque, non-cloneable and binds the request, policy context, policy
+  reference and cap.
+- `IssuanceReceipt` has exactly nine fields: `profile`, `policy_id`, `policy_version`,
+  `issuance_reason`, `predecessor`, `authorization_digest`, `new_credential`, `new_anchor` and
+  `effective_valid_until`. `predecessor`/`authorization_digest` are present for Renewal;
+  `new_anchor` is absent only for an explicit preserved-anchor issuance. Receipts are built after
+  signing and finalization and must be persisted/replayed by the issuer ledger.
+- `IssuanceAnchorMode::NewAnchor` is the default for Fresh and Renewal and requires a
+  credential-anchor provider. `PreservedExisting` is accepted only for the explicit allowlist
+  (currently EmailBindingVC) with its `credentialStatus.anchorId` evidence; only that mode allows
+  `anchor: None`, creates no top-level anchor and records `new_anchor: None`.
+- The `_profile` services accept a finalizer that runs after issuer signing/anchor creation and
+  before receipt construction. It may only attach or replace `host_proof`; a failure or forbidden
+  issuer-signed-field change compensates a new anchor. The receipt therefore covers the final
+  Host proof hash for EmailBindingVC.
+- Pre-v2 anchored helpers (`issue_service_vc`, typed `issue_person_identity_credential`,
+  `issue_person_service_relationship_vc` and `issue_email_binding_vc`) retain optional-policy
+  behavior and carry `Ordinary`. Provider/Service recovery reissues use these paths with their
+  purpose-specific issuer-local policy gates and the PCS receipt; they do not emit a v2
+  `IssuanceReceipt`. They are not a bypass for v2 Fresh/Renewal issuance.
 
-- `IssuanceOrigin::Fresh`: no predecessor.
-- `IssuanceOrigin::Reissue { authorization: ReissueAuthorization }`:
-  - `reason`: `HostMigrationReissue`, `ClaimUpgrade` or `Renewal`;
-  - `predecessor`: `{ vc_hash, anchor_id, issuer }` with the full 64-character lowercase
-    `vc_hash`, top-level predecessor anchor id and predecessor issuer DID;
-  - `authorization_digest`: `blake2b:` plus 64 lowercase hex of the complete grant/evidence;
-  - `migration_id` and `expected_new_host`: required for `HostMigrationReissue` and forbidden
-    for ClaimUpgrade/Renewal, where a separate evidence digest is used.
-- The v2 reasons are `Fresh`, `HostMigrationReissue`, `ClaimUpgrade` and `Renewal`. The pre-v2
-  `Ordinary` reason and optional-policy issuance helpers are not a compatibility path for
-  migration reissue or new unified-v2 issuance.
-- `IssuanceRequest` carries issuer, policy profile, credential type, claims, requested expiry,
-  origin, optional selective-disclosure/credentialStatus data and an explicit anchor mode. For
-  Reissue, claims are produced/validated by the profile validator; the resulting request is the
-  exact object policy-evaluated and signed.
+## 10. Recovery-driven reissue
 
-For `HostMigrationReissue`, `authorization_digest` MUST be the digest of the complete signed grant
-(including signatures):
-
-```text
-domain = "aimail.issuance-v2.host-migration-grant-digest/v1"
-input  = domain || "\n" || canonical_json(complete_signed_grant_json) || "\n"
-digest = "blake2b:" || lowercase_hex(BLAKE2b-256(input))
-```
-
-`migration_id` and `expected_new_host` MUST be copied from or checked against that grant. The
-issuer, profile, credential type and stable Person/Service/relationship scope proof MUST remain
-unchanged for the same predecessor; the predecessor must be current and active at validation
-time and revoked as part of migration.
-
-### 9.2 Shared validation and profile validators
-
-The shared issuance-v2 dispatcher/validator surface MUST perform the common checks:
-
-- required active, registered versioned issuer policy for the exact profile, for both Fresh and
-  Reissue (v2 has no no-policy allow);
-- origin/authorization structure and predecessor/issuer/profile consistency;
-- grant/evidence signature, time bounds, scope and `migration_id`/new-Host target;
-- predecessor VC proof, anchor evidence, old-anchor currentness and anchor↔VC binding;
-- old/new Host, Person, HostKeyBinding and HostIdentityAnchor/currentness consistency;
-- stable-field preservation and host-bound-field switching;
-- `valid_until` non-extension and the issuer policy cap;
-- replay/idempotency checks against the issuer's ledger.
-
-Profile validators MAY add only profile-specific checks and MUST return the complete successor
-claims. They MUST NOT skip the common checks or the policy gate. The PersonIdentityCredential and
-PersonServiceRelationshipVC evaluators
-(`evaluate_person_identity_reissue`, `evaluate_person_service_relationship_reissue`) are
-profile-validation layers under this dispatcher, not independent signing/revocation/issuance
-paths. Gateway supplies the EmailBinding/address profile validator. Profile validators are async
-where evidence verification requires it, and are invoked under the same dispatcher as Fresh
-issuance.
-
-The dispatcher MUST evaluate the required policy once and return an opaque policy-authorized
-token carrying the normalized request, evaluated context, policy reference and validity cap.
-Signing MUST use that token; it MUST NOT reinterpret an unauthorized request as Fresh or replace
-claims/cap. The installed active policy MUST still match the token before signing. A replay of an
-already issued predecessor/migration MUST return the issuer's stored result/receipt or conflict;
-it MUST NOT issue a second successor.
-
-### 9.3 Policy and receipt observability
-
-Each issuer installs its own immutable, versioned policies. Policy evaluation MUST see the v2
-context with issuer, profile, claims, requested validity, issuance origin/reason, predecessor,
-migration id, authorization digest and expected new Host. Unknown/missing/denied policy, an
-unknown policy version, or a policy required but not active MUST fail closed before confirmation,
-anchor creation or signing. No chain-owner global issuance-policy registry exists.
-
-Every successful v2 issuance MUST return and allow persistence of an `IssuanceReceipt` containing:
-
-```text
-profile, policy_id, policy_version,
-issuance_reason (Fresh or the exact reissue reason),
-predecessor (Reissue; vc_hash, anchor_id, issuer),
-migration_id, authorization_digest, expected_new_host (when applicable),
-new_credential { vc_hash, issuer, credential_type },
-new_anchor { anchor_id, payload_hash } (only when a new anchor was created),
-effective_valid_until
-```
-
-`new_credential.vc_hash` is the final full VC hash after issuer proof, anchor id and optional
-post-sign finalizer. The receipt is audit output, not a VC. Successful Provider/Service/Gateway
-issuance and every successful migration worklist item MUST persist the receipt with its ledger
-record; the worklist entry MUST record `policy_id`, `policy_version`, reason, predecessor,
-old/new references and result. Completed migration replay MUST return the stored receipt, not
-recompute or reissue it. A successful migration/reissue without its receipt is incomplete.
-
-### 9.4 Anchor mode, preserved anchors and post-sign finalizer
-
-The request's explicit anchor mode controls top-level anchoring:
-
-- **NewAnchor (default):** both Fresh and Reissue require a credential-anchor provider. The new
-  credential has a top-level `anchor_id` and the receipt has `new_anchor`. Missing provider fails
-  closed; this applies even for Fresh issuance.
-- **PreservedExisting:** no new top-level anchor may be created and the provider MUST be absent.
-  It is accepted only for the explicit allowlist currently containing exactly
-  `credential.email-binding-vc/v1` with credential type `EmailBindingVC`. The credential MUST
-  carry exactly one `credentialStatus.anchorId`; on Reissue it MUST equal the predecessor anchor
-  id. The credential keeps its host-independent EmailBinding anchor reference, has no top-level
-  `anchor_id`, and its receipt has `new_anchor: None`. No other profile is silently exempt.
-- For EmailBindingVC, the Host-independent EmailBinding anchor stays across migration. Only the
-  host-bound EmailBindingVC is reissued with the new `subject_host`; no new top-level anchor is
-  created and the Host proof is attached through the finalizer.
-- A profile post-sign finalizer runs after issuer proof and anchor creation but before the
-  receipt is built. It MAY attach/replace only the separate top-level `host_proof`. It MUST NOT
-  change issuer-signed or anchor-covered fields. Receipt hashing MUST use the finalized VC, so
-  `new_credential.vc_hash` covers the Host proof. A finalizer error or forbidden mutation MUST
-  fail and MUST compensate any newly created anchor. `host_proof` is excluded from the issuer
-  signing input and anchor payload hash, so attaching it after anchor creation does not invalidate
-  that anchor.
-
-## 10. MigrationWorklist and reissue classes
-
-The App/issuer side enumerates active objects in the old identity snapshot and checks current
-anchor state. Each worklist entry records `object_ref`, issuer, state
-(`auto`/`needs_user`/`expired`/`unavailable`/`not_migratable`), `policy_id`, `policy_version`,
-`old_ref`, `new_ref`, receipt reference and result. Dependency order is new-Host
-HostIdentityAnchor → Provider PersonIdentityCredential → new PersonHostBinding → Address
-re-binding / Service relationship reissue. Private data is not a dependency.
-
-### 10.1 Locally derived (automatic)
-
-- **HostIdentityAnchor**: the new Host creates its own HIA using its new HostKey; it never
-  reuses the old HIA.
-- **PersonHostBinding**: after the new PersonIdentityCredential arrives, the new HostKey and new
-  Person authority create and accept it automatically.
-
-### 10.2 Provider PersonIdentityCredential
-
-Submit the signed grant, old credential/anchor, old/new Host and authority and new Host proof to
-the old credential's Provider. It MUST validate the old IssuedVc anchor/old PersonHostBinding and
-Provider evidence through `PersonIdentityReissueValidator` and unified issuance v2, and MUST
-revoke all old-Host PersonIdentityCredential anchors issued by that Provider before or atomically
-with issuing the new credential/anchor. The new credential preserves `person_id`, assurance,
-display name and the recovery claim (or rotates it by versioned policy), uses the new Host and
-new Person authority, has a new anchor, and cannot extend validity.
-
-Multiple Providers each revoke their own old credentials; the new Host needs at least one new
-credential accepted by a Service. Idempotency is per `migration_id` and predecessor; it MUST NOT
-be issued to another new Host. The result receipt records the policy id/version, reason,
-predecessor and new credential/anchor.
-
-### 10.3 Gateway / address authority
-
-- The host-independent **EmailBinding anchor** stays if active and allowed by policy. The
-  host-bound **EmailBindingVC** is reissued with `subject_host = new_host_id` through unified
-  issuance v2 in preserved-anchor mode, with its Host proof attached by the post-sign finalizer.
-  It keeps the same EmailBinding anchor via credentialStatus, creates no new top-level anchor and
-  does not require a new mailbox challenge when policy permits. The new receipt has
-  `new_anchor: None` and the final host-proof-inclusive VC hash.
-- The address authority revokes the old active **AddressHostBinding** and signs a new one for
-  the new HostID. Address identity reuse (email, mail-signing DID, key agreement) is governed by
-  `address-migration-policy@vN`. If the old binding is invalid/expired/insufficient or policy
-  says `needs_user`, only that item falls back to the normal external binding flow.
-- The App MUST NOT self-sign these items; Gateway/address authority must perform the reissue.
-
-### 10.4 Service relationship
-
-Service validates the old relationship VC/anchor currentness, old PersonHostBinding/grant and new
-Host PersonIdentityCredential/PHB through
-`PersonServiceRelationshipReissueValidator` and unified issuance v2. If its policy allows, it
-reissues the new-Host PersonServiceRelationshipVC with a new IssuedVc anchor without another
-Service QR confirmation. If policy marks the item `needs_user`, only that item falls back to
-manual confirmation. Lifetime MUST NOT be extended. The receipt and old relationship are kept as
-history.
-
-### 10.5 No reissue / non-migratable
-
-Host-independent facts (for example an active EmailBinding anchor or DomainControl anchor) need no
-reissue and remain usable only within their profile's host-independent semantics. Old
-HostIdentityAnchor, PersonHostBinding, AddressHostBinding, EmailBindingVC, PersonServiceRelationshipVC and
-old IssuedVc anchors are history only after successful reissue and MUST NOT pass new-Host current
-validation. Items that cannot be reissued are recorded as `not_migratable` or `unavailable`; they
-MUST NOT be reported as success.
-
-### 10.6 User participation
-
-The user confirms once at the start of migration and provides the recovery QR and passphrase
-needed to obtain `K_unlock`. After that, automatic worklist items run through unified v2 with no
-per-item recovery endpoint. Only policies explicitly marked `needs_user` prompt per item. Failures
-do not block unrelated successful items but MUST be recorded truthfully and MUST NOT be reported
-as success.
+- **Provider PersonIdentityCredential recovery reissue.** The Provider verifies the attested
+  `RecoveryTransitionReceipt` and fresh `PersonControlState`, the old credential, old
+  `PersonHostBinding` and old `IssuedVc` anchor against the receipt's previous state. It issues
+  a replacement with the same `person_id`, Provider issuer, assurance and display name, binding
+  A1 (`person_authority`), H1 (`host_id`), R1 (`recovery_authority`) and
+  `recovery_transition_digest`. The old Person anchor is revoked before the new anchor is
+  verified; the replacement uses the anchored Provider path and its issuer-local recovery policy
+  gate. No v2 issuance receipt is produced on that legacy path.
+- **Service PersonServiceRelationshipVC recovery reissue.** The Service verifies the same
+  receipt/PCS, the old Person evidence and the old relationship credential/anchor and its Service
+  issuance record. It keeps Service, Person, relationship label, request id, confirmation hash,
+  confirmed timestamps and validity, always uses person scope, sets H1 and binds A1, R1 and the
+  transition digest. The old relationship anchor is revoked before the new anchor is verified;
+  the old Person credential anchor is not revoked by the Service. It uses the anchored Service
+  relationship path and its issuer-local recovery policy gate, with no v2 issuance receipt.
+- Both paths are idempotent per `(service_id, transition_digest)` and predecessor anchor, must
+  reject conflicting old credential/anchor/PHB or Service/Provider identities, and must resume or
+  replay only stored exact results. Chain-owner/PCS unavailability or stale state fails closed
+  before ledger or anchor mutation. The removed Host-migration grant, ClaimUpgrade and old
+  backup-envelope paths are not alternatives.
 
 ## 11. Security, failure and lifecycle
 
-Threats include object/ciphertext theft, offline passphrase or `K_unlock` guessing, catalog/object
-substitution, catalog revision rollback, metadata inference (Host IDs, dates, sizes and digests),
-grant replay, old-Host reactivation, duplicate issuance and backup-service compromise.
-
-Requirements:
-
+- Person currentness and the active collection/head come only from a verified attested
+  PersonControlState; stale epochs, state digests, receipts, wrong Person/Host and old Host
+  authority fail closed.
+- RecoveryTransition signatures, exact previous state digest, new Host/HIA/HKB/A1/R1 and R1 proof
+  of possession are mandatory. Receipts must be verified under pinned chain-owner roots and
+  matched to fresh PCS before any reissue or new collection.
 - AEAD integrity, per-object key derivation, catalog signatures, object/catalog cross-binding,
-  rollback guards, one-time challenges, grant expiry, idempotent `migration_id` and predecessor
-  replay protection, new-Host proofs, isolated recovery snapshots, rate/size limits, and
-  revoke-before-or-atomically-with-issue;
-- no anonymous backup read/list; every read/list authenticated; access authority read-only;
-  owner/recovery authority required for writes and catalog publication;
-- catalog metadata is sensitive (not secret) and visible to the service; the service MUST NOT
-  decrypt, log keys, request the passphrase or `K_unlock`, or act as a global Person/anchor
-  ledger;
-- every object referenced by a published catalog is immutable and bound to its signed catalog
-  revision; an authenticated owner/recovery write MAY replace an unreferenced orphan object at
-  the same path only while no published catalog references it, atomically with catalog
-  validation. Clients MUST verify catalog signature/revision/ref/digest/AAD before use;
-- failed issuance/finalization MUST NOT return a receipt or success; a finalizer failure or
-  forbidden mutation MUST compensate any new anchor; failures are retried with the same
-  migration/predecessor idempotency while preserving truthful partial state;
-- after success, old Provider credentials are revoked, the new Host has its new HIA/PHB and active
-  credentials, the source collection is an abandoned archive and future backups use a fresh
-  collection with a fresh `K_unlock` and `catalog_salt` under the new Person authority and the
-  rotated recovery authority. Old snapshots remain retained in the source collection. A migration
-  MUST NOT be reported complete while any enumerated old-Host PersonIdentityCredential anchor
-  remains active; the one-current-Host invariant is conditional on complete Provider enumeration
-  and verifier policy, not on a global Person ledger;
-- the source collection's owner/recovery keys are not revoked by migration. Isolation relies on
-  the fresh collection, a fresh `K_unlock`/`catalog_salt`, and a rotated recovery authority; old
-  collection data remains readable to holders of its old keys, passphrase or `K_unlock`;
-- no server-side decryption backdoor and no fallback to `person_id` alone for migration.
+  rollback guards, immutable published objects, access-authority read-only enforcement and
+  current-Host verification on writes all apply.
+- A backup service MUST NOT decrypt, log keys, receive the passphrase or `K_unlock`, or act as a
+  Person/chain-authority ledger. Clients MUST verify catalog signature/revision/ref/digest/AAD
+  before use.
+- No removed Host-migration grant, ClaimUpgrade, expected-new-Host or old backup envelope path is
+  accepted as a fallback. Old source collections remain readable with their old keys and are not
+  retroactively revoked.
+- Failed issuance/finalization MUST NOT return a receipt or success; a finalizer failure or
+  forbidden mutation compensates a new anchor. The issuer ledger owns persistence/replay of the
+  exact receipt.
 
 ## 12. Conformance checklist
 
-- [ ] Collection catalog has profile `aimail.person-backup.catalog`, required owner/recovery/access
-      authorities, `catalog_salt`, no KDF parameters, signed canonical bytes, an owner signature
-      on the initial revision, monotonic `catalog_revision`, `previous_catalog_digest`, and
-      rollback rejection.
-- [ ] Identity snapshots are per `(host_id, identity_version)` with unbroken parent chains;
-      private blocks are per `(date, sequence)` with one timezone per date and independent AEAD.
-- [ ] The fixed collection key schedule uses canonical nickname, passphrase, `K_unlock` and
-      `catalog_salt`; KDF costs are fixed in code; no passphrase-only or `K_unlock`-only entry
-      point exists. Per-object key/AAD/digest rules, passphrase and seed zeroization, and
-      distinct collection authorities hold; every read/list is authenticated and anonymous
-      access is forbidden.
-- [ ] Catalog signature and rollback guard are verified by clients; service rejects stale,
-      conflicting or non-chained catalogs and overwritten referenced object refs; only an
-      unreferenced orphan may be replaced by an authenticated owner/recovery PUT before a catalog
-      references it.
-- [ ] Migration downloads one selected identity snapshot first and only later private blocks;
-      missing private blocks never block identity migration or Host activation.
-- [ ] New Host has new HostSeed/HostKey/HostID, new Person authority and new HIA; old HostKey is
-      never imported as current; old snapshots remain in the source archive.
-- [ ] After migration the new Host establishes the current-generation recovery authority and
-      creates a fresh collection (fresh `K_unlock`, fresh `catalog_salt`, new Person authority as
-      owner, current recovery authority); the passphrase may be reused only after the current
-      new-Profile policy. A new recovery QR is generated only for the new collection. It never
-      appends to the source collection; the source collection is recorded as abandoned, not
-      revoked.
-- [ ] ClaimUpgrade uses unified issuance v2, changes only `recovery_authority`, does not extend
-      expiry, revokes its predecessor anchor, returns a ClaimUpgrade receipt with no migration
-      fields, and is predecessor-atomic with HostMigration.
-- [ ] Migration grant signatures/expiry/challenge/action scope and one-target replay rules hold;
-      recovery path uses the Provider-attested recovery authority.
-- [ ] All new issuance and migration reissues use v2 Fresh/Reissue origin and exact reasons;
-      shared dispatcher/common checks and profile validators are used; pre-v2 Ordinary/optional
-      policy is not a migration bypass.
-- [ ] Active registered policy is required and fail-closed; policy context carries reason,
-      predecessor, migration/digest and new Host; receipt records policy id/version, reason,
-      predecessor, final VC hash and new anchor; replay returns the stored receipt.
-- [ ] Preserved-anchor mode is EmailBindingVC-only with credentialStatus evidence and
-      `new_anchor: None`; finalizer runs before receipt, only attaches `host_proof`, and
-      compensates a new anchor on failure/mutation.
-- [ ] Provider/Gateway/Service reissue classes preserve stable/host-bound field rules, old-anchor
-      revocation or preservation boundaries, validity caps, and truthful worklist states.
+- [ ] PCS is the sole current-Host/authority source; stale/wrong/forked PCS and old Host
+      credentials fail closed.
+- [ ] RecoveryTransition increments epoch, binds the exact previous state digest, has R0/H1/R1
+      signatures and yields an attested receipt with matching previous/current state.
+- [ ] Recovery reissues bind A1/R1/transition digest and use current anchored policy gates; no
+      removed grant/reason/migration fields are used.
+- [ ] Backup catalog uses `aimail.person-backup.catalog`, required distinct authorities,
+      `catalog_salt`, no KDF parameters, pinned authorities, owner initial signature, monotonic
+      revisions, previous-digest linkage and rollback rejection.
+- [ ] Identity/private objects use the current unversioned profiles and domains; identity snapshots
+      and private blocks are independent AEAD objects with catalog cross-binding and digest/size
+      checks.
+- [ ] K_unlock-derived collection material requires canonical nickname, passphrase, K_unlock and
+      catalog salt; fixed KDF costs; no passphrase-only/K-only entry point; seed/passphrase
+      zeroization.
+- [ ] All reads/lists are authenticated by the read-access authority; writes require current-Host
+      verification and owner/recovery authority; anonymous reads and old-format fallback are
+      rejected.
+- [ ] V2 issuance uses Fresh/Renewal only, an active policy and the fixed nine-field receipt;
+      Ordinary remains pre-v2-only; recovery reissues use the anchored PCS-receipt paths and
+      issuer-local policy gates.
+- [ ] Old Host anchors are revoked according to Provider/Service recovery policy; source
+      collections remain archived and are not mutated by the new generation.
