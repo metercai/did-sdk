@@ -896,6 +896,33 @@ pub(crate) fn now_nanos() -> i128 {
         .unwrap_or(0)
 }
 
+/// Recursively orders object keys while leaving array order and scalar JSON values unchanged.
+///
+/// The key order matches [`crate::keyvault_core::sd::canonical_json`], so a value canonicalized
+/// here has identical string, number, boolean and null content and no longer depends on
+/// `serde_json`'s `preserve_order` feature for serialization stability.
+pub(crate) fn canonicalize_json_object_keys(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut sorted = serde_json::Map::with_capacity(map.len());
+            for key in keys {
+                if let Some(item) = map.get(key) {
+                    sorted.insert(key.clone(), canonicalize_json_object_keys(item));
+                }
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => {
+            Value::Array(items.iter().map(canonicalize_json_object_keys).collect())
+        }
+        other => other.clone(),
+    }
+}
+
 /// 构造 VC（不含 proof）。
 pub(crate) fn build_vc(
     issuer: &str,
@@ -936,6 +963,8 @@ pub(crate) fn build_vc_with_fields(
     proof: Option<Proof>,
     derive_anchor_id: bool,
 ) -> Result<VerifiableCredential, DidSdkError> {
+    let subject = canonicalize_json_object_keys(&subject);
+    let credential_status = credential_status.map(|value| canonicalize_json_object_keys(&value));
     let now = now_ts();
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce)

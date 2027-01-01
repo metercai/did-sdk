@@ -1,5 +1,9 @@
 //! R0 credential layer: content-hash wallet, credential store extension,
 //! service-issued VC and EmailBindingVC conformance.
+//!
+//! The VC canonicalization regression tests can be run with the App's `serde_json/preserve_order`
+//! feature enabled:
+//! `cargo test --locked --features serde_json/preserve_order --test credential_layer`.
 
 #![allow(
     clippy::unwrap_used,
@@ -10,10 +14,15 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use did_sdk::backup::{
+    BackupCredentialEntry, BackupStoreSnapshot, PERSON_BACKUP_STORE_SNAPSHOT_PROFILE,
+};
 use did_sdk::host::{HOST_EXECUTION_PROOF_PROFILE, HostExecutionProof, HostRef};
 use did_sdk::keyvault_core::MemoryKeystore;
+use did_sdk::keyvault_core::sd::canonical_json;
 use did_sdk::server_request::{
     AuthorizationRequest, AuthorizationResponse, AutoConfirmHandler, RequestHandler,
     SignatureRequest, SignatureResponse, VcIssueRequest, VpRequest, VpResponse,
@@ -21,10 +30,10 @@ use did_sdk::server_request::{
 use did_sdk::{
     AnchorIntent, CredentialAnchorProvider, CredentialIssuer, CredentialStatus,
     CredentialStatusResolver, CredentialStore, DidSdk, DidSdkConfig, DidSdkError,
-    EMAIL_BINDING_VC_ISSUE_PURPOSE, EMAIL_BINDING_VC_PROFILE, EMAIL_BINDING_VC_TYPE,
-    SelectiveVpRequest, ServiceCredentialRequest, Signature, SigningContext, StoredCredential,
-    VerifiableCredential, VerificationReason, build_did_sdk_with_vault,
-    build_did_sdk_with_vault_and_credential_store,
+    EMAIL_BINDING_VC_ISSUE_PURPOSE, EMAIL_BINDING_VC_PROFILE, EMAIL_BINDING_VC_TYPE, PersonId,
+    PersonRelationshipScope, PersonServiceRelationshipClaims, SelectiveVpRequest,
+    ServiceCredentialRequest, Signature, SigningContext, StoredCredential, VerifiableCredential,
+    VerificationReason, build_did_sdk_with_vault, build_did_sdk_with_vault_and_credential_store,
 };
 use secrecy::SecretString;
 use serde_json::json;
@@ -89,6 +98,68 @@ async fn issuer_sdk(dir: &Path) -> (Arc<DidSdk>, String) {
 
 async fn holder_sdk(dir: &Path) -> (Arc<DidSdk>, String) {
     issuer_sdk(dir).await
+}
+
+fn assert_vc_json_and_snapshot_stable(vc: &VerifiableCredential) {
+    assert_eq!(
+        serde_json::to_string(&vc.credential_subject).unwrap(),
+        canonical_json(&vc.credential_subject),
+        "credentialSubject serialization must use canonical key order"
+    );
+    if let Some(status) = &vc.credential_status {
+        assert_eq!(
+            serde_json::to_string(status).unwrap(),
+            canonical_json(status),
+            "credentialStatus serialization must use canonical key order"
+        );
+    }
+
+    let hash = did_sdk::vc_hash(vc).unwrap();
+    let unsigned_hash = did_sdk::vc_hash_without_proof(vc).unwrap();
+    let anchor_hash = did_sdk::anchor_payload_hash(vc).unwrap();
+
+    let vc_value = serde_json::to_value(vc).unwrap();
+    let reopened_vc: VerifiableCredential =
+        serde_json::from_str(&canonical_json(&vc_value)).unwrap();
+    assert_eq!(
+        &reopened_vc, vc,
+        "canonical JSON must not change VC content"
+    );
+    assert_eq!(did_sdk::vc_hash(&reopened_vc).unwrap(), hash);
+    assert_eq!(
+        did_sdk::vc_hash_without_proof(&reopened_vc).unwrap(),
+        unsigned_hash
+    );
+    assert_eq!(
+        did_sdk::anchor_payload_hash(&reopened_vc).unwrap(),
+        anchor_hash
+    );
+
+    let snapshot = BackupStoreSnapshot {
+        profile: PERSON_BACKUP_STORE_SNAPSHOT_PROFILE.into(),
+        keyvault: Vec::new(),
+        credentials: vec![BackupCredentialEntry {
+            key: hash.clone(),
+            credential: StoredCredential {
+                vc: vc.clone(),
+                disclosures: Vec::new(),
+            },
+        }],
+        documents: Vec::new(),
+        did_documents: Vec::new(),
+        local_dids: Vec::new(),
+        did_records: Vec::new(),
+        active_identity: None,
+    };
+    snapshot.validate().unwrap();
+    let snapshot_value = serde_json::to_value(&snapshot).unwrap();
+    let reopened_snapshot: BackupStoreSnapshot =
+        serde_json::from_str(&canonical_json(&snapshot_value)).unwrap();
+    reopened_snapshot.validate().unwrap();
+    assert_eq!(
+        did_sdk::vc_hash(&reopened_snapshot.credentials[0].credential.vc).unwrap(),
+        hash
+    );
 }
 
 struct LocalIssuer {
@@ -663,4 +734,113 @@ async fn approved_service_issue_propagates_anchor_provider_failure() {
     assert!(matches!(error, DidSdkError::InvalidArgument(_)));
     assert_eq!(provider.calls.lock().unwrap().len(), 1);
     assert_eq!(capture.records.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn service_vc_subject_and_status_are_canonical_and_snapshot_stable() {
+    let issuer_dir = tempfile::tempdir().unwrap();
+    let (issuer_host, issuer_did) = issuer_sdk(issuer_dir.path()).await;
+    let subject: serde_json::Value = serde_json::from_str(
+        r#"{"z":"last","id":"did:key:zCanonicalHolder","profile":"credential.test.canonical","nested":{"z":1,"a":[{"z":true,"a":null},"x"]},"big":9007199254740993,"a":"first"}"#,
+    )
+    .unwrap();
+    let status: serde_json::Value = serde_json::from_str(
+        r#"{"type":"AnchorStatus","anchorId":"anchor-canonical-1","id":"chain:anchor-canonical-1"}"#,
+    )
+    .unwrap();
+    let request = ServiceCredentialRequest {
+        credential_type: "CanonicalSubjectCredential".into(),
+        credential_subject: subject,
+        disclosable: vec!["a".into()],
+        expiration_date: Some("2035-01-01T00:00:00Z".into()),
+        credential_status: Some(status),
+    };
+
+    let issued = issuer_host
+        .issue_service_vc(
+            Arc::new(LocalIssuer {
+                sdk: issuer_host.clone(),
+                did: issuer_did,
+            }),
+            request,
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        issued.credential.credential_subject["nested"]["z"],
+        json!(1)
+    );
+    assert_eq!(
+        issued.credential.credential_subject["nested"]["a"][0]["z"],
+        json!(true)
+    );
+    assert_eq!(
+        issued.credential.credential_subject["nested"]["a"][1],
+        json!("x")
+    );
+    assert_eq!(issued.credential.credential_subject["z"], json!("last"));
+    assert_eq!(
+        issued.credential.credential_subject["big"],
+        json!(9_007_199_254_740_993u64)
+    );
+    assert_eq!(
+        issued.credential.credential_status.as_ref().unwrap()["anchorId"],
+        json!("anchor-canonical-1")
+    );
+    assert_vc_json_and_snapshot_stable(&issued.credential);
+}
+
+#[tokio::test]
+async fn person_service_relationship_vc_is_canonical_and_snapshot_stable() {
+    let issuer_dir = tempfile::tempdir().unwrap();
+    let (sdk, service_did) = issuer_sdk(issuer_dir.path()).await;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let claims = PersonServiceRelationshipClaims {
+        service_id: service_did.clone(),
+        person_id: PersonId::parse("person:0123456789abcdef0123456789abcdef").unwrap(),
+        relationship: "member".into(),
+        scope: PersonRelationshipScope::Person,
+        request_id: "canonical-subject-request".into(),
+        confirmation_hash: "confirmation-hash-canonical".into(),
+        host_id: did_sdk::host::host_id_from_key_seed(&[0x31; 32]),
+        confirmed_at: now - 10,
+        valid_until: now + 3600,
+        address: None,
+        person_authority: None,
+        recovery_authority: None,
+        recovery_transition_digest: None,
+    };
+
+    let credential = sdk
+        .issue_person_service_relationship_vc(
+            Arc::new(LocalIssuer {
+                sdk: sdk.clone(),
+                did: service_did,
+            }),
+            claims,
+            Arc::new(MockAnchorProvider::default()),
+        )
+        .await
+        .unwrap();
+
+    assert_vc_json_and_snapshot_stable(credential.credential());
+}
+
+#[tokio::test]
+async fn self_asserted_vc_subject_is_canonical_and_snapshot_stable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sdk, _) = issuer_sdk(dir.path()).await;
+    let claims: serde_json::Value = serde_json::from_str(
+        r#"{"z":"last","type":"CanonicalTestCredential","credentialSubject":{"z":{"b":2,"a":1},"id":"did:key:zCanonicalLocal","a":["x",{"z":1,"a":2}]},"a":"first"}"#,
+    )
+    .unwrap();
+
+    let vc = sdk.issue_self_asserted_vc(claims).await.unwrap();
+
+    assert_vc_json_and_snapshot_stable(&vc);
 }

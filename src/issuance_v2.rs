@@ -446,8 +446,12 @@ impl IssuanceRequest {
         request: ServiceCredentialRequest,
         origin: IssuanceOrigin,
     ) -> Result<Self, IssuanceV2Error> {
-        let profile = request
-            .credential_subject
+        let claims = crate::vc::canonicalize_json_object_keys(&request.credential_subject);
+        let credential_status = request
+            .credential_status
+            .as_ref()
+            .map(crate::vc::canonicalize_json_object_keys);
+        let profile = claims
             .get("profile")
             .and_then(Value::as_str)
             .unwrap_or(request.credential_type.as_str())
@@ -462,12 +466,12 @@ impl IssuanceRequest {
             issuer: issuer.to_string(),
             profile,
             credential_type: request.credential_type,
-            claims: request.credential_subject,
+            claims,
             requested_valid_until,
             origin,
             anchor_mode: IssuanceAnchorMode::NewAnchor,
             disclosable: request.disclosable,
-            credential_status: request.credential_status,
+            credential_status,
         };
         value.validate()?;
         Ok(value)
@@ -1061,8 +1065,13 @@ impl ProfileReissueDispatcher {
 
     fn authorize_policy(
         &self,
-        request: IssuanceRequest,
+        mut request: IssuanceRequest,
     ) -> Result<AuthorizedIssuance, IssuanceV2Error> {
+        request.claims = crate::vc::canonicalize_json_object_keys(&request.claims);
+        request.credential_status = request
+            .credential_status
+            .as_ref()
+            .map(crate::vc::canonicalize_json_object_keys);
         if request.anchor_mode.is_preserved_existing() {
             validate_preserved_anchor_request(&request)?;
         }

@@ -1521,7 +1521,7 @@ impl DidSdk {
     pub(crate) async fn issue_service_vc_inner<F>(
         &self,
         issuer: Arc<dyn CredentialIssuer>,
-        request: ServiceCredentialRequest,
+        mut request: ServiceCredentialRequest,
         anchor: Option<Arc<dyn CredentialAnchorProvider>>,
         authorized: Option<&crate::issuance_v2::AuthorizedIssuance>,
         finalize: F,
@@ -1548,6 +1548,11 @@ impl DidSdk {
                 "credential_subject must be a JSON object".into(),
             ));
         }
+        request.credential_subject = vc::canonicalize_json_object_keys(&request.credential_subject);
+        request.credential_status = request
+            .credential_status
+            .as_ref()
+            .map(vc::canonicalize_json_object_keys);
         if let Some(expiration) = &request.expiration_date {
             crate::vc::parse_rfc3339_nanos(expiration)?;
         }
