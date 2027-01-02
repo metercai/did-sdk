@@ -240,6 +240,20 @@ fn validate_hia_id(field: &'static str, value: &str) -> Result<(), HostLifecycle
     Ok(())
 }
 
+fn validate_backup_set_id(value: &str) -> Result<(), HostLifecycleError> {
+    if value.len() != 43
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(invalid(
+            "backup_set_id",
+            "must be the 43-character unpadded base64url handle",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_reservation_id(field: &'static str, value: &str) -> Result<(), HostLifecycleError> {
     let Some(hex_part) = value.strip_prefix("reservation:") else {
         return Err(invalid(field, "must be reservation:<64 lowercase hex>"));
@@ -810,7 +824,10 @@ impl ProviderReservationAuthorization {
         Ok(self)
     }
 
-    /// Verify the Provider signature against the resolved Provider issuer public key.
+    /// Verify only the Provider signature against the resolved Provider issuer public key.
+    ///
+    /// Host signatures and the chain-owner bootstrap-binding signature are checked by the other
+    /// methods; call [`Self::verify_with_trusted_roots`] for the complete signature set.
     pub fn verify_provider_signature(
         &self,
         provider_public_key: &[u8; 32],
@@ -1374,13 +1391,14 @@ impl HostReservation {
         Ok(reservation)
     }
 
-    /// Verify all role signatures over the exact body.
+    /// Verify the A/A and target HostKey role signatures over the exact body.
     ///
-    /// `current_recovery_authority` must be `None` for enrollment and `Some(current PCS R0)` for
-    /// migration. Provider authorization and registry state are checked separately.
-    pub fn verify_signatures(
+    /// For enrollment this verifies all three role signatures. For migration this deliberately
+    /// leaves the current-R0 signature caller-verified; use [`Self::verify_signatures`] with
+    /// `Some(current PCS R0)` or a receipt helper with a current R0 to complete the set. Provider
+    /// authorization and registry state are checked separately.
+    pub fn verify_role_signatures_without_current_recovery_authority(
         &self,
-        current_recovery_authority: Option<&str>,
     ) -> Result<(), HostLifecycleError> {
         self.validate()?;
         verify_object_signature_by_did(
@@ -1404,6 +1422,18 @@ impl HostReservation {
             &self.host_key_acceptance_signature,
             "host_reservation_host_key",
         )?;
+        Ok(())
+    }
+
+    /// Verify all role signatures over the exact body.
+    ///
+    /// `current_recovery_authority` must be `None` for enrollment and `Some(current PCS R0)` for
+    /// migration. Provider authorization and registry state are checked separately.
+    pub fn verify_signatures(
+        &self,
+        current_recovery_authority: Option<&str>,
+    ) -> Result<(), HostLifecycleError> {
+        self.verify_role_signatures_without_current_recovery_authority()?;
         match self.body.kind {
             ReservationKind::Enrollment => {
                 if current_recovery_authority.is_some() {
@@ -1487,16 +1517,30 @@ impl HostReservation {
                 "target Host, HostKeyBinding and HIA must differ from the current Host",
             ));
         }
-        if self.body.person_authority == current.active_host.person_authority {
+        if self.body.person_authority == current.active_host.person_authority
+            || self.body.person_authority == current.recovery_authority
+            || self.body.person_authority == current.active_host.host_id
+        {
             return Err(invalid(
                 "person_authority",
-                "target A1 must differ from the current Person authority",
+                "target A1 must differ from the current A0, R0 and HostKey",
             ));
         }
-        if self.body.recovery_authority == current.recovery_authority {
+        if self.body.recovery_authority == current.recovery_authority
+            || self.body.recovery_authority == current.active_host.person_authority
+            || self.body.recovery_authority == current.active_host.host_id
+        {
             return Err(invalid(
                 "recovery_authority",
-                "target R1 must differ from the current recovery authority",
+                "target R1 must differ from the current R0, A0 and HostKey",
+            ));
+        }
+        if self.body.host_id == current.active_host.person_authority
+            || self.body.host_id == current.recovery_authority
+        {
+            return Err(invalid(
+                "host_id",
+                "target HostKey must differ from the current A0 and R0",
             ));
         }
         self.verify_signatures(Some(&current.recovery_authority))
@@ -1926,6 +1970,10 @@ impl HostIdentityAnchorV3 {
     }
 
     /// Cross-check this HIA against a supplied acceptance, including both Host signatures.
+    ///
+    /// The embedded HostBootstrapBinding's chain-owner signature is validated for shape only
+    /// here. Call [`Self::verify_bootstrap_binding_signature`] with the pinned chain-owner
+    /// attestation trust roots for the full binding-authenticity check.
     pub fn verify_against_acceptance(
         &self,
         acceptance: &HostBootstrapAcceptance,
@@ -2212,6 +2260,9 @@ impl ProviderHostActivation {
     }
 
     /// Verify the HIA Host proof, bootstrap acceptance proof and H0 PCS Host acceptance.
+    ///
+    /// This lower-level path does not verify the Provider signature or authenticate the embedded
+    /// chain-owner HostBootstrapBinding against pinned trust roots.
     pub fn verify_host_signatures(&self) -> Result<(), HostLifecycleError> {
         self.validate()?;
         self.host_identity_anchor
@@ -2227,6 +2278,22 @@ impl ProviderHostActivation {
         self.validate()?;
         self.host_identity_anchor
             .verify_bootstrap_binding_signature(trusted_signers)
+    }
+
+    /// Verify every embedded signature: Provider, HIA/acceptance/H0 Host proofs and the
+    /// chain-owner bootstrap binding against pinned attestation trust roots.
+    ///
+    /// The caller must still resolve `provider_public_key` from the current active Provider
+    /// verification method, check the Provider registry validity window and the Provider's
+    /// current `provider_issuer` role lifetime.
+    pub fn verify_with_trusted_roots(
+        &self,
+        provider_public_key: &[u8; 32],
+        trusted_signers: &[String],
+    ) -> Result<(), HostLifecycleError> {
+        self.verify_host_signatures()?;
+        self.verify_provider_signature(provider_public_key)?;
+        self.verify_bootstrap_binding_signature(trusted_signers)
     }
 
     /// `activation_digest` over the complete signed activation (`03` §3.3).
@@ -2546,7 +2613,11 @@ impl RecoveryTransitionV2 {
         Ok(transition)
     }
 
-    /// Verify all four v2 signatures against the supplied current R0 DID.
+    /// Verify all four v2 role signatures, HIA Host proof and acceptance Host proof.
+    ///
+    /// This lower-level path does not authenticate the embedded HostBootstrapBinding against the
+    /// pinned chain-owner attestation trust roots, so it is not a full verification path. Use
+    /// [`Self::verify_with_trusted_roots`] when the caller has the pinned signer roots.
     pub fn verify_signatures(
         &self,
         current_recovery_authority: &str,
@@ -2595,11 +2666,28 @@ impl RecoveryTransitionV2 {
             .verify_against_acceptance(&self.host_bootstrap_acceptance)
     }
 
+    /// Verify every embedded signature, including the chain-owner bootstrap-binding signature.
+    ///
+    /// `current_recovery_authority` is the current PCS R0; `trusted_signers` is the pinned set of
+    /// chain-owner attestation signer DIDs. Registry occupancy and state-transition checks remain
+    /// the caller's responsibility.
+    pub fn verify_with_trusted_roots(
+        &self,
+        current_recovery_authority: &str,
+        trusted_signers: &[String],
+    ) -> Result<(), HostLifecycleError> {
+        self.verify_signatures(current_recovery_authority)?;
+        self.host_identity_anchor
+            .verify_bootstrap_binding_signature(trusted_signers)
+    }
+
     /// Verify v2 signatures and exact references against the current PersonControlState.
     ///
     /// This checks PersonID, epoch, previous state digest, distinct source/target keys and the
     /// current R0 signer. It does not perform HostClaim/HIA occupancy or registry checks and does
-    /// not compute the next PCS state.
+    /// not compute the next PCS state. Like [`Self::verify_signatures`], this lower-level path
+    /// does not authenticate the embedded chain-owner bootstrap binding; use
+    /// [`Self::verify_for_state_with_trusted_roots`] for the full signature verification.
     pub fn verify_for_state(&self, current: &PersonControlState) -> Result<(), HostLifecycleError> {
         self.validate()?;
         current.validate()?;
@@ -2632,23 +2720,47 @@ impl RecoveryTransitionV2 {
                 "target Host, HIA and HostKeyBinding must differ from the current values",
             ));
         }
+        if body.new_active_host.host_id == current.active_host.person_authority
+            || body.new_active_host.host_id == current.recovery_authority
+        {
+            return Err(invalid(
+                "new_active_host.host_id",
+                "target HostKey must differ from the current A0 and R0",
+            ));
+        }
         if body.new_active_host.person_authority == current.active_host.person_authority
             || body.new_active_host.person_authority == current.recovery_authority
+            || body.new_active_host.person_authority == current.active_host.host_id
         {
             return Err(invalid(
                 "new_active_host.person_authority",
-                "target A1 must differ from the current A0 and R0",
+                "target A1 must differ from the current A0, R0 and HostKey",
             ));
         }
         if body.new_recovery_authority == current.recovery_authority
             || body.new_recovery_authority == current.active_host.person_authority
+            || body.new_recovery_authority == current.active_host.host_id
         {
             return Err(invalid(
                 "new_recovery_authority",
-                "target R1 must differ from the current R0 and A0",
+                "target R1 must differ from the current R0, A0 and HostKey",
             ));
         }
         self.verify_signatures(&current.recovery_authority)
+    }
+
+    /// Verify all embedded signatures and exact references against the current state.
+    ///
+    /// This is [`Self::verify_for_state`] plus authentication of the embedded HostBootstrapBinding
+    /// against the pinned chain-owner attestation trust roots.
+    pub fn verify_for_state_with_trusted_roots(
+        &self,
+        current: &PersonControlState,
+        trusted_signers: &[String],
+    ) -> Result<(), HostLifecycleError> {
+        self.verify_for_state(current)?;
+        self.host_identity_anchor
+            .verify_bootstrap_binding_signature(trusted_signers)
     }
 }
 
@@ -2817,6 +2929,168 @@ impl HostReservationCancel {
     }
 }
 
+/// Profile Host backup-head anchor body signed by the current HostKey (`02` §5.4.1).
+///
+/// This is the existing generic `BackupHeadAnchor` wire shape with the Profile Host nonce rule
+/// tightened to exactly 64 lowercase hex characters and a non-zero `issued_at`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileHostBackupHeadAnchorBody {
+    /// PersonID.
+    pub person_id: String,
+    /// Existing 43-character unpadded base64url collection handle.
+    pub backup_set_id: String,
+    /// Catalog revision, at least 1.
+    pub revision: u64,
+    /// `blake2b:` digest of the exact published catalog.
+    pub digest: String,
+    /// Operation nonce, exactly 64 lowercase hex characters.
+    pub nonce: String,
+    /// Request issue time (non-zero Unix seconds).
+    pub issued_at: u64,
+}
+
+impl ProfileHostBackupHeadAnchorBody {
+    /// Validate the Profile Host field shapes.
+    pub fn validate(&self) -> Result<(), HostLifecycleError> {
+        validate_person_id("person_id", &self.person_id)?;
+        validate_backup_set_id(&self.backup_set_id)?;
+        if self.revision == 0 {
+            return Err(invalid("revision", "must be at least 1"));
+        }
+        validate_digest("digest", &self.digest)?;
+        validate_nonce64("nonce", &self.nonce)?;
+        if self.issued_at == 0 {
+            return Err(invalid("issued_at", "must be non-zero"));
+        }
+        Ok(())
+    }
+
+    /// Exact canonical bytes signed by the current HostKey.
+    ///
+    /// The signing domain is the existing `aimail.person-control.backup-head-anchor` domain;
+    /// only the Profile Host nonce and timestamp rules are tightened.
+    pub fn signing_input(&self) -> Result<Vec<u8>, HostLifecycleError> {
+        self.validate()?;
+        body_signing_input(person_control::BACKUP_HEAD_ANCHOR_DOMAIN, self)
+    }
+}
+
+/// Profile Host backup-head anchor request (existing wire shape, Profile Host validation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileHostBackupHeadAnchor {
+    /// Closed request body.
+    pub body: ProfileHostBackupHeadAnchorBody,
+    /// Current HostKey signature over `body`, 128 lowercase hex.
+    pub host_signature: String,
+}
+
+impl ProfileHostBackupHeadAnchor {
+    /// Validate shapes and the lowercase signature encoding.
+    pub fn validate(&self) -> Result<(), HostLifecycleError> {
+        self.body.validate()?;
+        validate_signature_hex("host_signature", &self.host_signature)
+    }
+
+    /// Sign a Profile Host backup-head anchor with the current HostKey seed.
+    pub fn sign(
+        body: ProfileHostBackupHeadAnchorBody,
+        host_key_seed: &[u8; 32],
+    ) -> Result<Self, HostLifecycleError> {
+        body.validate()?;
+        let anchor = Self {
+            host_signature: sign_body(
+                person_control::BACKUP_HEAD_ANCHOR_DOMAIN,
+                &body,
+                host_key_seed,
+            )?,
+            body,
+        };
+        anchor.validate()?;
+        Ok(anchor)
+    }
+
+    /// Verify the HostKey signature against the current HostID.
+    pub fn verify_host_signature(&self, current_host_id: &str) -> Result<(), HostLifecycleError> {
+        self.validate()?;
+        verify_object_signature_by_did(
+            person_control::BACKUP_HEAD_ANCHOR_DOMAIN,
+            &self.body,
+            current_host_id,
+            &self.host_signature,
+            "profile_host_backup_head_anchor",
+        )
+    }
+
+    /// Verify PersonID and the HostKey signature against one PersonControlState's current Host.
+    pub fn verify_for_state(&self, current: &PersonControlState) -> Result<(), HostLifecycleError> {
+        self.validate()?;
+        current.validate()?;
+        if self.body.person_id != current.person_id {
+            return Err(invalid(
+                "person_id",
+                "does not match the current PersonControlState",
+            ));
+        }
+        self.verify_host_signature(&current.active_host.host_id)
+    }
+
+    /// Check the symmetric 300-second first-presentation freshness window.
+    ///
+    /// Use this for a first presentation that would change the PCS head. An idempotent request
+    /// whose collection, revision and digest already equal the current PCS head, and an exact
+    /// stored replay, do not require this age check; use
+    /// [`Self::validate_at_for_state`] for the same-head exception.
+    pub fn validate_at(&self, now: u64) -> Result<(), HostLifecycleError> {
+        self.validate()?;
+        if now.abs_diff(self.body.issued_at) > HOST_PROOF_MAX_CLOCK_SKEW_SECS {
+            return Err(invalid(
+                "issued_at",
+                "is outside the symmetric 300-second freshness window",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Apply the Profile Host first-presentation freshness rule against one current PCS.
+    ///
+    /// A request whose collection, revision and digest already equal the current PCS head is
+    /// treated as an idempotent same-head request and does not require the 300-second window.
+    /// Every other shape (including a new collection) requires it. This helper checks freshness
+    /// only; revision rollback/conflict, nonce consumption and high-water rules remain
+    /// chain-owner route logic.
+    pub fn validate_at_for_state(
+        &self,
+        now: u64,
+        current: &PersonControlState,
+    ) -> Result<(), HostLifecycleError> {
+        self.validate()?;
+        current.validate()?;
+        if self.body.person_id != current.person_id {
+            return Err(invalid(
+                "person_id",
+                "does not match the current PersonControlState",
+            ));
+        }
+        let same_head = current.active_backup_set_id.as_deref()
+            == Some(self.body.backup_set_id.as_str())
+            && current.backup_head.as_ref().is_some_and(|head| {
+                head.revision == self.body.revision && head.digest == self.body.digest
+            });
+        if same_head {
+            return Ok(());
+        }
+        if now.abs_diff(self.body.issued_at) > HOST_PROOF_MAX_CLOCK_SKEW_SECS {
+            return Err(invalid(
+                "issued_at",
+                "is outside the symmetric 300-second freshness window",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Chain-owner HostClaim record (`host.lifecycle-status/v1`, distinct closed shape from
 /// [`HostLifecycleStatus`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2982,22 +3256,44 @@ impl HostClaim {
                     return Err(invalid("retirement_id", "is required for a retired claim"));
                 };
                 validate_digest("retirement_id", retirement_id)?;
-                if matches!(
-                    reason,
-                    HostRetirementReason::ProfileAbandoned
-                        | HostRetirementReason::CancelledReservation
-                ) && self.activated_at.is_some()
-                {
-                    return Err(invalid(
-                        "activated_at",
-                        "must be absent for a HostClaim retired before activation",
-                    ));
-                }
-                if reason == HostRetirementReason::Migration && self.activated_at.is_none() {
-                    return Err(invalid(
-                        "activated_at",
-                        "is required for a HostClaim retired by migration",
-                    ));
+                match reason {
+                    HostRetirementReason::ProfileAbandoned => {
+                        if self.reservation_kind != ReservationKind::Enrollment {
+                            return Err(invalid(
+                                "retirement_reason",
+                                "profile_abandoned requires an enrollment reservation kind",
+                            ));
+                        }
+                        if self.activated_at.is_some() {
+                            return Err(invalid(
+                                "activated_at",
+                                "must be absent for a HostClaim retired before activation",
+                            ));
+                        }
+                    }
+                    HostRetirementReason::CancelledReservation => {
+                        if self.reservation_kind != ReservationKind::Migration {
+                            return Err(invalid(
+                                "retirement_reason",
+                                "cancelled_reservation requires a migration reservation kind",
+                            ));
+                        }
+                        if self.activated_at.is_some() {
+                            return Err(invalid(
+                                "activated_at",
+                                "must be absent for a HostClaim retired before activation",
+                            ));
+                        }
+                    }
+                    HostRetirementReason::Migration => {
+                        if self.activated_at.is_none() {
+                            return Err(invalid(
+                                "activated_at",
+                                "is required for a HostClaim retired by migration",
+                            ));
+                        }
+                    }
+                    HostRetirementReason::PersonDeletion => {}
                 }
             }
         }
@@ -3157,7 +3453,23 @@ pub struct HostCurrentnessBundle {
 
 impl HostCurrentnessBundle {
     /// Validate the closed shape, same-version rule and all Person/Host/authority cross-checks.
+    ///
+    /// This is the strict currentness path: the HostLifecycleStatus HIA state must be `active`.
     pub fn validate(&self) -> Result<(), HostLifecycleError> {
+        self.validate_with_policy(false)
+    }
+
+    /// Validate a committed-but-unusable lifecycle bundle (`02` §3.3 terminal-HIA fallback).
+    ///
+    /// This accepts an Active HostClaim and matching PCS with HIA state `active`, `revoked` or
+    /// `expired`. A `revoked`/`expired` bundle is lifecycle-only evidence and is never currentness;
+    /// it must not authorize credentials, Service relationships or Profile operations. A retired
+    /// HIA with an Active HostClaim remains invalid.
+    pub fn validate_lifecycle(&self) -> Result<(), HostLifecycleError> {
+        self.validate_with_policy(true)
+    }
+
+    fn validate_with_policy(&self, allow_terminal_hia: bool) -> Result<(), HostLifecycleError> {
         validate_profile("profile", &self.profile, PERSON_HOST_CURRENTNESS_PROFILE)?;
         validate_person_id("person_id", &self.person_id)?;
         self.person_control_state.validate()?;
@@ -3177,12 +3489,26 @@ impl HostCurrentnessBundle {
         }
         if self.host_claim.state != HostClaimState::Active
             || self.host_lifecycle.host_claim_state != HostClaimState::Active
-            || self.host_lifecycle.hia_state != Some(HiaState::Active)
             || self.host_lifecycle.retirement_id.is_some()
         {
             return Err(invalid(
                 "host_lifecycle",
-                "an active HostCurrentnessBundle requires Active HostClaim and Active HIA",
+                "an active HostCurrentnessBundle requires an Active HostClaim",
+            ));
+        }
+        let hia_state_allowed = match self.host_lifecycle.hia_state {
+            Some(HiaState::Active) => true,
+            Some(HiaState::Revoked | HiaState::Expired) => allow_terminal_hia,
+            Some(HiaState::Retired) | None => false,
+        };
+        if !hia_state_allowed {
+            return Err(invalid(
+                "host_lifecycle.hia_state",
+                if allow_terminal_hia {
+                    "must be active, revoked or expired for a lifecycle bundle"
+                } else {
+                    "must be active for a currentness bundle"
+                },
             ));
         }
         if self.state_version != self.host_lifecycle.state_version
@@ -3283,7 +3609,23 @@ impl HostCurrentnessBundle {
         &self,
         trusted_signers: &[String],
     ) -> Result<(), HostLifecycleError> {
-        self.validate()?;
+        self.verify_embedded_signatures_with_policy(trusted_signers, false)
+    }
+
+    /// Verify all embedded signatures for a lifecycle-only bundle (HIA active/revoked/expired).
+    pub fn verify_lifecycle_embedded_signatures(
+        &self,
+        trusted_signers: &[String],
+    ) -> Result<(), HostLifecycleError> {
+        self.verify_embedded_signatures_with_policy(trusted_signers, true)
+    }
+
+    fn verify_embedded_signatures_with_policy(
+        &self,
+        trusted_signers: &[String],
+        allow_terminal_hia: bool,
+    ) -> Result<(), HostLifecycleError> {
+        self.validate_with_policy(allow_terminal_hia)?;
         self.host_identity_anchor.verify_host_signature()?;
         self.host_bootstrap_acceptance.verify_host_signature()?;
         self.host_identity_anchor
@@ -3309,6 +3651,28 @@ impl HostCurrentnessBundle {
         let bundle: Self = proof.decode_payload()?;
         bundle.validate()?;
         bundle.verify_embedded_signatures(trusted_signers)?;
+        Ok(bundle)
+    }
+
+    /// Parse and verify a fresh lifecycle-only bundle with HIA active, revoked or expired.
+    ///
+    /// The returned bundle is committed-but-unusable when the HIA state is `revoked`/`expired`;
+    /// callers must not use it as currentness for credentials, Services or Profile operations.
+    pub fn verify_lifecycle_proof(
+        proof: &HostProof,
+        trusted_signers: &[String],
+        expected_nonce: &str,
+        now: u64,
+    ) -> Result<Self, HostLifecycleError> {
+        proof.verify_fresh(
+            PERSON_HOST_CURRENTNESS_PROOF_DOMAIN,
+            expected_nonce,
+            trusted_signers,
+            now,
+        )?;
+        let bundle: Self = proof.decode_payload()?;
+        bundle.validate_lifecycle()?;
+        bundle.verify_lifecycle_embedded_signatures(trusted_signers)?;
         Ok(bundle)
     }
 }
@@ -3364,6 +3728,32 @@ impl RetirementIdInput {
             )?;
         } else {
             validate_nonce64("trigger_nonce", &self.trigger_nonce)?;
+        }
+        match (self.retirement_reason, self.previous_claim_state) {
+            (HostRetirementReason::ProfileAbandoned, RetirementClaimState::Reserved) => {
+                if self.reservation_kind != ReservationKind::Enrollment {
+                    return Err(invalid(
+                        "reservation_kind",
+                        "profile_abandoned requires an enrollment reservation kind",
+                    ));
+                }
+            }
+            (HostRetirementReason::CancelledReservation, RetirementClaimState::Reserved) => {
+                if self.reservation_kind != ReservationKind::Migration {
+                    return Err(invalid(
+                        "reservation_kind",
+                        "cancelled_reservation requires a migration reservation kind",
+                    ));
+                }
+            }
+            (HostRetirementReason::Migration, RetirementClaimState::Active) => {}
+            (HostRetirementReason::PersonDeletion, _) => {}
+            _ => {
+                return Err(invalid(
+                    "previous_claim_state",
+                    "does not match the retirement_reason (ProfileAbandoned/CancelledReservation require Reserved; Migration requires Active)",
+                ));
+            }
         }
         Ok(())
     }
@@ -3465,6 +3855,11 @@ impl HostRetirementAttestation {
     }
 
     /// Verify a fresh read proof whose payload is this exact leaf.
+    ///
+    /// `retired_at` is the immutability-preserving retirement transaction time, while the
+    /// wrapping proof's `attested_at` is the fresh read signing time. A read cannot attest a
+    /// retirement that happened after the read proof was signed, so `retired_at` must not be
+    /// greater than `proof.attested_at`.
     pub fn verify_read_proof(
         proof: &HostProof,
         trusted_signers: &[String],
@@ -3480,6 +3875,12 @@ impl HostRetirementAttestation {
         let attestation: Self = proof.decode_payload()?;
         attestation.validate()?;
         attestation.verify_signature(trusted_signers)?;
+        if attestation.retired_at > proof.proof.attested_at {
+            return Err(invalid(
+                "retired_at",
+                "must not be later than the HostProof attested_at",
+            ));
+        }
         Ok(attestation)
     }
 }
@@ -3684,6 +4085,213 @@ impl AuthorityKeyBindingStatus {
     }
 }
 
+/// Cause of a permanent PersonID tombstone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersonTombstoneCause {
+    /// An enrollment reservation was canceled before activation.
+    EnrollmentCancelled,
+    /// An active Person was permanently deleted.
+    PersonDeleted,
+}
+
+/// Permanent Person tombstone record (`02` §4.1).
+///
+/// The active-deletion extras use the snake_case wire names `previous_epoch`,
+/// `previous_state_digest`, `person_deletion_receipt` (the accepted existing
+/// [`PersonDeletionReceipt`]) and `person_deletion_digest` (the accepted PersonDeletion body
+/// digest). They are required for `person_deleted` and forbidden for `enrollment_cancelled`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonTombstone {
+    /// Permanently tombstoned PersonID.
+    pub person_id: String,
+    /// Tombstone cause.
+    pub cause: PersonTombstoneCause,
+    /// Chain-owner time the tombstone was committed.
+    pub tombstoned_at: u64,
+    /// Trigger operation nonce (64 hex for enrollment cancel, 32 hex for Person deletion).
+    pub trigger_nonce: String,
+    /// Digest of the accepted trigger: full signed CancelReservation or PersonDeletion body digest.
+    pub trigger_digest: String,
+    /// Complete retired HostID list for this Person.
+    pub retired_host_ids: Vec<String>,
+    /// Previous PCS epoch (person_deleted only).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub previous_epoch: Option<u64>,
+    /// Previous PCS state digest (person_deleted only).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub previous_state_digest: Option<String>,
+    /// Accepted PersonDeletion receipt (person_deleted only).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub person_deletion_receipt: Option<PersonDeletionReceipt>,
+    /// Accepted PersonDeletion body digest (person_deleted only).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub person_deletion_digest: Option<String>,
+}
+
+impl PersonTombstone {
+    /// Validate fields, complete HostID list and the cause-specific required/forbidden extras.
+    pub fn validate(&self) -> Result<(), HostLifecycleError> {
+        validate_person_id("person_id", &self.person_id)?;
+        validate_digest("trigger_digest", &self.trigger_digest)?;
+        if self.retired_host_ids.is_empty() {
+            return Err(invalid(
+                "retired_host_ids",
+                "must contain the complete non-empty retired HostID list",
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for host_id in &self.retired_host_ids {
+            validate_ed25519_did_key("retired_host_ids", host_id)?;
+            if !seen.insert(host_id.as_str()) {
+                return Err(invalid(
+                    "retired_host_ids",
+                    "must not contain duplicate HostIDs",
+                ));
+            }
+        }
+        match self.cause {
+            PersonTombstoneCause::EnrollmentCancelled => {
+                validate_nonce64("trigger_nonce", &self.trigger_nonce)?;
+                if self.previous_epoch.is_some()
+                    || self.previous_state_digest.is_some()
+                    || self.person_deletion_receipt.is_some()
+                    || self.person_deletion_digest.is_some()
+                {
+                    return Err(invalid(
+                        "person_tombstone",
+                        "active-deletion extras must be absent for enrollment_cancelled",
+                    ));
+                }
+            }
+            PersonTombstoneCause::PersonDeleted => {
+                validate_lower_hex(
+                    "trigger_nonce",
+                    &self.trigger_nonce,
+                    32,
+                    "must be 32 lowercase hex characters for Person deletion",
+                )?;
+                let Some(previous_epoch) = self.previous_epoch else {
+                    return Err(invalid(
+                        "previous_epoch",
+                        "is required for a person_deleted tombstone",
+                    ));
+                };
+                if previous_epoch == 0 {
+                    return Err(invalid("previous_epoch", "must be at least 1"));
+                }
+                let Some(previous_state_digest) = self.previous_state_digest.as_deref() else {
+                    return Err(invalid(
+                        "previous_state_digest",
+                        "is required for a person_deleted tombstone",
+                    ));
+                };
+                validate_digest("previous_state_digest", previous_state_digest)?;
+                let Some(receipt) = self.person_deletion_receipt.as_ref() else {
+                    return Err(invalid(
+                        "person_deletion_receipt",
+                        "is required for a person_deleted tombstone",
+                    ));
+                };
+                receipt.validate()?;
+                let Some(deletion_digest) = self.person_deletion_digest.as_deref() else {
+                    return Err(invalid(
+                        "person_deletion_digest",
+                        "is required for a person_deleted tombstone",
+                    ));
+                };
+                validate_digest("person_deletion_digest", deletion_digest)?;
+                if receipt.person_id != self.person_id
+                    || receipt.previous_epoch != previous_epoch
+                    || receipt.previous_state_digest != previous_state_digest
+                {
+                    return Err(invalid(
+                        "person_deletion_receipt",
+                        "does not match the tombstone Person and previous state",
+                    ));
+                }
+                if receipt.deletion_digest != deletion_digest
+                    || self.trigger_digest != deletion_digest
+                {
+                    return Err(invalid(
+                        "person_deletion_digest",
+                        "must equal the accepted PersonDeletion receipt/trigger digest",
+                    ));
+                }
+                if !self
+                    .retired_host_ids
+                    .iter()
+                    .any(|host_id| host_id == &receipt.host_id)
+                {
+                    return Err(invalid(
+                        "retired_host_ids",
+                        "must contain the HostID retired by the PersonDeletion receipt",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Cross-check an enrollment-cancellation tombstone against its accepted cancel object.
+    pub fn validate_against_cancel(
+        &self,
+        cancel: &HostReservationCancel,
+    ) -> Result<(), HostLifecycleError> {
+        self.validate()?;
+        cancel.validate()?;
+        if self.cause != PersonTombstoneCause::EnrollmentCancelled {
+            return Err(invalid(
+                "cause",
+                "must be enrollment_cancelled for a reservation cancel receipt",
+            ));
+        }
+        if cancel.reservation_kind != ReservationKind::Enrollment {
+            return Err(invalid(
+                "reservation_kind",
+                "must be enrollment for an enrollment_cancelled tombstone",
+            ));
+        }
+        if self.person_id != cancel.person_id
+            || self.trigger_nonce != cancel.nonce
+            || self.trigger_digest != cancel.cancel_reservation_digest()?
+        {
+            return Err(invalid(
+                "person_tombstone",
+                "does not bind the exact accepted HostReservationCancel",
+            ));
+        }
+        if !self
+            .retired_host_ids
+            .iter()
+            .any(|host_id| host_id == &cancel.host_id)
+        {
+            return Err(invalid(
+                "retired_host_ids",
+                "must contain the canceled reservation HostID",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Closed payload of the HostReservation creation receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3740,6 +4348,12 @@ impl HostReservationReceiptPayload {
 
     /// Verify a reservation creation receipt; freshness is a caller policy (write receipts may be
     /// replayed by exact identity).
+    ///
+    /// The proof nonce must equal both the caller's `expected_nonce` and the embedded reservation
+    /// nonce. The chain-owner binding, the A/A and target-HostKey role signatures are verified.
+    /// For a migration reservation the current-R0 signature cannot be verified without the
+    /// current PersonControlState R0; use
+    /// [`Self::verify_proof_with_current_recovery_authority`] for that signature.
     pub fn verify_proof(
         proof: &HostProof,
         trusted_signers: &[String],
@@ -3752,12 +4366,175 @@ impl HostReservationReceiptPayload {
         )?;
         let payload: Self = proof.decode_payload()?;
         payload.validate()?;
+        if payload.host_reservation.body.reservation_nonce != expected_nonce {
+            return Err(invalid(
+                "nonce",
+                "must equal the embedded reservation nonce",
+            ));
+        }
         payload
             .host_bootstrap_binding
             .verify_signature(trusted_signers)?;
-        if payload.host_reservation.body.kind == ReservationKind::Enrollment {
-            payload.host_reservation.verify_signatures(None)?;
+        payload
+            .host_reservation
+            .verify_role_signatures_without_current_recovery_authority()?;
+        Ok(payload)
+    }
+
+    /// Verify a migration reservation receipt including its current-R0 signature.
+    ///
+    /// This is for a migration reservation receipt; an enrollment receipt has no current-R0
+    /// signature and should use [`Self::verify_proof`].
+    pub fn verify_proof_with_current_recovery_authority(
+        proof: &HostProof,
+        trusted_signers: &[String],
+        expected_nonce: &str,
+        current_recovery_authority: &str,
+    ) -> Result<Self, HostLifecycleError> {
+        let payload = Self::verify_proof(proof, trusted_signers, expected_nonce)?;
+        if payload.host_reservation.body.kind != ReservationKind::Migration {
+            return Err(invalid(
+                "current_recovery_authority",
+                "must not be supplied for an enrollment reservation receipt",
+            ));
         }
+        payload
+            .host_reservation
+            .verify_signatures(Some(current_recovery_authority))?;
+        Ok(payload)
+    }
+}
+
+/// Closed payload of the HostReservation cancellation receipt (`01` §8.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostReservationCancelReceiptPayload {
+    /// Exact accepted signed cancellation.
+    pub cancel_reservation: HostReservationCancel,
+    /// Retired HostClaim.
+    pub host_claim: HostClaim,
+    /// Enrollment-cancellation Person tombstone; absent for a migration cancellation.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub person_tombstone: Option<PersonTombstone>,
+}
+
+impl HostReservationCancelReceiptPayload {
+    /// Validate fields and the exact enrollment-cancel / migration-cancel payload rules.
+    pub fn validate(&self) -> Result<(), HostLifecycleError> {
+        self.cancel_reservation.validate()?;
+        self.host_claim.validate()?;
+        let cancel = &self.cancel_reservation;
+        let claim = &self.host_claim;
+        if cancel.reservation_id != claim.reservation_id
+            || cancel.reserved_hia_id != claim.hia_id
+            || cancel.reservation_kind != claim.reservation_kind
+            || cancel.host_id != claim.host_id
+            || cancel.host_key_binding_hash != claim.host_key_binding_hash
+            || cancel.person_id != claim.person_id
+        {
+            return Err(invalid(
+                "cancel_reservation",
+                "does not match the retired HostClaim",
+            ));
+        }
+        if claim.state != HostClaimState::Retired {
+            return Err(invalid(
+                "host_claim.state",
+                "must be retired for a cancellation receipt",
+            ));
+        }
+        match cancel.reservation_kind {
+            ReservationKind::Enrollment => {
+                if claim.retirement_reason != Some(HostRetirementReason::ProfileAbandoned) {
+                    return Err(invalid(
+                        "host_claim.retirement_reason",
+                        "must be profile_abandoned for an enrollment cancellation",
+                    ));
+                }
+                let Some(tombstone) = self.person_tombstone.as_ref() else {
+                    return Err(invalid(
+                        "person_tombstone",
+                        "is required for an enrollment cancellation",
+                    ));
+                };
+                tombstone.validate_against_cancel(cancel)?;
+                if tombstone.person_id != claim.person_id {
+                    return Err(invalid(
+                        "person_tombstone.person_id",
+                        "must equal the retired HostClaim PersonID",
+                    ));
+                }
+            }
+            ReservationKind::Migration => {
+                if claim.retirement_reason != Some(HostRetirementReason::CancelledReservation) {
+                    return Err(invalid(
+                        "host_claim.retirement_reason",
+                        "must be cancelled_reservation for a migration cancellation",
+                    ));
+                }
+                if self.person_tombstone.is_some() {
+                    return Err(invalid(
+                        "person_tombstone",
+                        "must be absent for a migration cancellation",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify a cancellation receipt.
+    ///
+    /// The proof nonce must equal both the caller's `expected_nonce` and the embedded cancel
+    /// nonce. The enrollment current-R0 signature is verified against the reserved HostClaim's
+    /// stored R0. A migration cancellation is signed by the current PCS R0, which is not carried
+    /// in this payload; use [`Self::verify_proof_with_current_recovery_authority`] to verify that
+    /// signature against the current PCS recovery authority.
+    pub fn verify_proof(
+        proof: &HostProof,
+        trusted_signers: &[String],
+        expected_nonce: &str,
+    ) -> Result<Self, HostLifecycleError> {
+        proof.verify_envelope(
+            HOST_RESERVATION_CANCEL_RECEIPT_PROOF_DOMAIN,
+            expected_nonce,
+            trusted_signers,
+        )?;
+        let payload: Self = proof.decode_payload()?;
+        payload.validate()?;
+        if payload.cancel_reservation.nonce != expected_nonce {
+            return Err(invalid(
+                "nonce",
+                "must equal the embedded cancellation nonce",
+            ));
+        }
+        if payload.cancel_reservation.reservation_kind == ReservationKind::Enrollment {
+            payload
+                .cancel_reservation
+                .verify_signature(&payload.host_claim.recovery_authority)?;
+        }
+        Ok(payload)
+    }
+
+    /// Verify a cancellation receipt including the current-R0 signature.
+    ///
+    /// `current_recovery_authority` is the current PCS R0 for a migration cancellation (or the
+    /// reserved HostClaim R0 for enrollment). This completes the signature verification that
+    /// [`Self::verify_proof`] leaves caller-verified for migration cancellations.
+    pub fn verify_proof_with_current_recovery_authority(
+        proof: &HostProof,
+        trusted_signers: &[String],
+        expected_nonce: &str,
+        current_recovery_authority: &str,
+    ) -> Result<Self, HostLifecycleError> {
+        let payload = Self::verify_proof(proof, trusted_signers, expected_nonce)?;
+        payload
+            .cancel_reservation
+            .verify_signature(current_recovery_authority)?;
         Ok(payload)
     }
 }
@@ -3980,7 +4757,8 @@ impl HostDeletionResultPayload {
                 "does not match the accepted PersonDeletion",
             ));
         }
-        let mut receipt_claim_found = false;
+        let mut host_ids = BTreeSet::new();
+        let mut receipt_claim = None;
         for claim in &self.retired_host_claims {
             claim.validate()?;
             if claim.person_id != deletion.body.person_id {
@@ -3995,38 +4773,77 @@ impl HostDeletionResultPayload {
                     "must contain only retired HostClaims",
                 ));
             }
+            if !host_ids.insert(claim.host_id.as_str()) {
+                return Err(invalid(
+                    "retired_host_claims",
+                    "must not contain duplicate HostClaims for one HostID",
+                ));
+            }
             if claim.host_id == receipt.host_id {
-                receipt_claim_found = true;
+                receipt_claim = Some(claim);
             }
         }
-        if self
-            .host_retirement_attestations
-            .iter()
-            .any(|attestation| attestation.validate().is_err())
-        {
-            return Err(invalid(
-                "host_retirement_attestations",
-                "contains an invalid HostRetirementAttestation",
-            ));
-        }
-        if !receipt_claim_found {
+        let Some(receipt_claim) = receipt_claim else {
             return Err(invalid(
                 "retired_host_claims",
                 "does not contain the current Host retired by the deletion receipt",
             ));
+        };
+        if receipt_claim.retirement_reason != Some(HostRetirementReason::PersonDeletion)
+            || receipt_claim.retired_at != Some(receipt.retired_at)
+            || receipt_claim.activated_at.is_none()
+        {
+            return Err(invalid(
+                "retired_host_claims",
+                "the receipt HostClaim must be an Active-retired claim with reason person_deletion and the receipt's retired_at",
+            ));
         }
+
+        let attestation_matches = |claim: &HostClaim, attestation: &HostRetirementAttestation| {
+            claim.host_id == attestation.host_id
+                && claim.host_key_binding_hash == attestation.host_key_binding_hash
+                && claim.hia_id == attestation.hia_id
+                && claim.retirement_id.as_deref() == Some(attestation.retirement_id.as_str())
+                && claim.retired_at == Some(attestation.retired_at)
+        };
         for attestation in &self.host_retirement_attestations {
-            let matching = self.retired_host_claims.iter().any(|claim| {
-                claim.host_id == attestation.host_id
-                    && claim.host_key_binding_hash == attestation.host_key_binding_hash
-                    && claim.hia_id == attestation.hia_id
-                    && claim.retirement_id.as_deref() == Some(attestation.retirement_id.as_str())
-                    && claim.retired_at == Some(attestation.retired_at)
-            });
-            if !matching {
+            attestation.validate()?;
+            let Some(claim) = self
+                .retired_host_claims
+                .iter()
+                .find(|claim| claim.host_id == attestation.host_id)
+            else {
                 return Err(invalid(
                     "host_retirement_attestations",
                     "attestation does not match a retired HostClaim",
+                ));
+            };
+            if claim.activated_at.is_none() {
+                return Err(invalid(
+                    "host_retirement_attestations",
+                    "attestation is forbidden for a never-active HostClaim",
+                ));
+            }
+            if !attestation_matches(claim, attestation) {
+                return Err(invalid(
+                    "host_retirement_attestations",
+                    "attestation does not match its retired HostClaim",
+                ));
+            }
+        }
+        for claim in &self.retired_host_claims {
+            if claim.activated_at.is_none() {
+                continue;
+            }
+            let count = self
+                .host_retirement_attestations
+                .iter()
+                .filter(|attestation| attestation_matches(claim, attestation))
+                .count();
+            if count != 1 {
+                return Err(invalid(
+                    "host_retirement_attestations",
+                    "each Active-retired HostClaim requires exactly one matching HostRetirementAttestation",
                 ));
             }
         }
@@ -4034,6 +4851,12 @@ impl HostDeletionResultPayload {
     }
 
     /// Verify a deletion result receipt. The proof nonce is the existing 32-hex deletion nonce.
+    ///
+    /// The proof nonce must equal both the caller's `expected_nonce` and the embedded
+    /// PersonDeletion body nonce. All HostRetirementAttestation signatures and the current HostKey
+    /// signature are verified. The current R0 signature cannot be verified without the current
+    /// PCS recovery authority; use [`Self::verify_proof_with_current_recovery_authority`] to
+    /// verify both PersonDeletion signatures.
     pub fn verify_proof(
         proof: &HostProof,
         trusted_signers: &[String],
@@ -4046,6 +4869,12 @@ impl HostDeletionResultPayload {
         )?;
         let payload: Self = proof.decode_payload()?;
         payload.validate()?;
+        if payload.person_deletion.body.nonce != expected_nonce {
+            return Err(invalid(
+                "nonce",
+                "must equal the embedded PersonDeletion nonce",
+            ));
+        }
         for attestation in &payload.host_retirement_attestations {
             attestation.verify_signature(trusted_signers)?;
         }
@@ -4063,6 +4892,24 @@ impl HostDeletionResultPayload {
         .map_err(|_| HostLifecycleError::InvalidSignature("person_deletion_host_key"))?;
         Ok(payload)
     }
+
+    /// Verify a deletion result receipt including both current PersonDeletion signatures.
+    ///
+    /// `current_recovery_authority` is the current PersonControlState R0. The HostKey signer is
+    /// the receipt's retired current HostID.
+    pub fn verify_proof_with_current_recovery_authority(
+        proof: &HostProof,
+        trusted_signers: &[String],
+        expected_nonce: &str,
+        current_recovery_authority: &str,
+    ) -> Result<Self, HostLifecycleError> {
+        let payload = Self::verify_proof(proof, trusted_signers, expected_nonce)?;
+        payload.person_deletion.verify_signatures(
+            &payload.person_deletion_receipt.host_id,
+            current_recovery_authority,
+        )?;
+        Ok(payload)
+    }
 }
 
 #[cfg(test)]
@@ -4076,7 +4923,7 @@ mod tests {
     use crate::keyvault_core::crypto::blake2::blake2b256;
     use crate::keyvault_core::sd::canonical_json;
     use crate::person_control::{
-        InitialRegistrationBody, PersonActiveHost, PersonControlState,
+        InitialRegistrationBody, PersonActiveHost, PersonControlState, PersonDeletionBody,
         RECOVERY_TRANSITION_OLD_RECOVERY_AUTHORITY_DOMAIN, content_digest, sign_object,
     };
     use serde_json::json;
@@ -4391,6 +5238,92 @@ mod tests {
 
     fn sign_chain_proof(payload: Value, domain: &str, nonce: &str, at: u64) -> HostProof {
         HostProof::sign(payload, domain, nonce, at, &s(CHAIN)).unwrap()
+    }
+
+    struct DeletionFixture {
+        pcs: PersonControlState,
+        deletion: PersonDeletion,
+        receipt: PersonDeletionReceipt,
+        claim: HostClaim,
+        attestation: HostRetirementAttestation,
+    }
+
+    fn deletion_fixture() -> DeletionFixture {
+        let f = enrollment_fixture();
+        let pcs = PersonControlState::initial(&f.initial_registration.body).unwrap();
+        let body = PersonDeletionBody {
+            person_id: PERSON_ID.to_string(),
+            previous_epoch: pcs.epoch,
+            previous_state_digest: pcs.state_digest.clone(),
+            nonce: "ab".repeat(16),
+            issued_at: 1000,
+        };
+        let deletion = PersonDeletion::sign(body, &s(HOST), &s(R0)).unwrap();
+        let retired_at = 1200;
+        let retirement_id = digest(0x44);
+        let mut claim = active_claim(&f);
+        claim.state = HostClaimState::Retired;
+        claim.retired_at = Some(retired_at);
+        claim.retirement_reason = Some(HostRetirementReason::PersonDeletion);
+        claim.retirement_id = Some(retirement_id.clone());
+        claim.validate().unwrap();
+        let receipt = PersonDeletionReceipt {
+            person_id: PERSON_ID.to_string(),
+            previous_epoch: pcs.epoch,
+            previous_state_digest: pcs.state_digest.clone(),
+            host_id: d(HOST),
+            retired_at,
+            deletion_digest: deletion.deletion_digest().unwrap(),
+        };
+        let attestation = HostRetirementAttestation {
+            profile: HOST_RETIREMENT_ATTESTATION_PROFILE.to_string(),
+            host_id: d(HOST),
+            host_key_binding_hash: f.body.host_key_binding_hash.clone(),
+            hia_id: f.binding.reserved_hia_id.clone(),
+            retired_at,
+            retirement_id,
+            state_version: 5,
+            audit_id: 6,
+            signer: String::new(),
+            signature: String::new(),
+        }
+        .sign(&s(CHAIN))
+        .unwrap();
+        DeletionFixture {
+            pcs,
+            deletion,
+            receipt,
+            claim,
+            attestation,
+        }
+    }
+
+    fn currentness_bundle_fixture() -> HostCurrentnessBundle {
+        let f = enrollment_fixture();
+        let pcs = PersonControlState::initial(&f.initial_registration.body).unwrap();
+        let claim = active_claim(&f);
+        let lifecycle = HostLifecycleStatus {
+            profile: HOST_LIFECYCLE_STATUS_PROFILE.to_string(),
+            host_id: claim.host_id.clone(),
+            host_key_binding_hash: claim.host_key_binding_hash.clone(),
+            hia_id: claim.hia_id.clone(),
+            host_claim_state: HostClaimState::Active,
+            hia_state: Some(HiaState::Active),
+            retirement_id: None,
+            state_version: 7,
+            audit_id: 9,
+        };
+        HostCurrentnessBundle {
+            profile: PERSON_HOST_CURRENTNESS_PROFILE.to_string(),
+            person_id: PERSON_ID.to_string(),
+            state_version: 7,
+            audit_id: 9,
+            person_control_state: pcs,
+            host_claim: claim,
+            host_identity_anchor: f.hia,
+            host_bootstrap_acceptance: f.acceptance,
+            host_lifecycle: lifecycle,
+        }
     }
 
     #[test]
@@ -4805,6 +5738,24 @@ mod tests {
         let mut stale = m.reservation.clone();
         stale.body.previous_epoch = Some(2);
         assert!(stale.verify_migration_for_state(&m.source_pcs).is_err());
+        let mut r1_eq_current_a0 = m.reservation.clone();
+        r1_eq_current_a0.body.recovery_authority = d(SOURCE_A0);
+        assert!(matches!(
+            r1_eq_current_a0.verify_migration_for_state(&m.source_pcs),
+            Err(HostLifecycleError::InvalidField {
+                field: "recovery_authority",
+                ..
+            })
+        ));
+        let mut a1_eq_current_r0 = m.reservation.clone();
+        a1_eq_current_r0.body.person_authority = d(SOURCE_R0);
+        assert!(matches!(
+            a1_eq_current_r0.verify_migration_for_state(&m.source_pcs),
+            Err(HostLifecycleError::InvalidField {
+                field: "person_authority",
+                ..
+            })
+        ));
 
         m.transition.validate().unwrap();
         m.transition.validate_at(520).unwrap();
@@ -4946,9 +5897,13 @@ mod tests {
         bad.activated_at = None;
         assert!(bad.validate().is_err());
         let mut never_active = retired.clone();
-        never_active.retirement_reason = Some(HostRetirementReason::CancelledReservation);
+        never_active.retirement_reason = Some(HostRetirementReason::ProfileAbandoned);
         never_active.activated_at = None;
         never_active.validate().unwrap();
+        let mut bad = retired.clone();
+        bad.retirement_reason = Some(HostRetirementReason::CancelledReservation);
+        bad.activated_at = None;
+        assert!(bad.validate().is_err());
         let mut bad = reserved_claim(&f);
         bad.provider_id = None;
         assert!(bad.validate().is_err());
@@ -5122,6 +6077,26 @@ mod tests {
         let mut migration_32 = input.clone();
         migration_32.trigger_nonce = "ab".repeat(16);
         assert!(migration_32.validate().is_err());
+        let mut bad = input.clone();
+        bad.previous_claim_state = RetirementClaimState::Reserved;
+        assert!(bad.validate().is_err());
+        let mut bad = input.clone();
+        bad.retirement_reason = HostRetirementReason::CancelledReservation;
+        bad.previous_claim_state = RetirementClaimState::Reserved;
+        assert!(bad.validate().is_err());
+        let mut bad = input.clone();
+        bad.retirement_reason = HostRetirementReason::ProfileAbandoned;
+        bad.previous_claim_state = RetirementClaimState::Reserved;
+        bad.reservation_kind = ReservationKind::Migration;
+        assert!(bad.validate().is_err());
+        let mut bad = input.clone();
+        bad.retirement_reason = HostRetirementReason::CancelledReservation;
+        bad.previous_claim_state = RetirementClaimState::Reserved;
+        bad.reservation_kind = ReservationKind::Enrollment;
+        assert!(bad.validate().is_err());
+        let mut bad = input.clone();
+        bad.retirement_reason = HostRetirementReason::ProfileAbandoned;
+        assert!(bad.validate().is_err());
 
         let attestation = HostRetirementAttestation {
             profile: HOST_RETIREMENT_ATTESTATION_PROFILE.to_string(),
@@ -5140,18 +6115,31 @@ mod tests {
         let trusted = trusted_chain();
         attestation.verify_signature(&trusted).unwrap();
 
-        let nonce = nonce(0x6a);
+        let proof_nonce = nonce(0x6a);
         let proof = sign_chain_proof(
             serde_json::to_value(&attestation).unwrap(),
             HOST_RETIREMENT_ATTESTATION_READ_PROOF_DOMAIN,
-            &nonce,
+            &proof_nonce,
             1000,
         );
         let got =
-            HostRetirementAttestation::verify_read_proof(&proof, &trusted, &nonce, 1000).unwrap();
+            HostRetirementAttestation::verify_read_proof(&proof, &trusted, &proof_nonce, 1000)
+                .unwrap();
         assert_eq!(got, attestation);
         assert!(
-            HostRetirementAttestation::verify_read_proof(&proof, &trusted, &nonce, 1000).is_ok()
+            HostRetirementAttestation::verify_read_proof(&proof, &trusted, &proof_nonce, 1000)
+                .is_ok()
+        );
+        let early_nonce = nonce(0x6b);
+        let early_proof = sign_chain_proof(
+            serde_json::to_value(&attestation).unwrap(),
+            HOST_RETIREMENT_ATTESTATION_READ_PROOF_DOMAIN,
+            &early_nonce,
+            800,
+        );
+        assert!(
+            HostRetirementAttestation::verify_read_proof(&early_proof, &trusted, &early_nonce, 800)
+                .is_err()
         );
 
         let other = attestation.clone().sign(&s(OTHER)).unwrap();
@@ -5542,5 +6530,698 @@ mod tests {
         let mut bad = f.reservation.clone();
         bad.body.kind = ReservationKind::Migration;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn profile_host_backup_head_anchor_wire_and_freshness() {
+        let f = enrollment_fixture();
+        let state = PersonControlState::initial(&f.initial_registration.body).unwrap();
+        let body = ProfileHostBackupHeadAnchorBody {
+            person_id: PERSON_ID.to_string(),
+            backup_set_id: "A".repeat(43),
+            revision: 1,
+            digest: digest(0x21),
+            nonce: nonce(0x71),
+            issued_at: 1000,
+        };
+        let anchor = ProfileHostBackupHeadAnchor::sign(body.clone(), &s(HOST)).unwrap();
+        anchor.validate().unwrap();
+        anchor.verify_host_signature(&d(HOST)).unwrap();
+        assert!(anchor.verify_host_signature(&d(OTHER)).is_err());
+        anchor.verify_for_state(&state).unwrap();
+        anchor.validate_at(1000).unwrap();
+        anchor.validate_at(1300).unwrap();
+        assert!(anchor.validate_at(1301).is_err());
+        let input = body.signing_input().unwrap();
+        assert!(input.starts_with(
+            format!("{}\0", crate::person_control::BACKUP_HEAD_ANCHOR_DOMAIN).as_bytes()
+        ));
+
+        let mut bad = body.clone();
+        bad.nonce = "ab".repeat(16);
+        assert!(bad.validate().is_err());
+        let mut bad = body.clone();
+        bad.issued_at = 0;
+        assert!(bad.validate().is_err());
+        let mut bad = body.clone();
+        bad.revision = 0;
+        assert!(bad.validate().is_err());
+        let mut bad = body.clone();
+        bad.backup_set_id = "A".repeat(42);
+        assert!(bad.validate().is_err());
+        let mut bad = body.clone();
+        bad.backup_set_id = format!("{}+", "A".repeat(42));
+        assert!(bad.validate().is_err());
+        let mut bad = body.clone();
+        bad.digest = format!("blake2b:{}", "A".repeat(64));
+        assert!(bad.validate().is_err());
+        let mut bad = nonce(0x72);
+        bad.push('0');
+        let mut bad_body = body.clone();
+        bad_body.nonce = bad;
+        assert!(bad_body.validate().is_err());
+
+        let mut bad_anchor = anchor.clone();
+        bad_anchor.host_signature = bad_anchor.host_signature.to_uppercase();
+        assert!(bad_anchor.validate().is_err());
+        let mut bad_anchor = anchor.clone();
+        bad_anchor.body.revision = 2;
+        assert!(bad_anchor.verify_host_signature(&d(HOST)).is_err());
+
+        let mut value = serde_json::to_value(&anchor).unwrap();
+        value["extra"] = json!(true);
+        assert!(serde_json::from_value::<ProfileHostBackupHeadAnchor>(value).is_err());
+        let mut value = serde_json::to_value(&body).unwrap();
+        value["extra"] = json!(true);
+        assert!(serde_json::from_value::<ProfileHostBackupHeadAnchorBody>(value).is_err());
+
+        let mut same_head_state = state.clone();
+        same_head_state.active_backup_set_id = Some(body.backup_set_id.clone());
+        same_head_state.backup_head = Some(crate::person_control::BackupHead {
+            revision: body.revision,
+            digest: body.digest.clone(),
+            anchored_at: 999,
+        });
+        same_head_state.validate().unwrap();
+        anchor
+            .validate_at_for_state(5000, &same_head_state)
+            .unwrap();
+        assert!(anchor.validate_at_for_state(5000, &state).is_err());
+        let mut changed = anchor.clone();
+        changed.body.revision = 2;
+        assert!(
+            changed
+                .validate_at_for_state(5000, &same_head_state)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn lifecycle_only_bundle_accepts_revoked_and_expired_hia() {
+        let bundle = currentness_bundle_fixture();
+        let trusted = trusted_chain();
+        bundle.validate().unwrap();
+        for state in [HiaState::Revoked, HiaState::Expired] {
+            let mut lifecycle_bundle = bundle.clone();
+            lifecycle_bundle.host_lifecycle.hia_state = Some(state);
+            assert!(lifecycle_bundle.validate().is_err());
+            lifecycle_bundle.validate_lifecycle().unwrap();
+            lifecycle_bundle
+                .verify_lifecycle_embedded_signatures(&trusted)
+                .unwrap();
+            let proof_nonce = nonce(0x72);
+            let proof = sign_chain_proof(
+                serde_json::to_value(&lifecycle_bundle).unwrap(),
+                PERSON_HOST_CURRENTNESS_PROOF_DOMAIN,
+                &proof_nonce,
+                1000,
+            );
+            assert!(
+                HostCurrentnessBundle::verify_proof(&proof, &trusted, &proof_nonce, 1000).is_err()
+            );
+            let got =
+                HostCurrentnessBundle::verify_lifecycle_proof(&proof, &trusted, &proof_nonce, 1000)
+                    .unwrap();
+            assert_eq!(got, lifecycle_bundle);
+            assert!(
+                HostCurrentnessBundle::verify_lifecycle_proof(&proof, &trusted, &nonce(0x73), 1000)
+                    .is_err()
+            );
+        }
+        let mut retired = bundle;
+        retired.host_lifecycle.hia_state = Some(HiaState::Retired);
+        assert!(retired.validate_lifecycle().is_err());
+    }
+
+    #[test]
+    fn trusted_roots_required_for_embedded_bootstrap_binding() {
+        let trusted = trusted_chain();
+        let f = enrollment_fixture();
+        let fake_binding = f
+            .reservation
+            .build_bootstrap_binding(200, &s(OTHER))
+            .unwrap();
+        let fake_acceptance = HostBootstrapAcceptance::for_binding(
+            &fake_binding,
+            PERSON_ID.to_string(),
+            d(A0),
+            d(R0),
+            210,
+            &s(HOST),
+        )
+        .unwrap();
+        let fake_hia =
+            HostIdentityAnchorV3::for_acceptance(&fake_acceptance, &fake_binding, &s(HOST))
+                .unwrap();
+        let mut fake_activation = activation_fixture(&f);
+        fake_activation.host_identity_anchor = fake_hia;
+        fake_activation.host_bootstrap_acceptance = fake_acceptance;
+        fake_activation.provider_signature.clear();
+        let fake_activation = fake_activation.sign(&s(PROVIDER)).unwrap();
+        let provider_key = public_key_from_seed(&s(PROVIDER));
+        fake_activation.verify_host_signatures().unwrap();
+        fake_activation
+            .verify_provider_signature(&provider_key)
+            .unwrap();
+        assert!(
+            fake_activation
+                .verify_bootstrap_binding_signature(&trusted)
+                .is_err()
+        );
+        assert!(
+            fake_activation
+                .verify_with_trusted_roots(&provider_key, &trusted)
+                .is_err()
+        );
+        activation_fixture(&f)
+            .verify_with_trusted_roots(&provider_key, &trusted)
+            .unwrap();
+
+        let m = migration_fixture();
+        let fake_binding = m
+            .reservation
+            .build_bootstrap_binding(500, &s(OTHER))
+            .unwrap();
+        let fake_acceptance = HostBootstrapAcceptance::for_binding(
+            &fake_binding,
+            PERSON_ID.to_string(),
+            d(A1),
+            d(R1),
+            510,
+            &s(HOST),
+        )
+        .unwrap();
+        let fake_hia =
+            HostIdentityAnchorV3::for_acceptance(&fake_acceptance, &fake_binding, &s(HOST))
+                .unwrap();
+        let mut fake_body = m.transition.body.clone();
+        fake_body.host_identity_anchor_hash = fake_hia.host_identity_anchor_hash().unwrap();
+        fake_body.host_bootstrap_acceptance_hash =
+            fake_acceptance.host_bootstrap_acceptance_hash().unwrap();
+        let fake_transition = RecoveryTransitionV2::sign(
+            fake_body,
+            fake_hia,
+            fake_acceptance,
+            &s(SOURCE_R0),
+            &s(HOST),
+            &s(A1),
+            &s(R1),
+        )
+        .unwrap();
+        fake_transition.verify_signatures(&d(SOURCE_R0)).unwrap();
+        fake_transition.verify_for_state(&m.source_pcs).unwrap();
+        assert!(
+            fake_transition
+                .verify_with_trusted_roots(&d(SOURCE_R0), &trusted)
+                .is_err()
+        );
+        assert!(
+            fake_transition
+                .verify_for_state_with_trusted_roots(&m.source_pcs, &trusted)
+                .is_err()
+        );
+        m.transition
+            .verify_with_trusted_roots(&d(SOURCE_R0), &trusted)
+            .unwrap();
+        m.transition
+            .verify_for_state_with_trusted_roots(&m.source_pcs, &trusted)
+            .unwrap();
+    }
+
+    #[test]
+    fn person_tombstone_and_cancel_receipt_payload() {
+        let f = enrollment_fixture();
+        let cancel = HostReservationCancel {
+            profile: HOST_RESERVATION_CANCEL_PROFILE.to_string(),
+            reservation_id: f.binding.reservation_id.clone(),
+            reserved_hia_id: f.binding.reserved_hia_id.clone(),
+            reservation_kind: ReservationKind::Enrollment,
+            host_id: f.body.host_id.clone(),
+            host_key_binding_hash: f.body.host_key_binding_hash.clone(),
+            person_id: f.body.person_id.clone(),
+            previous_epoch: None,
+            previous_state_digest: None,
+            nonce: nonce(0x55),
+            issued_at: 1000,
+            signature: String::new(),
+        }
+        .sign(&s(R0))
+        .unwrap();
+        let mut claim = reserved_claim(&f);
+        claim.state = HostClaimState::Retired;
+        claim.retired_at = Some(1100);
+        claim.retirement_reason = Some(HostRetirementReason::ProfileAbandoned);
+        claim.retirement_id = Some(digest(0x51));
+        claim.validate().unwrap();
+        let tombstone = PersonTombstone {
+            person_id: PERSON_ID.to_string(),
+            cause: PersonTombstoneCause::EnrollmentCancelled,
+            tombstoned_at: 1100,
+            trigger_nonce: cancel.nonce.clone(),
+            trigger_digest: cancel.cancel_reservation_digest().unwrap(),
+            retired_host_ids: vec![cancel.host_id.clone()],
+            previous_epoch: None,
+            previous_state_digest: None,
+            person_deletion_receipt: None,
+            person_deletion_digest: None,
+        };
+        tombstone.validate().unwrap();
+        tombstone.validate_against_cancel(&cancel).unwrap();
+        let payload = HostReservationCancelReceiptPayload {
+            cancel_reservation: cancel.clone(),
+            host_claim: claim.clone(),
+            person_tombstone: Some(tombstone.clone()),
+        };
+        payload.validate().unwrap();
+        let trusted = trusted_chain();
+        let proof = sign_chain_proof(
+            serde_json::to_value(&payload).unwrap(),
+            HOST_RESERVATION_CANCEL_RECEIPT_PROOF_DOMAIN,
+            &cancel.nonce,
+            2000,
+        );
+        HostReservationCancelReceiptPayload::verify_proof(&proof, &trusted, &cancel.nonce).unwrap();
+        HostReservationCancelReceiptPayload::verify_proof_with_current_recovery_authority(
+            &proof,
+            &trusted,
+            &cancel.nonce,
+            &d(R0),
+        )
+        .unwrap();
+        assert!(
+            HostReservationCancelReceiptPayload::verify_proof_with_current_recovery_authority(
+                &proof,
+                &trusted,
+                &cancel.nonce,
+                &d(OTHER),
+            )
+            .is_err()
+        );
+        assert!(
+            HostReservationCancelReceiptPayload::verify_proof(&proof, &trusted, &nonce(0x56),)
+                .is_err()
+        );
+        let other_nonce = nonce(0x56);
+        let other_proof = sign_chain_proof(
+            serde_json::to_value(&payload).unwrap(),
+            HOST_RESERVATION_CANCEL_RECEIPT_PROOF_DOMAIN,
+            &other_nonce,
+            2000,
+        );
+        assert!(HostReservationCancelReceiptPayload::verify_proof(
+            &other_proof,
+            &trusted,
+            &other_nonce,
+        )
+        .is_err());
+
+        let mut missing_tombstone = payload.clone();
+        missing_tombstone.person_tombstone = None;
+        assert!(missing_tombstone.validate().is_err());
+        let mut wrong_cause = payload.clone();
+        wrong_cause.person_tombstone.as_mut().unwrap().cause = PersonTombstoneCause::PersonDeleted;
+        assert!(wrong_cause.validate().is_err());
+        let mut wrong_digest = payload.clone();
+        wrong_digest
+            .person_tombstone
+            .as_mut()
+            .unwrap()
+            .trigger_digest = digest(0x99);
+        assert!(wrong_digest.validate().is_err());
+        let mut extras = payload.clone();
+        extras.person_tombstone.as_mut().unwrap().previous_epoch = Some(1);
+        assert!(extras.validate().is_err());
+        let mut wrong_reason = payload.clone();
+        wrong_reason.host_claim.retirement_reason = Some(HostRetirementReason::Migration);
+        wrong_reason.host_claim.activated_at = Some(300);
+        assert!(wrong_reason.validate().is_err());
+
+        let bad_cancel = HostReservationCancel {
+            signature: String::new(),
+            ..cancel.clone()
+        }
+        .sign(&s(OTHER))
+        .unwrap();
+        let bad_tombstone = PersonTombstone {
+            trigger_digest: bad_cancel.cancel_reservation_digest().unwrap(),
+            ..tombstone.clone()
+        };
+        let bad_payload = HostReservationCancelReceiptPayload {
+            cancel_reservation: bad_cancel.clone(),
+            host_claim: claim.clone(),
+            person_tombstone: Some(bad_tombstone),
+        };
+        bad_payload.validate().unwrap();
+        let bad_proof = sign_chain_proof(
+            serde_json::to_value(&bad_payload).unwrap(),
+            HOST_RESERVATION_CANCEL_RECEIPT_PROOF_DOMAIN,
+            &bad_cancel.nonce,
+            2000,
+        );
+        assert!(
+            HostReservationCancelReceiptPayload::verify_proof(
+                &bad_proof,
+                &trusted,
+                &bad_cancel.nonce,
+            )
+            .is_err()
+        );
+
+        let m = migration_fixture();
+        let migration_claim = HostClaim {
+            profile: HOST_LIFECYCLE_STATUS_PROFILE.to_string(),
+            host_id: d(HOST),
+            host_key_binding_hash: m.target_host_binding.binding_hash(),
+            person_id: PERSON_ID.to_string(),
+            reservation_kind: ReservationKind::Migration,
+            provider_id: None,
+            provider_authorization_digest: None,
+            person_authority: d(A1),
+            recovery_authority: d(R1),
+            hia_id: m.binding.reserved_hia_id.clone(),
+            reservation_id: m.binding.reservation_id.clone(),
+            state: HostClaimState::Retired,
+            reserved_at: m.binding.issued_at,
+            activated_at: None,
+            retired_at: Some(1300),
+            retirement_reason: Some(HostRetirementReason::CancelledReservation),
+            retirement_id: Some(digest(0x52)),
+        };
+        migration_claim.validate().unwrap();
+        let migration_cancel = HostReservationCancel {
+            profile: HOST_RESERVATION_CANCEL_PROFILE.to_string(),
+            reservation_id: m.binding.reservation_id.clone(),
+            reserved_hia_id: m.binding.reserved_hia_id.clone(),
+            reservation_kind: ReservationKind::Migration,
+            host_id: d(HOST),
+            host_key_binding_hash: m.target_host_binding.binding_hash(),
+            person_id: PERSON_ID.to_string(),
+            previous_epoch: Some(m.source_pcs.epoch),
+            previous_state_digest: Some(m.source_pcs.state_digest.clone()),
+            nonce: nonce(0x56),
+            issued_at: 1000,
+            signature: String::new(),
+        }
+        .sign(&s(SOURCE_R0))
+        .unwrap();
+        let migration_payload = HostReservationCancelReceiptPayload {
+            cancel_reservation: migration_cancel.clone(),
+            host_claim: migration_claim,
+            person_tombstone: None,
+        };
+        migration_payload.validate().unwrap();
+        let migration_proof = sign_chain_proof(
+            serde_json::to_value(&migration_payload).unwrap(),
+            HOST_RESERVATION_CANCEL_RECEIPT_PROOF_DOMAIN,
+            &migration_cancel.nonce,
+            2000,
+        );
+        HostReservationCancelReceiptPayload::verify_proof(
+            &migration_proof,
+            &trusted,
+            &migration_cancel.nonce,
+        )
+        .unwrap();
+        HostReservationCancelReceiptPayload::verify_proof_with_current_recovery_authority(
+            &migration_proof,
+            &trusted,
+            &migration_cancel.nonce,
+            &d(SOURCE_R0),
+        )
+        .unwrap();
+        assert!(
+            HostReservationCancelReceiptPayload::verify_proof_with_current_recovery_authority(
+                &migration_proof,
+                &trusted,
+                &migration_cancel.nonce,
+                &d(A1),
+            )
+            .is_err()
+        );
+        let mut migration_with_tombstone = migration_payload;
+        migration_with_tombstone.person_tombstone = Some(tombstone);
+        assert!(migration_with_tombstone.validate().is_err());
+    }
+
+    #[test]
+    fn deletion_result_attestation_completeness_and_nonce() {
+        let deletion = deletion_fixture();
+        let payload = HostDeletionResultPayload {
+            person_deletion: deletion.deletion.clone(),
+            person_deletion_receipt: deletion.receipt.clone(),
+            retired_host_claims: vec![deletion.claim.clone()],
+            host_retirement_attestations: vec![deletion.attestation.clone()],
+        };
+        payload.validate().unwrap();
+        let deletion_nonce = deletion.deletion.body.nonce.clone();
+        let trusted = trusted_chain();
+        let proof = sign_chain_proof(
+            serde_json::to_value(&payload).unwrap(),
+            PERSON_DELETION_RESULT_PROOF_DOMAIN,
+            &deletion_nonce,
+            2000,
+        );
+        HostDeletionResultPayload::verify_proof(&proof, &trusted, &deletion_nonce).unwrap();
+        HostDeletionResultPayload::verify_proof_with_current_recovery_authority(
+            &proof,
+            &trusted,
+            &deletion_nonce,
+            &d(R0),
+        )
+        .unwrap();
+        assert!(
+            HostDeletionResultPayload::verify_proof_with_current_recovery_authority(
+                &proof,
+                &trusted,
+                &deletion_nonce,
+                &d(OTHER),
+            )
+            .is_err()
+        );
+        let other_nonce = "cd".repeat(16);
+        let other_proof = sign_chain_proof(
+            serde_json::to_value(&payload).unwrap(),
+            PERSON_DELETION_RESULT_PROOF_DOMAIN,
+            &other_nonce,
+            2000,
+        );
+        assert!(
+            HostDeletionResultPayload::verify_proof(&other_proof, &trusted, &other_nonce).is_err()
+        );
+
+        let mut missing_attestation = payload.clone();
+        missing_attestation.host_retirement_attestations.clear();
+        assert!(missing_attestation.validate().is_err());
+
+        let f = enrollment_fixture();
+        let mut spurious_claim = reserved_claim(&f);
+        spurious_claim.host_id = d(OTHER);
+        spurious_claim.host_key_binding_hash = digest(0x77);
+        spurious_claim.hia_id = format!("0x{}", "cd".repeat(32));
+        spurious_claim.reservation_id = format!("reservation:{}", "ce".repeat(32));
+        spurious_claim.state = HostClaimState::Retired;
+        spurious_claim.retired_at = Some(1300);
+        spurious_claim.retirement_reason = Some(HostRetirementReason::PersonDeletion);
+        spurious_claim.retirement_id = Some(digest(0x46));
+        spurious_claim.validate().unwrap();
+        let spurious_attestation = HostRetirementAttestation {
+            profile: HOST_RETIREMENT_ATTESTATION_PROFILE.to_string(),
+            host_id: spurious_claim.host_id.clone(),
+            host_key_binding_hash: spurious_claim.host_key_binding_hash.clone(),
+            hia_id: spurious_claim.hia_id.clone(),
+            retired_at: 1300,
+            retirement_id: digest(0x46),
+            state_version: 7,
+            audit_id: 8,
+            signer: String::new(),
+            signature: String::new(),
+        }
+        .sign(&s(CHAIN))
+        .unwrap();
+        let mut spurious = payload.clone();
+        spurious.retired_host_claims.push(spurious_claim);
+        spurious
+            .host_retirement_attestations
+            .push(spurious_attestation);
+        assert!(spurious.validate().is_err());
+
+        let mut wrong_reason = payload.clone();
+        wrong_reason.retired_host_claims[0].retirement_reason =
+            Some(HostRetirementReason::Migration);
+        assert!(wrong_reason.validate().is_err());
+        let mut wrong_retired_at = payload.clone();
+        wrong_retired_at.retired_host_claims[0].retired_at = Some(1201);
+        assert!(wrong_retired_at.validate().is_err());
+
+        let mut bad_host_sig = payload.clone();
+        bad_host_sig.person_deletion.host_key_signature = "00".repeat(64);
+        bad_host_sig.validate().unwrap();
+        let bad_host_proof = sign_chain_proof(
+            serde_json::to_value(&bad_host_sig).unwrap(),
+            PERSON_DELETION_RESULT_PROOF_DOMAIN,
+            &deletion_nonce,
+            2000,
+        );
+        assert!(
+            HostDeletionResultPayload::verify_proof(&bad_host_proof, &trusted, &deletion_nonce)
+                .is_err()
+        );
+
+        let tombstone = PersonTombstone {
+            person_id: PERSON_ID.to_string(),
+            cause: PersonTombstoneCause::PersonDeleted,
+            tombstoned_at: 1200,
+            trigger_nonce: "ab".repeat(16),
+            trigger_digest: deletion.receipt.deletion_digest.clone(),
+            retired_host_ids: vec![deletion.receipt.host_id.clone()],
+            previous_epoch: Some(deletion.pcs.epoch),
+            previous_state_digest: Some(deletion.pcs.state_digest.clone()),
+            person_deletion_receipt: Some(deletion.receipt.clone()),
+            person_deletion_digest: Some(deletion.receipt.deletion_digest.clone()),
+        };
+        tombstone.validate().unwrap();
+        let mut bad = tombstone.clone();
+        bad.previous_epoch = None;
+        assert!(bad.validate().is_err());
+        let mut bad = tombstone.clone();
+        bad.trigger_nonce = nonce(0x11);
+        assert!(bad.validate().is_err());
+        let mut bad = tombstone.clone();
+        bad.trigger_digest = digest(0x99);
+        assert!(bad.validate().is_err());
+        let mut bad = tombstone.clone();
+        bad.person_deletion_receipt = None;
+        assert!(bad.validate().is_err());
+        let mut bad = tombstone;
+        bad.retired_host_ids = vec![d(HOST), d(HOST)];
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn migration_reservation_receipt_nonce_and_current_r0_helper() {
+        let m = migration_fixture();
+        let reserved_claim = HostClaim {
+            profile: HOST_LIFECYCLE_STATUS_PROFILE.to_string(),
+            host_id: d(HOST),
+            host_key_binding_hash: m.target_host_binding.binding_hash(),
+            person_id: PERSON_ID.to_string(),
+            reservation_kind: ReservationKind::Migration,
+            provider_id: None,
+            provider_authorization_digest: None,
+            person_authority: d(A1),
+            recovery_authority: d(R1),
+            hia_id: m.binding.reserved_hia_id.clone(),
+            reservation_id: m.binding.reservation_id.clone(),
+            state: HostClaimState::Reserved,
+            reserved_at: m.binding.issued_at,
+            activated_at: None,
+            retired_at: None,
+            retirement_reason: None,
+            retirement_id: None,
+        };
+        reserved_claim.validate().unwrap();
+        let payload = HostReservationReceiptPayload {
+            host_reservation: m.reservation.clone(),
+            host_bootstrap_binding: m.binding.clone(),
+            host_claim: reserved_claim.clone(),
+        };
+        payload.validate().unwrap();
+        let trusted = trusted_chain();
+        let reservation_nonce = m.reservation.body.reservation_nonce.clone();
+        let proof = sign_chain_proof(
+            serde_json::to_value(&payload).unwrap(),
+            HOST_RESERVATION_RECEIPT_PROOF_DOMAIN,
+            &reservation_nonce,
+            2000,
+        );
+        HostReservationReceiptPayload::verify_proof(&proof, &trusted, &reservation_nonce).unwrap();
+        HostReservationReceiptPayload::verify_proof_with_current_recovery_authority(
+            &proof,
+            &trusted,
+            &reservation_nonce,
+            &d(SOURCE_R0),
+        )
+        .unwrap();
+        assert!(
+            HostReservationReceiptPayload::verify_proof_with_current_recovery_authority(
+                &proof,
+                &trusted,
+                &reservation_nonce,
+                &d(OTHER),
+            )
+            .is_err()
+        );
+        let other_nonce = nonce(0x23);
+        let other_proof = sign_chain_proof(
+            serde_json::to_value(&payload).unwrap(),
+            HOST_RESERVATION_RECEIPT_PROOF_DOMAIN,
+            &other_nonce,
+            2000,
+        );
+        assert!(
+            HostReservationReceiptPayload::verify_proof(&other_proof, &trusted, &other_nonce)
+                .is_err()
+        );
+
+        let mut no_current_r0 = m.reservation.clone();
+        no_current_r0.current_recovery_authority_signature = Some("00".repeat(64));
+        no_current_r0.validate().unwrap();
+        let binding = no_current_r0
+            .build_bootstrap_binding(m.binding.issued_at, &s(CHAIN))
+            .unwrap();
+        let no_current_payload = HostReservationReceiptPayload {
+            host_reservation: no_current_r0,
+            host_bootstrap_binding: binding,
+            host_claim: reserved_claim.clone(),
+        };
+        no_current_payload.validate().unwrap();
+        let no_current_proof = sign_chain_proof(
+            serde_json::to_value(&no_current_payload).unwrap(),
+            HOST_RESERVATION_RECEIPT_PROOF_DOMAIN,
+            &reservation_nonce,
+            2000,
+        );
+        HostReservationReceiptPayload::verify_proof(
+            &no_current_proof,
+            &trusted,
+            &reservation_nonce,
+        )
+        .unwrap();
+        assert!(
+            HostReservationReceiptPayload::verify_proof_with_current_recovery_authority(
+                &no_current_proof,
+                &trusted,
+                &reservation_nonce,
+                &d(SOURCE_R0),
+            )
+            .is_err()
+        );
+
+        let mut bad_a1 = m.reservation.clone();
+        bad_a1.person_authority_signature = "00".repeat(64);
+        bad_a1.validate().unwrap();
+        let binding = bad_a1
+            .build_bootstrap_binding(m.binding.issued_at, &s(CHAIN))
+            .unwrap();
+        let bad_a1_payload = HostReservationReceiptPayload {
+            host_reservation: bad_a1,
+            host_bootstrap_binding: binding,
+            host_claim: reserved_claim,
+        };
+        bad_a1_payload.validate().unwrap();
+        let bad_a1_proof = sign_chain_proof(
+            serde_json::to_value(&bad_a1_payload).unwrap(),
+            HOST_RESERVATION_RECEIPT_PROOF_DOMAIN,
+            &reservation_nonce,
+            2000,
+        );
+        assert!(
+            HostReservationReceiptPayload::verify_proof(
+                &bad_a1_proof,
+                &trusted,
+                &reservation_nonce,
+            )
+            .is_err()
+        );
     }
 }
