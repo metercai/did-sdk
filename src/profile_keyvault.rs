@@ -6,7 +6,8 @@
 //! fence. The vault itself is not a general-purpose key store: it only produces narrow
 //! capability views:
 //!
-//! * [`HostKeyVault`] for `host-root/seed`, HostKey derivation/signing and Host address keys.
+//! * [`HostKeyVault`] for the bound HostKey signing capability and Host address keys. Fresh
+//!   `host-root/seed` initialization is confined to the separate [`ProfileBootstrapCapability`].
 //! * [`PersonKeyVault`] / [`PersonSigner`] for Person authority A keys, recovery authority R
 //!   seeds and collection K_unlock access through closed signing actions.
 //! * [`ProfileAdminOnly`] for exact-profile enumeration, allowlisted identity-backup seed export,
@@ -24,15 +25,30 @@
 //! under the domain-specific wrapping keys. The [`ProfileVaultPlatform`] trait is the production
 //! boundary: an Android Keystore/StrongBox adapter must be supplied explicitly. There is no
 //! fallback to `FileKeystore` or `MemoryKeystore`. The in-memory test adapter is compiled only for
-//! unit tests or the opt-in `test-profile-keyvault` feature.
+//! unit tests or the opt-in debug-only `test-profile-keyvault` feature; release builds with that
+//! feature fail compilation.
 //!
-//! The App remains responsible for the PersonSigner action/UI/currentness layer. In particular,
-//! this module validates the closed action/role/domain mapping and canonical signing input, but a
-//! production Person Signer must still verify fresh PCS/Host/Provider/Service/backup state, show
-//! the exact object, obtain per-object user confirmation, enforce the one-use confirmation/replay
-//! policy and apply the currentness rules from `02`–`04`. Likewise, the App root must verify the
-//! old PCS/target RestoreJob state before constructing [`RecoveryImportContext`] and must hold the
-//! root lock for its lifetime.
+//! The App remains responsible for the PersonSigner action/UI/currentness layer. The signer now
+//! accepts only exact owner-defined Rust types through closed request enums; it returns
+//! [`PersonSignature`] metadata including the action, role, authority DID, canonical object
+//! digest and an App-supplied [`ConfirmationReference`]. The App must still verify fresh
+//! PCS/Host/Provider/Service/backup state, render the exact object, obtain per-object user
+//! confirmation and enforce the one-use confirmation/replay policy. Likewise, the App root must
+//! verify the old PCS/target RestoreJob state before constructing [`RecoveryImportContext`] and
+//! must hold the root lock for its lifetime.
+//!
+//! A runtime [`ProfileKeyVault`] is bound at open to a validated [`ProfileVaultBinding`]
+//! (PersonID, verified HostKeyBinding, and Host root hash). Fresh HostSeed creation is not
+//! available from that runtime view; setup uses the separate [`ProfileBootstrapCapability`].
+//!
+//! The legacy global `KeyVault`, `BackupKeyVault` and Host runtime APIs remain public for
+//! compatibility. They are an App integration gate: Profile production call sites must not wire
+//! those legacy all-export/global paths into the new model.
+
+#[cfg(all(feature = "test-profile-keyvault", not(debug_assertions)))]
+compile_error!(
+    "the test-profile-keyvault feature is test-only and must not be enabled in release/production builds"
+);
 
 use std::collections::BTreeSet;
 #[cfg(any(test, feature = "test-profile-keyvault"))]
@@ -45,35 +61,31 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value;
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::backup_authorization::{
+    BackupAuthorization, BackupAuthorizationOperation, BackupPayloadClass,
+};
 use crate::backup_v2::RecoveryAuthoritySeed;
 use crate::crypto::{ed25519, encode_did_key};
 use crate::host::{
-    HostBindingClaims, HostBindingState, HostKeySeed, derive_host_key_seed, generate_host_seed,
-    host_id_from_key_seed, validate_host_id_shape,
+    HostBindingClaims, HostBindingState, HostKeyBinding, HostKeySeed, derive_host_key_seed,
+    generate_host_seed, host_id_from_key_seed, validate_host_id_shape,
 };
 use crate::host_lifecycle::{
-    HOST_RESERVATION_CANCEL_SIGNING_DOMAIN, HOST_RESERVATION_CURRENT_RECOVERY_AUTHORITY_DOMAIN,
-    HOST_RESERVATION_PERSON_AUTHORITY_DOMAIN, HOST_RESERVATION_RECOVERY_AUTHORITY_DOMAIN,
-    RECOVERY_TRANSITION_V2_OLD_RECOVERY_AUTHORITY_DOMAIN,
-    RECOVERY_TRANSITION_V2_PERSON_AUTHORITY_DOMAIN,
-    RECOVERY_TRANSITION_V2_RECOVERY_AUTHORITY_DOMAIN,
+    HostReservationBody, HostReservationCancel, RecoveryTransitionV2Body, ReservationKind,
 };
-use crate::keyvault_core::sd::canonical_json;
+use crate::keyvault_core::crypto::blake2::blake2b256;
 use crate::keyvault_core::{DerivedSecret, KeyAlgorithm, KeyVaultError, PublicKey, Signature};
 #[cfg(any(test, feature = "test-profile-keyvault"))]
 use crate::keyvault_core::{KeyId, KeyNamespace, KeyVault, MemoryKeystore};
 use crate::person::PersonId;
-use crate::person_control::PERSON_DELETION_RECOVERY_AUTHORITY_DOMAIN;
+use crate::person_control::{PersonControlState, PersonDeletion};
 use crate::recovery_factor::KUnlock;
 use crate::service_v2::{
-    PROVIDER_CREDENTIAL_ACCEPTANCE_SIGNING_DOMAIN,
-    PROVIDER_RESERVATION_AUTHORIZATION_PERSON_AUTHORITY_DOMAIN,
-    PROVIDER_RESERVATION_AUTHORIZATION_RECOVERY_AUTHORITY_DOMAIN,
-    SERVICE_CONFIRMATION_PERSON_CONSENT_SIGNING_DOMAIN,
+    ProviderCredentialAcceptance, ProviderReservationAuthorizationRequestBody,
+    ServiceConfirmationPersonConsentProof,
 };
 
 /// Errors returned by the Profile-scoped KeyVault capabilities.
@@ -122,6 +134,26 @@ pub enum ProfileVaultError {
     /// An operation was not valid for the requested key class/domain.
     #[error("invalid Profile key operation: {0}")]
     InvalidKeyOperation(String),
+    /// The App-supplied runtime binding (PersonID/HostKeyBinding/root hash) was invalid.
+    #[error("invalid Profile vault binding: {0}")]
+    InvalidVaultBinding(String),
+    /// A PersonSigner object named a different Person than the bound vault.
+    #[error("Person mismatch: expected {expected}, got {actual}")]
+    PersonMismatch {
+        /// PersonID bound to the vault/signer.
+        expected: String,
+        /// PersonID present in the typed protocol object.
+        actual: String,
+    },
+    /// An App-supplied confirmation reference was malformed.
+    #[error("invalid confirmation reference: {0}")]
+    InvalidConfirmation(String),
+    /// An App-supplied verified time token was malformed.
+    #[error("invalid verified time: {0}")]
+    InvalidVerifiedTime(String),
+    /// The platform's profile cleanup inventory was malformed.
+    #[error("invalid platform Profile inventory: {0}")]
+    InvalidPlatformInventory(String),
     /// A PersonSigner action/role pair was not in the closed table.
     #[error("invalid Person signing request: {0}")]
     InvalidSigningRequest(String),
@@ -134,9 +166,6 @@ pub enum ProfileVaultError {
     /// The platform returned a key type/signature that did not match the fixed role.
     #[error("invalid platform key material: {0}")]
     InvalidPlatformKey(String),
-    /// The platform could not provide a required protected capability.
-    #[error("platform capability unavailable: {0}")]
-    CapabilityUnavailable(String),
     /// Entropy was unavailable while generating a recovery seed.
     #[error("entropy unavailable: {0}")]
     EntropyUnavailable(String),
@@ -353,6 +382,30 @@ fn check_guard(inner: &ProfileGuardInner, bound: &ProfileRef) -> Result<(), Prof
             requested: bound.generation.get(),
         });
     }
+    Ok(())
+}
+
+fn close_guard_if_current(
+    inner: &ProfileGuardInner,
+    bound: &ProfileRef,
+) -> Result<(), ProfileVaultError> {
+    let mut state = write_guard_state(inner);
+    if !state.open {
+        return Err(ProfileVaultError::Closed);
+    }
+    if state.current_ref.profile_id != bound.profile_id {
+        return Err(ProfileVaultError::ProfileMismatch {
+            expected: state.current_ref.profile_id.to_string(),
+            actual: bound.profile_id.to_string(),
+        });
+    }
+    if state.current_ref.generation != bound.generation {
+        return Err(ProfileVaultError::StaleGeneration {
+            current: state.current_ref.generation.get(),
+            requested: bound.generation.get(),
+        });
+    }
+    state.open = false;
     Ok(())
 }
 
@@ -818,6 +871,211 @@ impl ProfileVaultSecretRef {
     }
 }
 
+/// Profile-owned platform wrapping aliases that are not trust KeyIDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ProfileVaultWrapKind {
+    /// `aimail-profile-v1:<profile>:host-wrap`.
+    Host,
+    /// `aimail-profile-v1:<profile>:person-wrap`.
+    Person,
+    /// `aimail-profile-v1:<profile>:mail-credential-wrap`.
+    MailCredential,
+}
+
+impl ProfileVaultWrapKind {
+    /// The exact alias suffix after `aimail-profile-v1:<profile>:`.
+    #[must_use]
+    pub const fn suffix(self) -> &'static str {
+        match self {
+            Self::Host => "host-wrap",
+            Self::Person => "person-wrap",
+            Self::MailCredential => "mail-credential-wrap",
+        }
+    }
+}
+
+/// One exact-profile wrapping alias reported by the platform adapter.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ProfileVaultWrapAlias {
+    profile_id: ProfileId,
+    kind: ProfileVaultWrapKind,
+}
+
+impl ProfileVaultWrapAlias {
+    /// Constructs the exact wrapping alias reference for one Profile.
+    #[must_use]
+    pub fn new(profile_id: ProfileId, kind: ProfileVaultWrapKind) -> Self {
+        Self { profile_id, kind }
+    }
+
+    /// Borrows the owning ProfileID.
+    #[must_use]
+    pub fn profile_id(&self) -> &ProfileId {
+        &self.profile_id
+    }
+
+    /// The wrapping-key purpose.
+    #[must_use]
+    pub fn kind(&self) -> ProfileVaultWrapKind {
+        self.kind
+    }
+
+    /// The exact physical alias.
+    #[must_use]
+    pub fn as_str(&self) -> String {
+        format!(
+            "aimail-profile-v1:{}:{}",
+            self.profile_id,
+            self.kind.suffix()
+        )
+    }
+}
+
+/// An exact-profile-prefixed platform alias that is not one of the known trust or wrap aliases.
+///
+/// The adapter must include these in its cleanup inventory so an unknown profile-owned entry
+/// cannot survive silently.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ProfileVaultUnclassifiedAlias {
+    profile_id: ProfileId,
+    alias: String,
+}
+
+impl ProfileVaultUnclassifiedAlias {
+    /// Validates that the raw alias belongs to the exact Profile prefix.
+    pub fn new(profile_id: ProfileId, alias: impl Into<String>) -> Result<Self, ProfileVaultError> {
+        let alias = alias.into();
+        let prefix = format!("aimail-profile-v1:{profile_id}:");
+        if !alias.starts_with(&prefix) || alias.len() == prefix.len() {
+            return Err(ProfileVaultError::InvalidAlias(
+                "unclassified alias must have the exact Profile prefix and a non-empty suffix"
+                    .into(),
+            ));
+        }
+        Ok(Self { profile_id, alias })
+    }
+
+    /// Borrows the owning ProfileID.
+    #[must_use]
+    pub fn profile_id(&self) -> &ProfileId {
+        &self.profile_id
+    }
+
+    /// Borrows the exact raw alias.
+    #[must_use]
+    pub fn alias(&self) -> &str {
+        &self.alias
+    }
+}
+
+/// Kind of profile-owned artifact reported by the platform cleanup inventory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ProfileVaultArtifactKind {
+    /// An encrypted Host/Person secret sidecar file.
+    SecretSidecar,
+    /// A Profile-scoped mail/account credential artifact.
+    CredentialFile,
+    /// Another Profile-root file or directory.
+    ProfileFile,
+    /// A platform-defined profile-owned artifact.
+    Other,
+}
+
+/// One Profile-owned sidecar/file/directory artifact reported by the platform adapter.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ProfileVaultArtifact {
+    profile_id: ProfileId,
+    path: String,
+    kind: ProfileVaultArtifactKind,
+}
+
+impl ProfileVaultArtifact {
+    /// Constructs a profile artifact record. `path` is adapter-defined (normally relative to the
+    /// Profile root) and must be non-empty without NUL bytes.
+    pub fn new(
+        profile_id: ProfileId,
+        path: impl Into<String>,
+        kind: ProfileVaultArtifactKind,
+    ) -> Result<Self, ProfileVaultError> {
+        let path = path.into();
+        if path.is_empty() || path.contains('\0') {
+            return Err(ProfileVaultError::InvalidPlatformInventory(
+                "artifact path must be non-empty and contain no NUL".into(),
+            ));
+        }
+        Ok(Self {
+            profile_id,
+            path,
+            kind,
+        })
+    }
+
+    /// Borrows the owning ProfileID.
+    #[must_use]
+    pub fn profile_id(&self) -> &ProfileId {
+        &self.profile_id
+    }
+
+    /// Borrows the adapter-reported path/name.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The artifact kind.
+    #[must_use]
+    pub fn kind(&self) -> ProfileVaultArtifactKind {
+        self.kind
+    }
+}
+
+/// Complete exact-profile cleanup inventory reported by the platform adapter.
+///
+/// This must include every signing/agreement alias, every Host/Person/mail wrapping alias, every
+/// unknown exact-profile-prefixed alias, every opaque sidecar entry, and every Profile-owned
+/// sidecar/file/directory artifact. Entries for other Profiles are ignored by the capability
+/// layer but should not be returned by a conforming adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileVaultInventory {
+    /// Profile whose inventory was requested.
+    pub profile_id: ProfileId,
+    /// Profile trust signing/agreement aliases.
+    pub key_aliases: Vec<ProfileVaultKeyAlias>,
+    /// Profile wrapping-key aliases.
+    pub wrap_aliases: Vec<ProfileVaultWrapAlias>,
+    /// Exact-profile-prefixed aliases not otherwise classified.
+    pub unknown_aliases: Vec<ProfileVaultUnclassifiedAlias>,
+    /// Opaque secret sidecar entries.
+    pub secret_refs: Vec<ProfileVaultSecretRef>,
+    /// Profile-owned sidecar files, credential files, and other artifacts.
+    pub artifacts: Vec<ProfileVaultArtifact>,
+}
+
+impl ProfileVaultInventory {
+    /// An empty inventory for one Profile.
+    #[must_use]
+    pub fn empty(profile_id: ProfileId) -> Self {
+        Self {
+            profile_id,
+            key_aliases: Vec::new(),
+            wrap_aliases: Vec::new(),
+            unknown_aliases: Vec::new(),
+            secret_refs: Vec::new(),
+            artifacts: Vec::new(),
+        }
+    }
+
+    /// Whether this inventory reports no Profile-owned entries at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.key_aliases.is_empty()
+            && self.wrap_aliases.is_empty()
+            && self.unknown_aliases.is_empty()
+            && self.secret_refs.is_empty()
+            && self.artifacts.is_empty()
+    }
+}
+
 /// Explicit production platform boundary for Profile-scoped signing/agreement keys and sidecars.
 ///
 /// The App must supply a verified adapter (for example Android Keystore/StrongBox with the exact
@@ -833,9 +1091,11 @@ impl ProfileVaultSecretRef {
 /// * `list_key_aliases`/`list_secret_refs` only return entries for the exact requested ProfileID;
 ///   the capability layer filters them again.
 /// * `delete_key`/`delete_secret` are idempotent for a missing exact entry.
-/// * `destroy_profile` destroys every exact-profile signing/agreement alias (including the
-///   profile's Host, Person and mail wrapping aliases) and its sidecars/files. It must not touch
-///   any other Profile.
+/// * `profile_inventory` reports every exact-profile signing/agreement alias, every Host/Person/
+///   mail wrapping alias, every unknown exact-profile-prefixed alias, every opaque sidecar entry,
+///   and every Profile-owned sidecar/file/directory artifact.
+/// * `destroy_profile` destroys every entry reported by `profile_inventory` for that exact
+///   Profile, including unknown aliases and artifacts. It must not touch any other Profile.
 #[async_trait]
 pub trait ProfileVaultPlatform: Send + Sync {
     /// Generates a non-exportable platform key at the exact profile-scoped alias.
@@ -893,8 +1153,18 @@ pub trait ProfileVaultPlatform: Send + Sync {
         profile_id: &ProfileId,
     ) -> Result<Vec<ProfileVaultSecretRef>, KeyVaultError>;
 
-    /// Destroys all trust-vault aliases, wrapping/mail aliases and sidecars for the exact
-    /// ProfileID. Other Profiles must survive.
+    /// Reports the complete exact-profile cleanup inventory.
+    ///
+    /// The adapter must inspect its real alias namespace and its actual Profile-root sidecars/
+    /// files, not just the known trust KeyIDs. Other Profiles' entries must not be returned.
+    async fn profile_inventory(
+        &self,
+        profile_id: &ProfileId,
+    ) -> Result<ProfileVaultInventory, KeyVaultError>;
+
+    /// Destroys all trust-vault aliases, wrapping/mail aliases, unknown exact-prefix aliases and
+    /// all sidecars/files reported by [`Self::profile_inventory`] for the exact ProfileID. Other
+    /// Profiles must survive.
     async fn destroy_profile(&self, profile_id: &ProfileId) -> Result<(), KeyVaultError>;
 }
 
@@ -963,10 +1233,83 @@ fn validate_did_key_field(field: &str, value: &str) -> Result<(), ProfileVaultEr
         })
 }
 
+/// App-validated runtime binding for one Profile: PersonID, current HostKeyBinding and Host root
+/// hash.
+///
+/// The HostKeyBinding is verified structurally and by its self-signature when this value is
+/// constructed. The Host root hash is used when deriving the HostKey capability; that derivation
+/// checks the derived HostID against the binding, so a wrong root hash fails closed before any
+/// Host signature is released.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileVaultBinding {
+    person_id: PersonId,
+    host_key_binding: HostKeyBinding,
+    host_root_hash: [u8; 32],
+}
+
+impl ProfileVaultBinding {
+    /// Validates a runtime Profile vault binding.
+    pub fn new(
+        person_id: PersonId,
+        host_key_binding: HostKeyBinding,
+        host_root_hash: [u8; 32],
+    ) -> Result<Self, ProfileVaultError> {
+        person_pid32(&person_id)
+            .map_err(|error| ProfileVaultError::InvalidVaultBinding(error.to_string()))?;
+        host_key_binding.verify_self().map_err(|error| {
+            ProfileVaultError::InvalidVaultBinding(format!(
+                "HostKeyBinding self-signature/shape: {error}"
+            ))
+        })?;
+        if host_key_binding.valid_until.is_some() {
+            return Err(ProfileVaultError::InvalidVaultBinding(
+                "Profile HostKeyBinding must not carry valid_until".into(),
+            ));
+        }
+        Ok(Self {
+            person_id,
+            host_key_binding,
+            host_root_hash,
+        })
+    }
+
+    /// Borrows the bound PersonID.
+    #[must_use]
+    pub fn person_id(&self) -> &PersonId {
+        &self.person_id
+    }
+
+    /// Borrows the bound HostKeyBinding.
+    #[must_use]
+    pub fn host_key_binding(&self) -> &HostKeyBinding {
+        &self.host_key_binding
+    }
+
+    /// The bound Host root hash.
+    #[must_use]
+    pub fn host_root_hash(&self) -> [u8; 32] {
+        self.host_root_hash
+    }
+
+    /// The bound HostID.
+    #[must_use]
+    pub fn host_id(&self) -> &str {
+        &self.host_key_binding.host_id
+    }
+
+    /// The bound HostKeyBinding hash.
+    #[must_use]
+    pub fn host_key_binding_hash(&self) -> String {
+        self.host_key_binding.binding_hash()
+    }
+}
+
 struct ProfileVaultCore {
     platform: Arc<dyn ProfileVaultPlatform>,
     profile_ref: ProfileRef,
     guard: Arc<ProfileGuardInner>,
+    person_id: PersonId,
+    host_binding: Option<ProfileVaultBinding>,
 }
 
 impl fmt::Debug for ProfileVaultCore {
@@ -974,6 +1317,7 @@ impl fmt::Debug for ProfileVaultCore {
         formatter
             .debug_struct("ProfileVaultCore")
             .field("profile_ref", &self.profile_ref)
+            .field("person_id", &self.person_id)
             .finish_non_exhaustive()
     }
 }
@@ -981,6 +1325,14 @@ impl fmt::Debug for ProfileVaultCore {
 impl ProfileVaultCore {
     fn ensure_open(&self) -> Result<(), ProfileVaultError> {
         check_guard(&self.guard, &self.profile_ref)
+    }
+
+    fn host_binding(&self) -> Result<&ProfileVaultBinding, ProfileVaultError> {
+        self.host_binding.as_ref().ok_or_else(|| {
+            ProfileVaultError::InvalidVaultBinding(
+                "Host capability requires a runtime vault opened with a HostKeyBinding".into(),
+            )
+        })
     }
 
     fn key_alias(&self, key_id: &ProfileKeyId) -> Result<ProfileVaultKeyAlias, ProfileVaultError> {
@@ -992,6 +1344,16 @@ impl ProfileVaultCore {
         key_id: &ProfileKeyId,
     ) -> Result<ProfileVaultSecretRef, ProfileVaultError> {
         ProfileVaultSecretRef::new(self.profile_ref.profile_id(), key_id)
+    }
+
+    fn ensure_person(&self, person_id: &str) -> Result<(), ProfileVaultError> {
+        if person_id != self.person_id.as_str() {
+            return Err(ProfileVaultError::PersonMismatch {
+                expected: self.person_id.to_string(),
+                actual: person_id.to_string(),
+            });
+        }
+        Ok(())
     }
 
     fn ensure_signing(
@@ -1115,6 +1477,10 @@ fn seed_from_bytes(
     Ok(seed)
 }
 
+fn digest_signing_input(signing_input: &[u8]) -> String {
+    format!("blake2b:{}", hex::encode(blake2b256(signing_input)))
+}
+
 /// Profile-scoped trust KeyVault constructor and capability factory.
 ///
 /// The orchestrator keeps this object in the App root. Do not hand it wholesale to Host code,
@@ -1125,24 +1491,28 @@ pub struct ProfileKeyVault {
 }
 
 impl ProfileKeyVault {
-    /// Binds a new ProfileKeyVault to an already validated ProfileID/generation and the
-    /// App-root runtime guard. The platform adapter is used exactly as supplied.
+    /// Binds a new runtime ProfileKeyVault to a validated ProfileID/generation, the App-root
+    /// runtime guard, and an App-validated Person/Host binding.
     ///
-    /// A closed guard, a different ProfileID or a different generation is rejected. There is no
-    /// fallback to a file/memory store.
+    /// The runtime view cannot create a fresh HostSeed; setup uses the separate
+    /// [`ProfileBootstrapCapability`].
     pub fn open(
         platform: Arc<dyn ProfileVaultPlatform>,
         profile_id: ProfileId,
         generation: ProfileGeneration,
         guard: &ProfileRefGuard,
+        binding: ProfileVaultBinding,
     ) -> Result<Self, ProfileVaultError> {
         let requested = ProfileRef::new(profile_id, generation);
         check_guard(&guard.inner, &requested)?;
+        let person_id = binding.person_id().clone();
         Ok(Self {
             core: Arc::new(ProfileVaultCore {
                 platform,
                 profile_ref: requested,
                 guard: Arc::clone(&guard.inner),
+                person_id,
+                host_binding: Some(binding),
             }),
         })
     }
@@ -1156,12 +1526,13 @@ impl ProfileKeyVault {
     /// Creates a Host-domain recipient capability.
     pub fn host_key_vault(&self) -> Result<HostKeyVault, ProfileVaultError> {
         self.core.ensure_open()?;
+        self.core.host_binding()?;
         Ok(HostKeyVault {
             core: Arc::clone(&self.core),
         })
     }
 
-    /// Creates a Person-domain recipient capability.
+    /// Creates a Person-domain recipient capability bound to this Profile's PersonID.
     pub fn person_key_vault(&self) -> Result<PersonKeyVault, ProfileVaultError> {
         self.core.ensure_open()?;
         Ok(PersonKeyVault {
@@ -1183,19 +1554,121 @@ impl fmt::Debug for ProfileKeyVault {
         formatter
             .debug_struct("ProfileKeyVault")
             .field("profile_ref", &self.core.profile_ref)
+            .field("person_id", &self.core.person_id)
             .finish_non_exhaustive()
     }
 }
 
-/// Host-domain capability view.
+async fn derive_host_signing_capability(
+    core: &Arc<ProfileVaultCore>,
+    host_root_hash: &[u8; 32],
+    expected_host_id: Option<&str>,
+) -> Result<HostSigningCapability, ProfileVaultError> {
+    core.ensure_open()?;
+    let key_id = ProfileKeyId::host_root_seed();
+    let bytes = core.load_secret_bytes(&key_id, 32).await?;
+    let host_seed = seed_from_bytes(&bytes, "HostSeed")?;
+    let host_key_seed = derive_host_key_seed(&host_seed, host_root_hash)
+        .map_err(|error| ProfileVaultError::HostCapability(error.to_string()))?;
+    let host_id = host_id_from_key_seed(&host_key_seed);
+    if let Some(expected_host_id) = expected_host_id
+        && expected_host_id != host_id
+    {
+        return Err(ProfileVaultError::InvalidVaultBinding(
+            "bound Host root hash does not derive the bound HostID".into(),
+        ));
+    }
+    let public_key = ed25519::public_key_from_seed(&host_key_seed);
+    core.ensure_open()?;
+    Ok(HostSigningCapability {
+        core: Arc::clone(core),
+        host_id,
+        host_key_seed,
+        public_key,
+    })
+}
+
+/// Setup-only HostSeed bootstrap capability.
 ///
-/// It can initialize/derive the HostSeed capability, derive the HostKey signing capability from
-/// that seed without returning the seed, and manage Host address keys. It has no list, generic
-/// load/store or Person operation.
+/// The App creates this only while provisioning a new Profile. It can initialize the fresh
+/// `host-root/seed` and derive the HostKey capability needed to build the first HostKeyBinding.
+/// Runtime [`HostKeyVault`] views cannot create or initialize a HostSeed.
+pub struct ProfileBootstrapCapability {
+    core: Arc<ProfileVaultCore>,
+}
+
+impl ProfileBootstrapCapability {
+    /// Opens a bootstrap capability bound to one ProfileRef and validated PersonID.
+    ///
+    /// The caller must hold the App root lock and must stop using the capability once the
+    /// runtime [`ProfileKeyVault`] with a verified HostKeyBinding has been opened.
+    pub fn open(
+        platform: Arc<dyn ProfileVaultPlatform>,
+        profile_id: ProfileId,
+        generation: ProfileGeneration,
+        guard: &ProfileRefGuard,
+        person_id: PersonId,
+    ) -> Result<Self, ProfileVaultError> {
+        let requested = ProfileRef::new(profile_id, generation);
+        check_guard(&guard.inner, &requested)?;
+        person_pid32(&person_id)
+            .map_err(|error| ProfileVaultError::InvalidVaultBinding(error.to_string()))?;
+        Ok(Self {
+            core: Arc::new(ProfileVaultCore {
+                platform,
+                profile_ref: requested,
+                guard: Arc::clone(&guard.inner),
+                person_id,
+                host_binding: None,
+            }),
+        })
+    }
+
+    /// The PersonID bound to this bootstrap capability.
+    pub fn person_id(&self) -> Result<&PersonId, ProfileVaultError> {
+        self.core.ensure_open()?;
+        Ok(&self.core.person_id)
+    }
+
+    /// Generates and stores `host-root/seed`. It fails if the seed already exists.
+    pub async fn initialize_host_seed(&self) -> Result<(), ProfileVaultError> {
+        self.core.ensure_open()?;
+        let key_id = ProfileKeyId::host_root_seed();
+        let seed = generate_host_seed()
+            .map_err(|error| ProfileVaultError::HostCapability(error.to_string()))?;
+        self.core.store_secret_bytes(&key_id, &seed[..]).await
+    }
+
+    /// Derives a HostKey signing capability from the stored seed and setup root hash. Once the
+    /// HostKeyBinding exists, runtime code must use [`HostKeyVault::host_signing_capability`].
+    pub async fn host_signing_capability(
+        &self,
+        host_root_hash: &[u8; 32],
+    ) -> Result<HostSigningCapability, ProfileVaultError> {
+        derive_host_signing_capability(&self.core, host_root_hash, None).await
+    }
+}
+
+impl fmt::Debug for ProfileBootstrapCapability {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProfileBootstrapCapability")
+            .field("profile_ref", &self.core.profile_ref)
+            .field("person_id", &self.core.person_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Host-domain runtime capability view.
+///
+/// It can derive the bound HostKey signing capability without exposing HostSeed, and manage
+/// Host-owned address keys. It has no list, generic load/store/delete, Person operation or
+/// HostSeed bootstrap operation.
 ///
 /// ```compile_fail
 /// # use did_sdk::profile_keyvault::HostKeyVault;
 /// async fn leak(host: HostKeyVault) {
+///     let _ = host.initialize_host_seed().await;
 ///     let _ = host.list_keys(None).await;
 ///     let _ = host.load_secret("host-root/seed").await;
 ///     let _ = host.delete("host-address/0123456789abcdef0123456789abcdef").await;
@@ -1207,15 +1680,6 @@ pub struct HostKeyVault {
 }
 
 impl HostKeyVault {
-    /// Returns a capability that can initialize the fixed `host-root/seed` entry and derive a
-    /// HostKey signing capability. The HostSeed bytes are never returned from this API.
-    pub fn host_seed_capability(&self) -> Result<HostSeedCapability, ProfileVaultError> {
-        self.core.ensure_open()?;
-        Ok(HostSeedCapability {
-            core: Arc::clone(&self.core),
-        })
-    }
-
     /// Returns a capability for Host-owned address signing/agreement keys only.
     pub fn host_address_capability(&self) -> Result<HostAddressKeyCapability, ProfileVaultError> {
         self.core.ensure_open()?;
@@ -1224,24 +1688,19 @@ impl HostKeyVault {
         })
     }
 
-    /// Initializes the fixed HostSeed entry. The opaque seed is generated and stored; it is not
-    /// exposed.
-    pub async fn initialize_host_seed(&self) -> Result<(), ProfileVaultError> {
-        self.host_seed_capability()?.initialize_host_seed().await
-    }
-
-    /// Derives the HostKey signing capability using the Host root hash recorded by the Host's
-    /// HostKeyBinding. Only the derived HostKeySeed is retained by the returned capability.
+    /// Derives the HostKey signing capability using the bound HostKeyBinding root hash and checks
+    /// the derived HostID against the binding.
     pub async fn host_signing_capability(
         &self,
-        host_root_hash: &[u8; 32],
     ) -> Result<HostSigningCapability, ProfileVaultError> {
-        self.host_seed_capability()?
-            .host_signing_capability(host_root_hash)
-            .await
+        let (host_root_hash, expected_host_id) = {
+            let binding = self.core.host_binding()?;
+            (binding.host_root_hash(), binding.host_id().to_string())
+        };
+        derive_host_signing_capability(&self.core, &host_root_hash, Some(&expected_host_id)).await
     }
 
-    /// Generates a fresh Host-owned address signing key and associated agreement key.
+    /// Generates an Ed25519 Host address key and its X25519 agreement counterpart.
     pub async fn generate_address_key(
         &self,
         local_id: &str,
@@ -1303,55 +1762,7 @@ impl fmt::Debug for HostKeyVault {
         formatter
             .debug_struct("HostKeyVault")
             .field("profile_ref", &self.core.profile_ref)
-            .finish_non_exhaustive()
-    }
-}
-
-/// HostSeed sub-capability. It can initialize `host-root/seed` and derive a HostKey signing
-/// capability, but exposes neither the raw seed nor a generic secret API.
-pub struct HostSeedCapability {
-    core: Arc<ProfileVaultCore>,
-}
-
-impl HostSeedCapability {
-    /// Generates and stores the fixed opaque HostSeed.
-    pub async fn initialize_host_seed(&self) -> Result<(), ProfileVaultError> {
-        self.core.ensure_open()?;
-        let key_id = ProfileKeyId::host_root_seed();
-        let seed = generate_host_seed()
-            .map_err(|error| ProfileVaultError::HostCapability(error.to_string()))?;
-        self.core.ensure_open()?;
-        self.core.store_secret_bytes(&key_id, &seed[..]).await
-    }
-
-    /// Loads the HostSeed internally and returns only the derived HostKey signing capability.
-    pub async fn host_signing_capability(
-        &self,
-        host_root_hash: &[u8; 32],
-    ) -> Result<HostSigningCapability, ProfileVaultError> {
-        self.core.ensure_open()?;
-        let key_id = ProfileKeyId::host_root_seed();
-        let bytes = self.core.load_secret_bytes(&key_id, 32).await?;
-        let host_seed = seed_from_bytes(&bytes, "HostSeed")?;
-        let host_key_seed = derive_host_key_seed(&host_seed, host_root_hash)
-            .map_err(|error| ProfileVaultError::HostCapability(error.to_string()))?;
-        let host_id = host_id_from_key_seed(&host_key_seed);
-        let public_key = ed25519::public_key_from_seed(&host_key_seed);
-        self.core.ensure_open()?;
-        Ok(HostSigningCapability {
-            core: Arc::clone(&self.core),
-            host_id,
-            host_key_seed,
-            public_key,
-        })
-    }
-}
-
-impl fmt::Debug for HostSeedCapability {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("HostSeedCapability")
-            .field("profile_ref", &self.core.profile_ref)
+            .field("person_id", &self.core.person_id)
             .finish_non_exhaustive()
     }
 }
@@ -1439,15 +1850,29 @@ impl HostAddressKeyCapability {
         &self,
         local_id: &str,
     ) -> Result<HostAddressKeys, ProfileVaultError> {
+        self.core.ensure_open()?;
         let signing_key_id = ProfileKeyId::host_address(local_id)?;
         let agreement_key_id = ProfileKeyId::host_address_agreement(local_id)?;
         let signing_alias = self.core.key_alias(&signing_key_id)?;
         let agreement_alias = self.core.key_alias(&agreement_key_id)?;
-        self.core.ensure_open()?;
-        let signing_public_key = self
+
+        let signing_public_key = match self
             .core
             .generate_key(&signing_key_id, KeyAlgorithm::Ed25519)
-            .await?;
+            .await
+        {
+            Ok(public) => public,
+            Err(error) => {
+                self.core.delete_alias_best_effort(&signing_alias).await;
+                self.core.delete_alias_best_effort(&agreement_alias).await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.core.ensure_open() {
+            self.core.delete_alias_best_effort(&signing_alias).await;
+            self.core.delete_alias_best_effort(&agreement_alias).await;
+            return Err(error);
+        }
         let agreement_public_key = match self
             .core
             .generate_key(&agreement_key_id, KeyAlgorithm::X25519)
@@ -1456,6 +1881,7 @@ impl HostAddressKeyCapability {
             Ok(public) => public,
             Err(error) => {
                 self.core.delete_alias_best_effort(&signing_alias).await;
+                self.core.delete_alias_best_effort(&agreement_alias).await;
                 return Err(error);
             }
         };
@@ -1533,15 +1959,26 @@ impl HostAddressKeyCapability {
     }
 
     /// Deletes both profile-scoped address keys for one local-id.
+    ///
+    /// Both deletion calls are attempted even if the first fails or the runtime guard changes
+    /// during the awaits, so the pair is never deliberately left half-deleted. The guard is
+    /// rechecked after each await and the method returns the guard failure instead of success.
     pub async fn delete_address_key(&self, local_id: &str) -> Result<(), ProfileVaultError> {
         self.core.ensure_open()?;
         let signing_key_id = ProfileKeyId::host_address(local_id)?;
         let agreement_key_id = ProfileKeyId::host_address_agreement(local_id)?;
         let signing_alias = self.core.key_alias(&signing_key_id)?;
         let agreement_alias = self.core.key_alias(&agreement_key_id)?;
-        self.platform().delete_key(&signing_alias).await?;
-        self.platform().delete_key(&agreement_alias).await?;
-        self.core.ensure_open()?;
+
+        let signing_result = self.platform().delete_key(&signing_alias).await;
+        let signing_guard = self.core.ensure_open();
+        let agreement_result = self.platform().delete_key(&agreement_alias).await;
+        let agreement_guard = self.core.ensure_open();
+
+        signing_guard?;
+        agreement_guard?;
+        signing_result?;
+        agreement_result?;
         Ok(())
     }
 
@@ -1555,11 +1992,12 @@ impl fmt::Debug for HostAddressKeyCapability {
         formatter
             .debug_struct("HostAddressKeyCapability")
             .field("profile_ref", &self.core.profile_ref)
+            .field("person_id", &self.core.person_id)
             .finish_non_exhaustive()
     }
 }
 
-/// Person authority A role in the closed §6.3 signing table.
+/// Person authority A role in the closed signing table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PersonAuthorityRole {
     /// Initial A0. It signs only initial provider/enrollment actions.
@@ -1604,6 +2042,15 @@ impl PersonAuthorityRole {
             Self::Current { index } | Self::TargetProof { index } => *index,
         }
     }
+
+    fn phase(&self) -> Result<RolePhase, ProfileVaultError> {
+        self.validate()?;
+        Ok(match self {
+            Self::Initial => RolePhase::Initial,
+            Self::Current { .. } => RolePhase::Current,
+            Self::TargetProof { .. } => RolePhase::TargetProof,
+        })
+    }
 }
 
 impl fmt::Display for PersonAuthorityRole {
@@ -1612,7 +2059,7 @@ impl fmt::Display for PersonAuthorityRole {
     }
 }
 
-/// Person recovery authority R role in the closed §6.3 signing table.
+/// Person recovery authority R role in the closed signing table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PersonRecoveryRole {
     /// Initial R0. It signs initial provider/enrollment actions and the enrollment cancellation.
@@ -1657,6 +2104,15 @@ impl PersonRecoveryRole {
             Self::Current { index } | Self::TargetProof { index } => *index,
         }
     }
+
+    fn phase(&self) -> Result<RolePhase, ProfileVaultError> {
+        self.validate()?;
+        Ok(match self {
+            Self::Initial => RolePhase::Initial,
+            Self::Current { .. } => RolePhase::Current,
+            Self::TargetProof { .. } => RolePhase::TargetProof,
+        })
+    }
 }
 
 impl fmt::Display for PersonRecoveryRole {
@@ -1672,162 +2128,204 @@ enum RolePhase {
     TargetProof,
 }
 
-impl PersonAuthorityRole {
-    fn phase(self) -> Result<RolePhase, ProfileVaultError> {
-        self.validate()?;
-        Ok(match self {
-            Self::Initial => RolePhase::Initial,
-            Self::Current { .. } => RolePhase::Current,
-            Self::TargetProof { .. } => RolePhase::TargetProof,
-        })
-    }
-}
-
-impl PersonRecoveryRole {
-    fn phase(self) -> Result<RolePhase, ProfileVaultError> {
-        self.validate()?;
-        Ok(match self {
-            Self::Initial => RolePhase::Initial,
-            Self::Current { .. } => RolePhase::Current,
-            Self::TargetProof { .. } => RolePhase::TargetProof,
-        })
-    }
-}
-
-/// Closed actions that may be signed by a Profile-resident Person authority A.
+/// Closed action token reported in [`PersonSignature`] metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PersonAuthorityAction {
-    /// Unsigned `aimail.provider-reservation-authorization/v1` body.
+pub enum PersonSigningAction {
+    /// `provider_reservation_authorization`.
     ProviderReservationAuthorization,
-    /// Enrollment HostReservation body.
+    /// `enrollment_reservation`.
     EnrollmentReservation,
-    /// Unsigned Provider credential acceptance object.
+    /// `credential_acceptance`.
     CredentialAcceptance,
-    /// Unsigned Person service-consent object.
+    /// `service_confirmation`.
     ServiceConfirmation,
-    /// Migration HostReservation body.
+    /// `person_host_binding` (existing line-based HostBindingClaims wire).
+    PersonHostBinding,
+    /// `person_backup_authorization`.
+    PersonBackupAuthorization,
+    /// `migration_reservation` (source-current, target A/R or imported-old-R slot).
     MigrationReservation,
-    /// RecoveryTransition v2 body.
+    /// `recovery_transition` (source-current, target A/R or imported-old-R slot).
     RecoveryTransition,
+    /// `cancel_reservation`.
+    CancelReservation,
+    /// `person_deletion`.
+    PersonDeletion,
 }
 
-impl PersonAuthorityAction {
+impl PersonSigningAction {
     /// The frozen action token.
     #[must_use]
-    pub fn as_str(&self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::ProviderReservationAuthorization => "provider_reservation_authorization",
             Self::EnrollmentReservation => "enrollment_reservation",
             Self::CredentialAcceptance => "credential_acceptance",
             Self::ServiceConfirmation => "service_confirmation",
-            Self::MigrationReservation => "migration_reservation",
-            Self::RecoveryTransition => "recovery_transition",
-        }
-    }
-
-    /// Resolves the exact domain after enforcing the closed action-to-role mapping.
-    pub fn signing_domain(
-        &self,
-        role: PersonAuthorityRole,
-    ) -> Result<&'static str, ProfileVaultError> {
-        let phase = role.phase()?;
-        match (self, phase) {
-            (Self::ProviderReservationAuthorization, RolePhase::Initial) => {
-                Ok(PROVIDER_RESERVATION_AUTHORIZATION_PERSON_AUTHORITY_DOMAIN)
-            }
-            (Self::EnrollmentReservation, RolePhase::Initial) => {
-                Ok(HOST_RESERVATION_PERSON_AUTHORITY_DOMAIN)
-            }
-            (Self::CredentialAcceptance, RolePhase::Current) => {
-                Ok(PROVIDER_CREDENTIAL_ACCEPTANCE_SIGNING_DOMAIN)
-            }
-            (Self::ServiceConfirmation, RolePhase::Current) => {
-                Ok(SERVICE_CONFIRMATION_PERSON_CONSENT_SIGNING_DOMAIN)
-            }
-            (Self::MigrationReservation, RolePhase::TargetProof) => {
-                Ok(HOST_RESERVATION_PERSON_AUTHORITY_DOMAIN)
-            }
-            (Self::RecoveryTransition, RolePhase::TargetProof) => {
-                Ok(RECOVERY_TRANSITION_V2_PERSON_AUTHORITY_DOMAIN)
-            }
-            _ => Err(ProfileVaultError::signing(format!(
-                "action {} cannot use Person authority role {}",
-                self.as_str(),
-                role.as_token()
-            ))),
-        }
-    }
-}
-
-/// Closed actions that may be signed by a Profile-resident recovery authority R.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PersonRecoveryAction {
-    /// Unsigned `aimail.provider-reservation-authorization/v1` body.
-    ProviderReservationAuthorization,
-    /// Enrollment HostReservation body.
-    EnrollmentReservation,
-    /// Migration HostReservation body.
-    MigrationReservation,
-    /// RecoveryTransition v2 body.
-    RecoveryTransition,
-    /// HostReservation cancel object.
-    CancelReservation,
-    /// PersonDeletion/delete canonical object.
-    PersonDeletion,
-}
-
-impl PersonRecoveryAction {
-    /// The frozen action token.
-    #[must_use]
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::ProviderReservationAuthorization => "provider_reservation_authorization",
-            Self::EnrollmentReservation => "enrollment_reservation",
+            Self::PersonHostBinding => "person_host_binding",
+            Self::PersonBackupAuthorization => "person_backup_authorization",
             Self::MigrationReservation => "migration_reservation",
             Self::RecoveryTransition => "recovery_transition",
             Self::CancelReservation => "cancel_reservation",
             Self::PersonDeletion => "person_deletion",
         }
     }
+}
 
-    /// Resolves the exact domain after enforcing the closed action-to-role mapping.
-    pub fn signing_domain(
-        &self,
-        role: PersonRecoveryRole,
-    ) -> Result<&'static str, ProfileVaultError> {
-        let phase = role.phase()?;
-        match (self, phase) {
-            (Self::ProviderReservationAuthorization, RolePhase::Initial) => {
-                Ok(PROVIDER_RESERVATION_AUTHORIZATION_RECOVERY_AUTHORITY_DOMAIN)
-            }
-            (Self::EnrollmentReservation, RolePhase::Initial) => {
-                Ok(HOST_RESERVATION_RECOVERY_AUTHORITY_DOMAIN)
-            }
-            (Self::MigrationReservation, RolePhase::Current) => {
-                Ok(HOST_RESERVATION_CURRENT_RECOVERY_AUTHORITY_DOMAIN)
-            }
-            (Self::MigrationReservation, RolePhase::TargetProof) => {
-                Ok(HOST_RESERVATION_RECOVERY_AUTHORITY_DOMAIN)
-            }
-            (Self::RecoveryTransition, RolePhase::Current) => {
-                Ok(RECOVERY_TRANSITION_V2_OLD_RECOVERY_AUTHORITY_DOMAIN)
-            }
-            (Self::RecoveryTransition, RolePhase::TargetProof) => {
-                Ok(RECOVERY_TRANSITION_V2_RECOVERY_AUTHORITY_DOMAIN)
-            }
-            (Self::CancelReservation, RolePhase::Initial | RolePhase::Current) => {
-                Ok(HOST_RESERVATION_CANCEL_SIGNING_DOMAIN)
-            }
-            (Self::PersonDeletion, RolePhase::Current) => {
-                Ok(PERSON_DELETION_RECOVERY_AUTHORITY_DOMAIN)
-            }
-            _ => Err(ProfileVaultError::signing(format!(
-                "action {} cannot use recovery authority role {}",
-                self.as_str(),
-                role.as_token()
-            ))),
+/// Authority role token reported in [`PersonSignature`] metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PersonSigningRole {
+    /// Initial A0.
+    InitialPersonAuthority,
+    /// Current A at the given index.
+    CurrentPersonAuthority {
+        /// Authority index.
+        index: u32,
+    },
+    /// Target A proof at the given index.
+    TargetPersonAuthorityProof {
+        /// Authority index.
+        index: u32,
+    },
+    /// Initial R0.
+    InitialRecoveryAuthority,
+    /// Current R. `index` is `None` only for the RestoreJob cancel exception, which has no
+    /// Profile KeyID.
+    CurrentRecoveryAuthority {
+        /// Authority index when this is a Profile-resident key.
+        index: Option<u32>,
+    },
+    /// Target R proof at the given index.
+    TargetRecoveryAuthorityProof {
+        /// Authority index.
+        index: u32,
+    },
+    /// Imported old R for one RestoreJob; it has no Profile KeyID.
+    ImportedCurrentRecoveryAuthority,
+}
+
+impl PersonSigningRole {
+    /// The frozen authority role token.
+    #[must_use]
+    pub fn as_token(&self) -> &'static str {
+        match self {
+            Self::InitialPersonAuthority => "initial_person_authority",
+            Self::CurrentPersonAuthority { .. } => "current_person_authority",
+            Self::TargetPersonAuthorityProof { .. } => "target_person_authority_proof",
+            Self::InitialRecoveryAuthority => "initial_recovery_authority",
+            Self::CurrentRecoveryAuthority { .. } => "current_recovery_authority",
+            Self::TargetRecoveryAuthorityProof { .. } => "target_recovery_authority_proof",
+            Self::ImportedCurrentRecoveryAuthority => "imported_current_recovery_authority",
         }
     }
+}
+
+impl From<PersonAuthorityRole> for PersonSigningRole {
+    fn from(role: PersonAuthorityRole) -> Self {
+        match role {
+            PersonAuthorityRole::Initial => Self::InitialPersonAuthority,
+            PersonAuthorityRole::Current { index } => Self::CurrentPersonAuthority { index },
+            PersonAuthorityRole::TargetProof { index } => {
+                Self::TargetPersonAuthorityProof { index }
+            }
+        }
+    }
+}
+
+impl From<PersonRecoveryRole> for PersonSigningRole {
+    fn from(role: PersonRecoveryRole) -> Self {
+        match role {
+            PersonRecoveryRole::Initial => Self::InitialRecoveryAuthority,
+            PersonRecoveryRole::Current { index } => {
+                Self::CurrentRecoveryAuthority { index: Some(index) }
+            }
+            PersonRecoveryRole::TargetProof { index } => {
+                Self::TargetRecoveryAuthorityProof { index }
+            }
+        }
+    }
+}
+
+/// Local signing context reported in [`PersonSignature`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersonSigningContext {
+    /// Profile-resident authority key.
+    Profile(ProfileRef),
+    /// Imported old-R context (no source ProfileRef).
+    RestoreJob(RestoreJobId),
+}
+
+/// Opaque App-issued one-use confirmation reference recorded in signature metadata.
+///
+/// The low-level signer does not perform UI or prove that the reference is one-use; the App
+/// PersonSigner wrapper must mint it only after the required per-object confirmation.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConfirmationReference(String);
+
+impl ConfirmationReference {
+    /// Validates a non-empty 1..=256-byte printable ASCII reference.
+    pub fn new(value: impl Into<String>) -> Result<Self, ProfileVaultError> {
+        let value = value.into();
+        if value.is_empty()
+            || value.len() > 256
+            || !value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+        {
+            return Err(ProfileVaultError::InvalidConfirmation(
+                "must be 1..=256 printable ASCII non-whitespace bytes".into(),
+            ));
+        }
+        Ok(Self(value))
+    }
+
+    /// Borrows the reference string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// App-verified Unix-seconds time token used for the PersonHostBinding validity-window check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VerifiedTime(u64);
+
+impl VerifiedTime {
+    /// Wraps a nonzero App-verified clock value. The App must not source this from Host input.
+    pub fn new(value: u64) -> Result<Self, ProfileVaultError> {
+        if value == 0 {
+            return Err(ProfileVaultError::InvalidVerifiedTime(
+                "verified time must be non-zero".into(),
+            ));
+        }
+        Ok(Self(value))
+    }
+
+    /// The verified Unix-seconds value.
+    #[must_use]
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Person Signer result metadata plus the raw/hex signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonSignature {
+    /// Raw Ed25519 signature bytes.
+    pub signature: Signature,
+    /// Owning-section encoding: 128 lowercase hex characters.
+    pub signature_hex: String,
+    /// Closed action token.
+    pub action: PersonSigningAction,
+    /// Closed authority role token including any index.
+    pub role: PersonSigningRole,
+    /// Public authority `did:key` that produced the signature.
+    pub authority_did: String,
+    /// `blake2b:` digest of the exact canonical signing bytes (or `binding_hash()` for
+    /// `person_host_binding`).
+    pub object_digest: String,
+    /// Profile-ref or RestoreJob signing context.
+    pub signing_context: PersonSigningContext,
+    /// App-issued one-use confirmation reference.
+    pub confirmation_reference: ConfirmationReference,
 }
 
 /// Public Person authority/recovery key returned by key creation and public-key lookups.
@@ -1841,32 +2339,141 @@ pub struct PersonPublicKey {
     pub did_key: String,
 }
 
-/// Request for a closed Person authority A action.
-pub struct PersonAuthoritySigningRequest<'a> {
-    /// Action selected from the closed table.
-    pub action: PersonAuthorityAction,
-    /// Initial, current or target-proof Person authority role.
-    pub role: PersonAuthorityRole,
-    /// Exact unsigned canonical JSON object from the owning protocol section.
-    pub unsigned_object: &'a Value,
+impl PersonPublicKey {
+    fn from_parts(key_id: ProfileKeyId, public_key: [u8; 32]) -> Self {
+        Self {
+            did_key: encode_did_key(&public_key),
+            key_id,
+            public_key,
+        }
+    }
 }
 
-/// Request for a closed recovery authority R action.
-pub struct PersonRecoverySigningRequest<'a> {
-    /// Action selected from the closed table.
-    pub action: PersonRecoveryAction,
-    /// Initial, current or target-proof recovery authority role.
-    pub role: PersonRecoveryRole,
-    /// Exact unsigned canonical JSON object from the owning protocol section.
-    pub unsigned_object: &'a Value,
+/// Closed typed request set for Person authority A actions.
+///
+/// Each variant contains exactly the owning protocol type. There is no generic JSON/bytes
+/// fallback. Signature-bearing full objects must still be unsigned in their signature slots;
+/// pre-signed members are rejected.
+pub enum PersonAuthoritySigningRequest<'a> {
+    /// Initial A0 signature over the exact Provider reservation authorization body.
+    ProviderReservationAuthorization {
+        /// Must be the initial A role.
+        role: PersonAuthorityRole,
+        /// Exact provider reservation authorization body (not the enclosing request).
+        body: &'a ProviderReservationAuthorizationRequestBody,
+    },
+    /// Initial A0 signature over an enrollment HostReservation body.
+    EnrollmentReservation {
+        /// Must be the initial A role.
+        role: PersonAuthorityRole,
+        /// Exact enrollment HostReservation body.
+        body: &'a HostReservationBody,
+    },
+    /// Current A signature over an unsigned Provider credential acceptance.
+    CredentialAcceptance {
+        /// Must be the current A role.
+        role: PersonAuthorityRole,
+        /// Exact acceptance object with an empty `signature`.
+        object: &'a ProviderCredentialAcceptance,
+    },
+    /// Current A signature over an unsigned Person service consent proof.
+    ServiceConfirmation {
+        /// Must be the current A role.
+        role: PersonAuthorityRole,
+        /// Exact consent object with an empty `signature`.
+        object: &'a ServiceConfirmationPersonConsentProof,
+    },
+    /// Current A signature over existing line-based HostBindingClaims.
+    PersonHostBinding {
+        /// Must be the current A role.
+        role: PersonAuthorityRole,
+        /// Exact Person HostBinding claims.
+        claims: &'a HostBindingClaims,
+        /// App-verified time used for the validity-window check.
+        verified_at: VerifiedTime,
+    },
+    /// Current A signature over an unsigned BackupAuthorization for collection binding or an
+    /// identity-payload/v2 request.
+    BackupAuthorization {
+        /// Must be the current A role.
+        role: PersonAuthorityRole,
+        /// Exact authorization with all signature fields absent.
+        authorization: &'a BackupAuthorization,
+    },
+    /// Target A proof for the Person authority slot of a migration HostReservation body.
+    MigrationReservationTargetProof {
+        /// Must be a target-proof A role.
+        role: PersonAuthorityRole,
+        /// Exact migration HostReservation body.
+        body: &'a HostReservationBody,
+    },
+    /// Target A proof for the new Person authority slot of a RecoveryTransition v2 body.
+    RecoveryTransitionTargetProof {
+        /// Must be a target-proof A role.
+        role: PersonAuthorityRole,
+        /// Exact RecoveryTransition v2 body.
+        body: &'a RecoveryTransitionV2Body,
+    },
 }
 
-/// Request for the existing-wire `person_host_binding` action.
-pub struct PersonHostBindingRequest<'a> {
-    /// Must be the current Person authority role.
-    pub role: PersonAuthorityRole,
-    /// Existing `HostBindingClaims` object; this signs its line-based signing input.
-    pub claims: &'a HostBindingClaims,
+/// Closed typed request set for Profile-resident recovery authority R actions.
+pub enum PersonRecoverySigningRequest<'a> {
+    /// Initial R0 signature over the exact Provider reservation authorization body.
+    ProviderReservationAuthorization {
+        /// Must be the initial R role.
+        role: PersonRecoveryRole,
+        /// Exact provider reservation authorization body (not the enclosing request).
+        body: &'a ProviderReservationAuthorizationRequestBody,
+    },
+    /// Initial R0 signature over an enrollment HostReservation body.
+    EnrollmentReservation {
+        /// Must be the initial R role.
+        role: PersonRecoveryRole,
+        /// Exact enrollment HostReservation body.
+        body: &'a HostReservationBody,
+    },
+    /// Current source-R signature for the current-recovery slot of a migration HostReservation.
+    MigrationReservationCurrentRecovery {
+        /// Must be the current R role.
+        role: PersonRecoveryRole,
+        /// Exact migration HostReservation body.
+        body: &'a HostReservationBody,
+    },
+    /// Target R proof for the target recovery slot of a migration HostReservation body.
+    MigrationReservationTargetProof {
+        /// Must be a target-proof R role.
+        role: PersonRecoveryRole,
+        /// Exact migration HostReservation body.
+        body: &'a HostReservationBody,
+    },
+    /// Current source-R signature for the old-recovery slot of a RecoveryTransition v2 body.
+    RecoveryTransitionCurrentRecovery {
+        /// Must be the current R role.
+        role: PersonRecoveryRole,
+        /// Exact RecoveryTransition v2 body.
+        body: &'a RecoveryTransitionV2Body,
+    },
+    /// Target R proof for the new recovery slot of a RecoveryTransition v2 body.
+    RecoveryTransitionTargetProof {
+        /// Must be a target-proof R role.
+        role: PersonRecoveryRole,
+        /// Exact RecoveryTransition v2 body.
+        body: &'a RecoveryTransitionV2Body,
+    },
+    /// Initial R0 for enrollment cancellation or current R for migration cancellation.
+    CancelReservation {
+        /// Must be initial for enrollment or current for migration.
+        role: PersonRecoveryRole,
+        /// Exact cancellation object with an empty `signature`.
+        object: &'a HostReservationCancel,
+    },
+    /// Current R signature over the recovery-authority slot of a PersonDeletion object.
+    PersonDeletion {
+        /// Must be the current R role.
+        role: PersonRecoveryRole,
+        /// Exact deletion object with both signature strings empty.
+        object: &'a PersonDeletion,
+    },
 }
 
 /// Request to open one Person-owned collection K_unlock.
@@ -1877,64 +2484,67 @@ pub struct CollectionUnlockRequest<'a> {
 
 /// Person-domain capability view.
 ///
-/// It can create Person authority/recovery keys and store collection K_unlock material, but it
-/// exposes no generic secret read or signing API. Signing and K_unlock access are obtained only
-/// through a Person-bound [`PersonSigner`].
+/// It is bound to exactly the Profile's validated PersonID. It can create Person authority/
+/// recovery keys and store collection K_unlock material, but exposes no generic secret read or
+/// signing API. Signing and K_unlock access are obtained only through a bound [`PersonSigner`].
 pub struct PersonKeyVault {
     core: Arc<ProfileVaultCore>,
 }
 
 impl PersonKeyVault {
-    /// Returns a signer capability bound to exactly one PersonID.
-    pub fn person_signer(&self, person_id: &PersonId) -> Result<PersonSigner, ProfileVaultError> {
+    /// The PersonID bound to this Profile capability.
+    pub fn person_id(&self) -> Result<&PersonId, ProfileVaultError> {
         self.core.ensure_open()?;
-        person_pid32(person_id)?;
+        Ok(&self.core.person_id)
+    }
+
+    /// Returns a signer capability bound to exactly this Profile's PersonID.
+    pub fn person_signer(&self) -> Result<PersonSigner, ProfileVaultError> {
+        self.core.ensure_open()?;
+        person_pid32(&self.core.person_id)?;
         Ok(PersonSigner {
             core: Arc::clone(&self.core),
-            person_id: person_id.clone(),
+            person_id: self.core.person_id.clone(),
         })
     }
 
-    /// Generates a non-exportable Person authority A key at `person-authority/<pid32>/a<n>`.
+    /// Generates a non-exportable Person authority A key at `person-authority/<pid32>/a<index>`.
     pub async fn create_person_authority_key(
         &self,
-        person_id: &PersonId,
         index: u32,
     ) -> Result<PersonPublicKey, ProfileVaultError> {
-        let key_id = ProfileKeyId::person_authority(person_id, index)?;
+        let key_id = ProfileKeyId::person_authority(&self.core.person_id, index)?;
         let public_key = self
             .core
             .generate_key(&key_id, KeyAlgorithm::Ed25519)
             .await?;
-        PersonPublicKey::from_parts(key_id, public_key)
+        Ok(PersonPublicKey::from_parts(key_id, public_key))
     }
 
     /// Generates a fresh opaque recovery authority R seed and stores it at
-    /// `person-recovery/<pid32>/r<n>`. The seed is never returned; only its public DID is.
+    /// `person-recovery/<pid32>/r<index>`. The seed is never returned; only its public DID is.
     pub async fn create_person_recovery_key(
         &self,
-        person_id: &PersonId,
         index: u32,
     ) -> Result<PersonPublicKey, ProfileVaultError> {
-        let key_id = ProfileKeyId::person_recovery(person_id, index)?;
+        let key_id = ProfileKeyId::person_recovery(&self.core.person_id, index)?;
         self.core.ensure_open()?;
         let mut seed = Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut seed[..])
             .map_err(|error| ProfileVaultError::EntropyUnavailable(error.to_string()))?;
         let public_key = ed25519::public_key_from_seed(&seed);
         self.core.store_secret_bytes(&key_id, &seed[..]).await?;
-        PersonPublicKey::from_parts(key_id, public_key)
+        Ok(PersonPublicKey::from_parts(key_id, public_key))
     }
 
-    /// Stores collection K_unlock bytes for one Person/collection. Only the device-bound bytes are
-    /// used; the K_unlock is never exported and is only readable through [`PersonSigner`].
+    /// Stores collection K_unlock bytes for one collection. Only the device-bound bytes are used;
+    /// the K_unlock is never exported and is only readable through [`PersonSigner`].
     pub async fn store_collection_unlock(
         &self,
-        person_id: &PersonId,
         collection_id: &str,
         unlock: &KUnlock,
     ) -> Result<(), ProfileVaultError> {
-        let key_id = ProfileKeyId::person_k_unlock(person_id, collection_id)?;
+        let key_id = ProfileKeyId::person_k_unlock(&self.core.person_id, collection_id)?;
         let bytes = unlock.copy_for_device_store();
         self.core.store_secret_bytes(&key_id, &bytes[..]).await
     }
@@ -1945,34 +2555,25 @@ impl fmt::Debug for PersonKeyVault {
         formatter
             .debug_struct("PersonKeyVault")
             .field("profile_ref", &self.core.profile_ref)
+            .field("person_id", &self.core.person_id)
             .finish_non_exhaustive()
-    }
-}
-
-impl PersonPublicKey {
-    fn from_parts(key_id: ProfileKeyId, public_key: [u8; 32]) -> Result<Self, ProfileVaultError> {
-        Ok(Self {
-            did_key: encode_did_key(&public_key),
-            key_id,
-            public_key,
-        })
     }
 }
 
 /// Person-bound Person Signer capability.
 ///
-/// It signs only the closed action/role pairs from `05` §6.3. It constructs canonical signing
-/// input itself (domain + NUL + canonical JSON, or the existing line-based HostBindingClaims
-/// input), has no raw seed/key load, no arbitrary-byte/digest signer and no Host operation.
-/// Currentness, fresh PCS/Host/Provider/Service verification, UI, one-use confirmation and replay
-/// protection remain the App PersonSigner action layer's responsibility.
+/// It accepts only the closed typed request enums below and returns [`PersonSignature`]
+/// metadata. It has no arbitrary JSON/digest signing, raw seed/key load, HostSeed, Host operation
+/// or generic key-store method. Currentness, UI, per-object confirmation, one-use replay
+/// protection and fresh PCS/Host/Provider/Service/backup checks remain the App PersonSigner
+/// wrapper's responsibility.
 ///
 /// ```compile_fail
 /// # use did_sdk::profile_keyvault::PersonSigner;
-/// async fn leak(signer: PersonSigner) {
+/// async fn leak(signer: PersonSigner, value: &serde_json::Value) {
+///     let _ = signer.authorize(value, value).await;
 ///     let _ = signer.load_secret("host-root/seed").await;
 ///     let _ = signer.list_keys(None).await;
-///     let _ = signer.delete("person-authority/11111111111111111111111111111111/a0").await;
 ///     let _ = signer.host_seed().await;
 /// }
 /// ```
@@ -1996,7 +2597,7 @@ impl PersonSigner {
         role.validate()?;
         let key_id = ProfileKeyId::person_authority(&self.person_id, role.index())?;
         let public_key = self.core.public_key(&key_id, KeyAlgorithm::Ed25519).await?;
-        PersonPublicKey::from_parts(key_id, public_key)
+        Ok(PersonPublicKey::from_parts(key_id, public_key))
     }
 
     /// Returns the public key for a Profile-resident recovery authority role.
@@ -2010,91 +2611,538 @@ impl PersonSigner {
         let seed = seed_from_bytes(&bytes, "recovery authority seed")?;
         let public_key = ed25519::public_key_from_seed(&seed);
         self.core.ensure_open()?;
-        PersonPublicKey::from_parts(key_id, public_key)
+        Ok(PersonPublicKey::from_parts(key_id, public_key))
     }
 
-    /// Signs one closed Person authority action with a Profile-resident A key.
+    /// Signs one closed typed Person authority A action.
     pub async fn authorize(
         &self,
         request: PersonAuthoritySigningRequest<'_>,
-    ) -> Result<Signature, ProfileVaultError> {
-        let domain = request.action.signing_domain(request.role)?;
-        let key_id = ProfileKeyId::person_authority(&self.person_id, request.role.index())?;
-        let signing_input = canonical_signing_input(domain, request.unsigned_object)?;
-        self.core
-            .sign_with_platform_key(&key_id, &signing_input)
-            .await
+        confirmation: &ConfirmationReference,
+    ) -> Result<PersonSignature, ProfileVaultError> {
+        self.core.ensure_open()?;
+        match request {
+            PersonAuthoritySigningRequest::ProviderReservationAuthorization { role, body } => {
+                let action = PersonSigningAction::ProviderReservationAuthorization;
+                let (key_id, did) = self
+                    .prepare_authority(role, RolePhase::Initial, action)
+                    .await?;
+                self.core.ensure_person(&body.person_id)?;
+                if body.person_authority != did {
+                    return Err(ProfileVaultError::signing(
+                        "person_authority does not match this role's bound key",
+                    ));
+                }
+                body.validate()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                let input = body
+                    .person_authority_signing_input()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                self.sign_authority(
+                    action,
+                    PersonSigningRole::from(role),
+                    &key_id,
+                    did,
+                    input,
+                    confirmation,
+                )
+                .await
+            }
+            PersonAuthoritySigningRequest::EnrollmentReservation { role, body } => {
+                let action = PersonSigningAction::EnrollmentReservation;
+                let (key_id, did) = self
+                    .prepare_authority(role, RolePhase::Initial, action)
+                    .await?;
+                if body.kind != ReservationKind::Enrollment {
+                    return Err(ProfileVaultError::signing(
+                        "enrollment_reservation requires an enrollment HostReservation body",
+                    ));
+                }
+                self.core.ensure_person(&body.person_id)?;
+                if body.person_authority != did {
+                    return Err(ProfileVaultError::signing(
+                        "person_authority does not match this role's bound key",
+                    ));
+                }
+                body.validate()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                let input = body
+                    .person_authority_signing_input()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                self.sign_authority(
+                    action,
+                    PersonSigningRole::from(role),
+                    &key_id,
+                    did,
+                    input,
+                    confirmation,
+                )
+                .await
+            }
+            PersonAuthoritySigningRequest::CredentialAcceptance { role, object } => {
+                let action = PersonSigningAction::CredentialAcceptance;
+                let (key_id, did) = self
+                    .prepare_authority(role, RolePhase::Current, action)
+                    .await?;
+                if !object.signature.is_empty() {
+                    return Err(ProfileVaultError::signing(
+                        "credential_acceptance object must not already contain a signature",
+                    ));
+                }
+                self.core.ensure_person(&object.person_id)?;
+                if object.person_authority != did {
+                    return Err(ProfileVaultError::signing(
+                        "person_authority does not match the current A role",
+                    ));
+                }
+                let input = object
+                    .signing_input()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                self.sign_authority(
+                    action,
+                    PersonSigningRole::from(role),
+                    &key_id,
+                    did,
+                    input,
+                    confirmation,
+                )
+                .await
+            }
+            PersonAuthoritySigningRequest::ServiceConfirmation { role, object } => {
+                let action = PersonSigningAction::ServiceConfirmation;
+                let (key_id, did) = self
+                    .prepare_authority(role, RolePhase::Current, action)
+                    .await?;
+                if !object.signature.is_empty() {
+                    return Err(ProfileVaultError::signing(
+                        "service_confirmation consent object must not already contain a signature",
+                    ));
+                }
+                self.core.ensure_person(&object.person_id)?;
+                if object.person_authority != did {
+                    return Err(ProfileVaultError::signing(
+                        "person_authority does not match the current A role",
+                    ));
+                }
+                let input = object
+                    .signing_input()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                self.sign_authority(
+                    action,
+                    PersonSigningRole::from(role),
+                    &key_id,
+                    did,
+                    input,
+                    confirmation,
+                )
+                .await
+            }
+            PersonAuthoritySigningRequest::PersonHostBinding {
+                role,
+                claims,
+                verified_at,
+            } => {
+                let action = PersonSigningAction::PersonHostBinding;
+                let (key_id, did) = self
+                    .prepare_authority(role, RolePhase::Current, action)
+                    .await?;
+                if claims.subject_kind != "person" {
+                    return Err(ProfileVaultError::InvalidHostBindingClaims(
+                        "subject_kind must be person".into(),
+                    ));
+                }
+                if claims.subject_id != self.person_id.as_str() {
+                    return Err(ProfileVaultError::InvalidHostBindingClaims(
+                        "subject_id must equal the signer's PersonID".into(),
+                    ));
+                }
+                if claims.role.is_some() || claims.scope.is_some() || claims.workspace.is_some() {
+                    return Err(ProfileVaultError::InvalidHostBindingClaims(
+                        "role, scope and workspace must be absent".into(),
+                    ));
+                }
+                if claims.binding_state != HostBindingState::Active {
+                    return Err(ProfileVaultError::InvalidHostBindingClaims(
+                        "binding_state must be active".into(),
+                    ));
+                }
+                if !claims.is_active_at(verified_at.get()) {
+                    return Err(ProfileVaultError::InvalidHostBindingClaims(
+                        "verified time is outside the active claims validity window".into(),
+                    ));
+                }
+                if claims.issuer_host.host_id != claims.host_id
+                    || claims.issuer_host.host_key_binding_hash
+                        != claims.initial_host_key_binding_hash
+                {
+                    return Err(ProfileVaultError::InvalidHostBindingClaims(
+                        "issuer_host must identify the same HostID and HostKeyBinding hash".into(),
+                    ));
+                }
+                if claims.issuer != did {
+                    return Err(ProfileVaultError::InvalidHostBindingClaims(
+                        "issuer must equal the current Person authority did:key".into(),
+                    ));
+                }
+                let input = claims.signing_input().map_err(|error| {
+                    ProfileVaultError::InvalidHostBindingClaims(error.to_string())
+                })?;
+                let object_digest = claims.binding_hash().map_err(|error| {
+                    ProfileVaultError::InvalidHostBindingClaims(error.to_string())
+                })?;
+                self.sign_authority_with_digest(
+                    action,
+                    PersonSigningRole::from(role),
+                    &key_id,
+                    did,
+                    input,
+                    object_digest,
+                    confirmation,
+                )
+                .await
+            }
+            PersonAuthoritySigningRequest::BackupAuthorization {
+                role,
+                authorization,
+            } => {
+                let action = PersonSigningAction::PersonBackupAuthorization;
+                let (key_id, did) = self
+                    .prepare_authority(role, RolePhase::Current, action)
+                    .await?;
+                if authorization.person_authority_signature.is_some()
+                    || authorization.host_key_signature.is_some()
+                    || authorization.capability_signature.is_some()
+                {
+                    return Err(ProfileVaultError::signing(
+                        "person_backup_authorization object must not contain any signature",
+                    ));
+                }
+                let allowed = authorization.operation
+                    == BackupAuthorizationOperation::CollectionBinding
+                    || (authorization.operation == BackupAuthorizationOperation::Request
+                        && authorization.payload_class
+                            == Some(BackupPayloadClass::IdentityPayloadV2));
+                if !allowed {
+                    return Err(ProfileVaultError::signing(
+                        "person_backup_authorization is allowed only for collection_binding or an identity-payload/v2 request",
+                    ));
+                }
+                let Some(person_id) = authorization.person_id.as_ref() else {
+                    return Err(ProfileVaultError::signing(
+                        "person_backup_authorization requires person_id",
+                    ));
+                };
+                if person_id != &self.person_id {
+                    return Err(ProfileVaultError::PersonMismatch {
+                        expected: self.person_id.to_string(),
+                        actual: person_id.to_string(),
+                    });
+                }
+                if authorization.person_authority.as_deref() != Some(did.as_str()) {
+                    return Err(ProfileVaultError::signing(
+                        "person_authority does not match the current A role",
+                    ));
+                }
+                let input = authorization
+                    .signing_input()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                self.sign_authority(
+                    action,
+                    PersonSigningRole::from(role),
+                    &key_id,
+                    did,
+                    input,
+                    confirmation,
+                )
+                .await
+            }
+            PersonAuthoritySigningRequest::MigrationReservationTargetProof { role, body } => {
+                let action = PersonSigningAction::MigrationReservation;
+                let (key_id, did) = self
+                    .prepare_authority(role, RolePhase::TargetProof, action)
+                    .await?;
+                if body.kind != ReservationKind::Migration {
+                    return Err(ProfileVaultError::signing(
+                        "migration target proof requires a migration HostReservation body",
+                    ));
+                }
+                self.core.ensure_person(&body.person_id)?;
+                if body.person_authority != did {
+                    return Err(ProfileVaultError::signing(
+                        "person_authority does not match the target A role",
+                    ));
+                }
+                body.validate()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                let input = body
+                    .person_authority_signing_input()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                self.sign_authority(
+                    action,
+                    PersonSigningRole::from(role),
+                    &key_id,
+                    did,
+                    input,
+                    confirmation,
+                )
+                .await
+            }
+            PersonAuthoritySigningRequest::RecoveryTransitionTargetProof { role, body } => {
+                let action = PersonSigningAction::RecoveryTransition;
+                let (key_id, did) = self
+                    .prepare_authority(role, RolePhase::TargetProof, action)
+                    .await?;
+                self.core.ensure_person(&body.person_id)?;
+                if body.new_active_host.person_authority != did {
+                    return Err(ProfileVaultError::signing(
+                        "new_active_host.person_authority does not match the target A role",
+                    ));
+                }
+                body.validate()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                let input = body
+                    .new_person_authority_signing_input()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                self.sign_authority(
+                    action,
+                    PersonSigningRole::from(role),
+                    &key_id,
+                    did,
+                    input,
+                    confirmation,
+                )
+                .await
+            }
+        }
     }
 
-    /// Signs the existing wire `HostBindingClaims` input for the current Person authority.
-    ///
-    /// This enforces the Person claims shape and exact issuer/current-A equality that can be
-    /// checked without PCS/Host state. The App/orchestrator must verify fresh PCS/Host/HKB/HIA
-    /// currentness and the separate Host proofs before using the signature.
-    pub async fn authorize_person_host_binding(
-        &self,
-        request: PersonHostBindingRequest<'_>,
-    ) -> Result<Signature, ProfileVaultError> {
-        request.role.validate()?;
-        if !matches!(request.role, PersonAuthorityRole::Current { .. }) {
-            return Err(ProfileVaultError::signing(
-                "person_host_binding requires current_person_authority",
-            ));
-        }
-        let claims = request.claims;
-        if claims.subject_kind != "person" {
-            return Err(ProfileVaultError::InvalidHostBindingClaims(
-                "subject_kind must be person".into(),
-            ));
-        }
-        if claims.subject_id != self.person_id.as_str() {
-            return Err(ProfileVaultError::InvalidHostBindingClaims(
-                "subject_id must equal the signer's PersonID".into(),
-            ));
-        }
-        if claims.role.is_some() || claims.scope.is_some() || claims.workspace.is_some() {
-            return Err(ProfileVaultError::InvalidHostBindingClaims(
-                "role, scope and workspace must be absent".into(),
-            ));
-        }
-        if claims.binding_state != HostBindingState::Active {
-            return Err(ProfileVaultError::InvalidHostBindingClaims(
-                "binding_state must be active".into(),
-            ));
-        }
-        if claims.issuer_host.host_id != claims.host_id
-            || claims.issuer_host.host_key_binding_hash != claims.initial_host_key_binding_hash
-        {
-            return Err(ProfileVaultError::InvalidHostBindingClaims(
-                "issuer_host must identify the same HostID and HostKeyBinding hash".into(),
-            ));
-        }
-        let signing_input = claims
-            .signing_input()
-            .map_err(|error| ProfileVaultError::InvalidHostBindingClaims(error.to_string()))?;
-        let key_id = ProfileKeyId::person_authority(&self.person_id, request.role.index())?;
-        let public = self.core.public_key(&key_id, KeyAlgorithm::Ed25519).await?;
-        let issuer = encode_did_key(&public);
-        if claims.issuer != issuer {
-            return Err(ProfileVaultError::InvalidHostBindingClaims(
-                "issuer must equal the current Person authority did:key".into(),
-            ));
-        }
-        self.core
-            .sign_with_platform_key(&key_id, &signing_input)
-            .await
-    }
-
-    /// Signs one closed recovery authority action with a Profile-resident R seed. The seed is
-    /// loaded internally, zeroized after signing and never exposed.
+    /// Signs one closed typed Profile-resident recovery authority R action.
     pub async fn use_recovery_authority(
         &self,
         request: PersonRecoverySigningRequest<'_>,
-    ) -> Result<Signature, ProfileVaultError> {
-        let domain = request.action.signing_domain(request.role)?;
-        let key_id = ProfileKeyId::person_recovery(&self.person_id, request.role.index())?;
-        let signing_input = canonical_signing_input(domain, request.unsigned_object)?;
-        self.sign_with_recovery_seed(&key_id, &signing_input).await
+        confirmation: &ConfirmationReference,
+    ) -> Result<PersonSignature, ProfileVaultError> {
+        self.core.ensure_open()?;
+        match request {
+            PersonRecoverySigningRequest::ProviderReservationAuthorization { role, body } => {
+                let action = PersonSigningAction::ProviderReservationAuthorization;
+                let (key_id, seed, did) = self
+                    .prepare_recovery(role, RolePhase::Initial, action)
+                    .await?;
+                self.core.ensure_person(&body.person_id)?;
+                if body.recovery_authority != did {
+                    return Err(ProfileVaultError::signing(
+                        "recovery_authority does not match this role's bound key",
+                    ));
+                }
+                body.validate()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                let input = body
+                    .recovery_authority_signing_input()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                self.sign_recovery(
+                    action,
+                    PersonSigningRole::from(role),
+                    &key_id,
+                    &seed,
+                    did,
+                    input,
+                    confirmation,
+                )
+            }
+            PersonRecoverySigningRequest::EnrollmentReservation { role, body } => {
+                let action = PersonSigningAction::EnrollmentReservation;
+                let (key_id, seed, did) = self
+                    .prepare_recovery(role, RolePhase::Initial, action)
+                    .await?;
+                if body.kind != ReservationKind::Enrollment {
+                    return Err(ProfileVaultError::signing(
+                        "enrollment_reservation requires an enrollment HostReservation body",
+                    ));
+                }
+                self.core.ensure_person(&body.person_id)?;
+                if body.recovery_authority != did {
+                    return Err(ProfileVaultError::signing(
+                        "recovery_authority does not match this role's bound key",
+                    ));
+                }
+                body.validate()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                let input = body
+                    .recovery_authority_signing_input()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                self.sign_recovery(
+                    action,
+                    PersonSigningRole::from(role),
+                    &key_id,
+                    &seed,
+                    did,
+                    input,
+                    confirmation,
+                )
+            }
+            PersonRecoverySigningRequest::MigrationReservationCurrentRecovery { role, body } => {
+                let action = PersonSigningAction::MigrationReservation;
+                let (key_id, seed, did) = self
+                    .prepare_recovery(role, RolePhase::Current, action)
+                    .await?;
+                if body.kind != ReservationKind::Migration {
+                    return Err(ProfileVaultError::signing(
+                        "current recovery migration signature requires a migration reservation body",
+                    ));
+                }
+                self.core.ensure_person(&body.person_id)?;
+                body.validate()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                let input = body
+                    .current_recovery_authority_signing_input()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                self.sign_recovery(
+                    action,
+                    PersonSigningRole::from(role),
+                    &key_id,
+                    &seed,
+                    did,
+                    input,
+                    confirmation,
+                )
+            }
+            PersonRecoverySigningRequest::MigrationReservationTargetProof { role, body } => {
+                let action = PersonSigningAction::MigrationReservation;
+                let (key_id, seed, did) = self
+                    .prepare_recovery(role, RolePhase::TargetProof, action)
+                    .await?;
+                if body.kind != ReservationKind::Migration {
+                    return Err(ProfileVaultError::signing(
+                        "migration target proof requires a migration HostReservation body",
+                    ));
+                }
+                self.core.ensure_person(&body.person_id)?;
+                if body.recovery_authority != did {
+                    return Err(ProfileVaultError::signing(
+                        "recovery_authority does not match the target R role",
+                    ));
+                }
+                body.validate()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                let input = body
+                    .recovery_authority_signing_input()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                self.sign_recovery(
+                    action,
+                    PersonSigningRole::from(role),
+                    &key_id,
+                    &seed,
+                    did,
+                    input,
+                    confirmation,
+                )
+            }
+            PersonRecoverySigningRequest::RecoveryTransitionCurrentRecovery { role, body } => {
+                let action = PersonSigningAction::RecoveryTransition;
+                let (key_id, seed, did) = self
+                    .prepare_recovery(role, RolePhase::Current, action)
+                    .await?;
+                self.core.ensure_person(&body.person_id)?;
+                body.validate()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                let input = body
+                    .old_recovery_authority_signing_input()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                self.sign_recovery(
+                    action,
+                    PersonSigningRole::from(role),
+                    &key_id,
+                    &seed,
+                    did,
+                    input,
+                    confirmation,
+                )
+            }
+            PersonRecoverySigningRequest::RecoveryTransitionTargetProof { role, body } => {
+                let action = PersonSigningAction::RecoveryTransition;
+                let (key_id, seed, did) = self
+                    .prepare_recovery(role, RolePhase::TargetProof, action)
+                    .await?;
+                self.core.ensure_person(&body.person_id)?;
+                if body.new_recovery_authority != did {
+                    return Err(ProfileVaultError::signing(
+                        "new_recovery_authority does not match the target R role",
+                    ));
+                }
+                body.validate()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                let input = body
+                    .new_recovery_authority_signing_input()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                self.sign_recovery(
+                    action,
+                    PersonSigningRole::from(role),
+                    &key_id,
+                    &seed,
+                    did,
+                    input,
+                    confirmation,
+                )
+            }
+            PersonRecoverySigningRequest::CancelReservation { role, object } => {
+                let action = PersonSigningAction::CancelReservation;
+                let required = match object.reservation_kind {
+                    ReservationKind::Enrollment => RolePhase::Initial,
+                    ReservationKind::Migration => RolePhase::Current,
+                };
+                let (key_id, seed, did) = self.prepare_recovery(role, required, action).await?;
+                if !object.signature.is_empty() {
+                    return Err(ProfileVaultError::signing(
+                        "cancel_reservation object must not already contain a signature",
+                    ));
+                }
+                self.core.ensure_person(&object.person_id)?;
+                let input = object
+                    .signing_input()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                self.sign_recovery(
+                    action,
+                    PersonSigningRole::from(role),
+                    &key_id,
+                    &seed,
+                    did,
+                    input,
+                    confirmation,
+                )
+            }
+            PersonRecoverySigningRequest::PersonDeletion { role, object } => {
+                let action = PersonSigningAction::PersonDeletion;
+                let (key_id, seed, did) = self
+                    .prepare_recovery(role, RolePhase::Current, action)
+                    .await?;
+                if !object.host_key_signature.is_empty()
+                    || !object.recovery_authority_signature.is_empty()
+                {
+                    return Err(ProfileVaultError::signing(
+                        "person_deletion object must not already contain a signature",
+                    ));
+                }
+                object
+                    .body
+                    .validate()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                self.core.ensure_person(&object.body.person_id)?;
+                let input = object
+                    .body
+                    .recovery_authority_signing_input()
+                    .map_err(|error| ProfileVaultError::signing(error.to_string()))?;
+                self.sign_recovery(
+                    action,
+                    PersonSigningRole::from(role),
+                    &key_id,
+                    &seed,
+                    did,
+                    input,
+                    confirmation,
+                )
+            }
+        }
     }
 
     /// Opens one collection K_unlock handle. The returned handle remains guard-checked and does
@@ -2116,23 +3164,141 @@ impl PersonSigner {
         })
     }
 
-    async fn sign_with_recovery_seed(
+    async fn prepare_authority(
         &self,
-        key_id: &ProfileKeyId,
-        signing_input: &[u8],
-    ) -> Result<Signature, ProfileVaultError> {
-        self.core.ensure_open()?;
-        let bytes = self.core.load_secret_bytes(key_id, 32).await?;
+        role: PersonAuthorityRole,
+        required: RolePhase,
+        action: PersonSigningAction,
+    ) -> Result<(ProfileKeyId, String), ProfileVaultError> {
+        if role.phase()? != required {
+            return Err(ProfileVaultError::signing(format!(
+                "action {} requires a different Person authority role phase",
+                action.as_str()
+            )));
+        }
+        let key_id = ProfileKeyId::person_authority(&self.person_id, role.index())?;
+        let public = self.core.public_key(&key_id, KeyAlgorithm::Ed25519).await?;
+        Ok((key_id, encode_did_key(&public)))
+    }
+
+    async fn prepare_recovery(
+        &self,
+        role: PersonRecoveryRole,
+        required: RolePhase,
+        action: PersonSigningAction,
+    ) -> Result<(ProfileKeyId, Zeroizing<[u8; 32]>, String), ProfileVaultError> {
+        if role.phase()? != required {
+            return Err(ProfileVaultError::signing(format!(
+                "action {} requires a different recovery authority role phase",
+                action.as_str()
+            )));
+        }
+        let key_id = ProfileKeyId::person_recovery(&self.person_id, role.index())?;
+        let bytes = self.core.load_secret_bytes(&key_id, 32).await?;
         let seed = seed_from_bytes(&bytes, "recovery authority seed")?;
-        let public_key = ed25519::public_key_from_seed(&seed);
-        let signature = ed25519::sign_with_seed(&seed, signing_input);
-        self.core.ensure_open()?;
-        if signature.len() != 64 || !ed25519::verify(&public_key, signing_input, &signature) {
+        let did = encode_did_key(&ed25519::public_key_from_seed(&seed));
+        Ok((key_id, seed, did))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn sign_authority(
+        &self,
+        action: PersonSigningAction,
+        role: PersonSigningRole,
+        key_id: &ProfileKeyId,
+        authority_did: String,
+        signing_input: Vec<u8>,
+        confirmation: &ConfirmationReference,
+    ) -> Result<PersonSignature, ProfileVaultError> {
+        let object_digest = digest_signing_input(&signing_input);
+        self.sign_authority_with_digest(
+            action,
+            role,
+            key_id,
+            authority_did,
+            signing_input,
+            object_digest,
+            confirmation,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn sign_authority_with_digest(
+        &self,
+        action: PersonSigningAction,
+        role: PersonSigningRole,
+        key_id: &ProfileKeyId,
+        authority_did: String,
+        signing_input: Vec<u8>,
+        object_digest: String,
+        confirmation: &ConfirmationReference,
+    ) -> Result<PersonSignature, ProfileVaultError> {
+        let signature = self
+            .core
+            .sign_with_platform_key(key_id, &signing_input)
+            .await?;
+        Ok(person_signature_result(
+            signature,
+            action,
+            role,
+            authority_did,
+            object_digest,
+            PersonSigningContext::Profile(self.core.profile_ref.clone()),
+            confirmation,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_recovery(
+        &self,
+        action: PersonSigningAction,
+        role: PersonSigningRole,
+        _key_id: &ProfileKeyId,
+        seed: &[u8; 32],
+        authority_did: String,
+        signing_input: Vec<u8>,
+        confirmation: &ConfirmationReference,
+    ) -> Result<PersonSignature, ProfileVaultError> {
+        let public = ed25519::public_key_from_seed(seed);
+        let signature = ed25519::sign_with_seed(seed, &signing_input);
+        if signature.len() != 64 || !ed25519::verify(&public, &signing_input, &signature) {
             return Err(ProfileVaultError::InvalidPlatformKey(
                 "recovery authority signature did not verify".into(),
             ));
         }
-        Ok(Signature(signature))
+        self.core.ensure_open()?;
+        let object_digest = digest_signing_input(&signing_input);
+        Ok(person_signature_result(
+            Signature(signature),
+            action,
+            role,
+            authority_did,
+            object_digest,
+            PersonSigningContext::Profile(self.core.profile_ref.clone()),
+            confirmation,
+        ))
+    }
+}
+
+fn person_signature_result(
+    signature: Signature,
+    action: PersonSigningAction,
+    role: PersonSigningRole,
+    authority_did: String,
+    object_digest: String,
+    signing_context: PersonSigningContext,
+    confirmation: &ConfirmationReference,
+) -> PersonSignature {
+    PersonSignature {
+        signature_hex: hex::encode(&signature.0),
+        signature,
+        action,
+        role,
+        authority_did,
+        object_digest,
+        signing_context,
+        confirmation_reference: confirmation.clone(),
     }
 }
 
@@ -2192,26 +3358,39 @@ impl fmt::Debug for CollectionUnlockHandle {
     }
 }
 
-fn canonical_signing_input(domain: &str, object: &Value) -> Result<Vec<u8>, ProfileVaultError> {
-    if !object.is_object() {
-        return Err(ProfileVaultError::signing(
-            "unsigned object must be a canonical JSON object",
+fn filter_inventory_for_profile(
+    profile_id: &ProfileId,
+    mut inventory: ProfileVaultInventory,
+) -> Result<ProfileVaultInventory, ProfileVaultError> {
+    if &inventory.profile_id != profile_id {
+        return Err(ProfileVaultError::InvalidPlatformInventory(
+            "inventory profile_id does not equal the requested Profile".into(),
         ));
     }
-    let canonical = canonical_json(object);
-    let mut bytes = Vec::with_capacity(domain.len() + 1 + canonical.len());
-    bytes.extend_from_slice(domain.as_bytes());
-    bytes.push(0);
-    bytes.extend_from_slice(canonical.as_bytes());
-    Ok(bytes)
+    inventory
+        .key_aliases
+        .retain(|alias| alias.profile_id() == profile_id);
+    inventory
+        .wrap_aliases
+        .retain(|alias| alias.profile_id() == profile_id);
+    inventory
+        .unknown_aliases
+        .retain(|alias| alias.profile_id() == profile_id);
+    inventory
+        .secret_refs
+        .retain(|secret| secret.profile_id() == profile_id);
+    inventory
+        .artifacts
+        .retain(|artifact| artifact.profile_id() == profile_id);
+    Ok(inventory)
 }
 
 /// Exact-profile administrative capability for the App-root cleanup/recovery path only.
 ///
 /// This is intentionally not reachable from Host or Person capabilities. It can enumerate only
-/// this Profile's fixed trust KeyIDs, delete one exact key, destroy this Profile, and export the
-/// single allowlisted current Person recovery seed for an identity-backup flow. It cannot export
-/// HostSeed, HostKey, Person authority A, address keys, K_unlock, wrapping keys or mail secrets.
+/// this Profile's fixed trust KeyIDs, inspect the complete platform cleanup inventory, delete one
+/// exact key, destroy this Profile, and export the single allowlisted current Person recovery seed
+/// for an identity-backup flow.
 pub struct ProfileAdminOnly {
     core: Arc<ProfileVaultCore>,
 }
@@ -2224,9 +3403,6 @@ impl ProfileAdminOnly {
     }
 
     /// Enumerates this Profile's fixed KeyIDs, optionally filtered by domain and storage class.
-    ///
-    /// Entries returned by the platform for any other Profile are ignored again here. There is no
-    /// API that returns a global list across Profiles.
     pub async fn list_own_key_ids(
         &self,
         domain: Option<ProfileKeyDomain>,
@@ -2270,6 +3446,16 @@ impl ProfileAdminOnly {
         Ok(ids)
     }
 
+    /// Returns the complete exact-profile cleanup inventory (trust aliases, wrapping aliases,
+    /// unknown exact-prefix aliases, secret entries and sidecar/file artifacts).
+    pub async fn profile_inventory(&self) -> Result<ProfileVaultInventory, ProfileVaultError> {
+        self.core.ensure_open()?;
+        let profile_id = self.core.profile_ref.profile_id().clone();
+        let inventory = self.core.platform.profile_inventory(&profile_id).await?;
+        self.core.ensure_open()?;
+        filter_inventory_for_profile(&profile_id, inventory)
+    }
+
     /// Deletes exactly one Profile-scoped fixed KeyID.
     pub async fn delete_key(&self, key_id: &ProfileKeyId) -> Result<(), ProfileVaultError> {
         self.core.ensure_open()?;
@@ -2287,34 +3473,59 @@ impl ProfileAdminOnly {
         Ok(())
     }
 
-    /// Destroys every key alias, wrapping/mail alias and sidecar for exactly this Profile.
+    /// Destroys every alias, wrapping/mail key, unknown exact-prefix alias and profile-owned
+    /// sidecar/file for exactly this Profile.
     ///
-    /// The platform must implement the exact-prefix cleanup contract. After the adapter reports
-    /// success, this method verifies that no exact-profile trust entries remain, then closes the
-    /// runtime guard. If cleanup is incomplete, the guard remains open so the App can record
-    /// `delete_pending` and retry; other Profiles are unaffected.
+    /// After the adapter reports success this method independently checks both the complete
+    /// platform inventory and the trust-key/secret lists. Any remaining own entry returns
+    /// `CleanupIncomplete` and leaves the runtime guard open for retry. The guard is rechecked
+    /// after every platform await; a generation advance or close during cleanup is never followed
+    /// by closing the newer guard.
     pub async fn destroy_profile(&self) -> Result<(), ProfileVaultError> {
         self.core.ensure_open()?;
         let profile_id = self.core.profile_ref.profile_id().clone();
         self.core.platform.destroy_profile(&profile_id).await?;
-        let mut remaining = 0usize;
-        for alias in self.core.platform.list_key_aliases(&profile_id).await? {
-            if alias.profile_id() == &profile_id {
-                remaining += 1;
-            }
+
+        let mut guard_error = self.core.ensure_open().err();
+        let inventory = self.core.platform.profile_inventory(&profile_id).await?;
+        if guard_error.is_none() {
+            guard_error = self.core.ensure_open().err();
         }
-        for secret in self.core.platform.list_secret_refs(&profile_id).await? {
-            if secret.profile_id() == &profile_id {
-                remaining += 1;
-            }
+        let aliases = self.core.platform.list_key_aliases(&profile_id).await?;
+        if guard_error.is_none() {
+            guard_error = self.core.ensure_open().err();
         }
-        if remaining != 0 {
+        let secrets = self.core.platform.list_secret_refs(&profile_id).await?;
+        if guard_error.is_none() {
+            guard_error = self.core.ensure_open().err();
+        }
+
+        let inventory = filter_inventory_for_profile(&profile_id, inventory)?;
+        let remaining_aliases = aliases
+            .iter()
+            .filter(|alias| alias.profile_id() == &profile_id)
+            .count();
+        let remaining_secrets = secrets
+            .iter()
+            .filter(|secret| secret.profile_id() == &profile_id)
+            .count();
+        let inventory_empty = inventory.is_empty();
+        if !inventory_empty || remaining_aliases != 0 || remaining_secrets != 0 {
             return Err(ProfileVaultError::CleanupIncomplete(format!(
-                "{remaining} trust-vault entries remain for Profile {profile_id}"
+                "Profile {profile_id} still has key aliases {}, wrapping aliases {}, unknown aliases {}, secret refs {}, artifacts {}; trust lists report {} key(s) and {} secret(s)",
+                inventory.key_aliases.len(),
+                inventory.wrap_aliases.len(),
+                inventory.unknown_aliases.len(),
+                inventory.secret_refs.len(),
+                inventory.artifacts.len(),
+                remaining_aliases,
+                remaining_secrets,
             )));
         }
-        write_guard_state(&self.core.guard).open = false;
-        Ok(())
+        if let Some(error) = guard_error {
+            return Err(error);
+        }
+        close_guard_if_current(&self.core.guard, &self.core.profile_ref)
     }
 
     /// Exports the only ordinary identity-backup KeyVault allowlist entry: the current Person
@@ -2323,19 +3534,16 @@ impl ProfileAdminOnly {
     /// The caller must pass a `PersonRecoveryRole::Current { index }` that it has verified against
     /// the current signed PCS. Initial and target-proof roles are rejected. No HostSeed, Person
     /// authority A, address, K_unlock, wrapping or mail material is reachable through this method.
-    /// The App identity-backup layer must additionally verify that the returned seed derives the
-    /// current PCS R, bind the exact PCS/collection binding, and never include K_unlock.
     pub async fn export_backup_entries(
         &self,
         current_recovery: PersonRecoveryRole,
-        person_id: &PersonId,
     ) -> Result<Vec<ProfileBackupKeyEntry>, ProfileVaultError> {
         let PersonRecoveryRole::Current { index } = current_recovery else {
             return Err(ProfileVaultError::InvalidRecoveryExportRole(
                 current_recovery.as_token().into(),
             ));
         };
-        let key_id = ProfileKeyId::person_recovery(person_id, index)?;
+        let key_id = ProfileKeyId::person_recovery(&self.core.person_id, index)?;
         if !key_id.is_recovery_seed() {
             return Err(ProfileVaultError::InvalidKeyOperation(
                 "only a Person recovery authority seed is allowlisted".into(),
@@ -2356,12 +3564,12 @@ impl fmt::Debug for ProfileAdminOnly {
         formatter
             .debug_struct("ProfileAdminOnly")
             .field("profile_ref", &self.core.profile_ref)
+            .field("person_id", &self.core.person_id)
             .finish_non_exhaustive()
     }
 }
 
-/// One entry of the ordinary identity-backup KeyVault allowlist. It is exactly a Person recovery
-/// authority seed and its fixed KeyID. It is deliberately not serializable as a profile export.
+/// One entry of the ordinary identity-backup KeyVault allowlist.
 pub struct ProfileBackupKeyEntry {
     /// Fixed `person-recovery/<pid32>/r<n>` KeyID.
     pub key_id: ProfileKeyId,
@@ -2405,6 +3613,61 @@ impl RestoreJobId {
 impl fmt::Display for RestoreJobId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
+    }
+}
+
+/// Consuming one-import wrapper for the old recovery seed extracted from an identity backup.
+///
+/// It is not `Clone` and exposes no seed bytes. Moving it into [`RecoveryImportContext`] consumes
+/// it; re-import requires a fresh backup-payload seed. The App must never clone the source
+/// `RecoveryAuthoritySeed` before this one-way conversion.
+///
+/// ```compile_fail
+/// use did_sdk::profile_keyvault::{
+///     RecoveryImportBinding, RecoveryImportContext, RecoveryImportSeed,
+/// };
+/// fn reuse(
+///     seed: RecoveryImportSeed,
+///     binding: RecoveryImportBinding,
+///     old_pcs: &did_sdk::person_control::PersonControlState,
+/// ) {
+///     let _ = RecoveryImportContext::new(seed, binding.clone(), old_pcs);
+///     let _ = RecoveryImportContext::new(seed, binding, old_pcs);
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use did_sdk::profile_keyvault::RecoveryImportSeed;
+/// fn duplicate(seed: RecoveryImportSeed) {
+///     let _ = seed.clone();
+/// }
+/// ```
+pub struct RecoveryImportSeed(Zeroizing<[u8; 32]>);
+
+impl RecoveryImportSeed {
+    /// Consumes a backup-payload recovery seed and takes ownership of its zeroizing bytes.
+    #[must_use]
+    pub fn from_backup_seed(seed: RecoveryAuthoritySeed) -> Self {
+        Self(seed.into_recovery_bytes())
+    }
+
+    fn public_did(&self) -> String {
+        encode_did_key(&ed25519::public_key_from_seed(&self.0))
+    }
+
+    /// Explicitly destroys the imported seed.
+    pub fn destroy(self) {}
+}
+
+impl From<RecoveryAuthoritySeed> for RecoveryImportSeed {
+    fn from(seed: RecoveryAuthoritySeed) -> Self {
+        Self::from_backup_seed(seed)
+    }
+}
+
+impl fmt::Debug for RecoveryImportSeed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("RecoveryImportSeed(<redacted>)")
     }
 }
 
@@ -2566,64 +3829,18 @@ fn validate_hia_field(field: &str, value: &str) -> Result<(), ProfileVaultError>
     Ok(())
 }
 
-/// Closed imported-old-R actions accepted by one RestoreJob context.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ImportedRecoveryAction {
-    /// Migration HostReservation body current-source-recovery slot.
-    MigrationReservation,
-    /// RecoveryTransition v2 body old-recovery-authority slot.
-    RecoveryTransition,
-}
-
-impl ImportedRecoveryAction {
-    /// The owning action token.
-    #[must_use]
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::MigrationReservation => "migration_reservation",
-            Self::RecoveryTransition => "recovery_transition",
-        }
-    }
-
-    fn signing_domain(self) -> &'static str {
-        match self {
-            Self::MigrationReservation => HOST_RESERVATION_CURRENT_RECOVERY_AUTHORITY_DOMAIN,
-            Self::RecoveryTransition => RECOVERY_TRANSITION_V2_OLD_RECOVERY_AUTHORITY_DOMAIN,
-        }
-    }
-}
-
-/// Signing request for the imported old-R `migration_reservation`/`recovery_transition` slots.
-pub struct ImportedRecoverySigningRequest<'a> {
-    /// Closed imported action.
-    pub action: ImportedRecoveryAction,
-    /// Root RestoreJob identifier; must match the context binding.
-    pub restore_job_id: &'a RestoreJobId,
-    /// Target ProfileRef; must match the context binding.
-    pub target_profile_ref: &'a ProfileRef,
-    /// Exact unsigned canonical object from the owning protocol section.
-    pub unsigned_object: &'a Value,
-}
-
-/// Signing request for the restore-only old-R current-role cancellation exception.
-pub struct RestoreCancelSigningRequest<'a> {
-    /// Root RestoreJob identifier; must match the context binding.
-    pub restore_job_id: &'a RestoreJobId,
-    /// Target ProfileRef; must match the context binding.
-    pub target_profile_ref: &'a ProfileRef,
-    /// Exact unsigned canonical `aimail.host-reservation-cancel/v1` object.
-    pub unsigned_object: &'a Value,
+fn invalid_import(message: impl Into<String>) -> ProfileVaultError {
+    ProfileVaultError::InvalidRecoveryImport(message.into())
 }
 
 /// Root-locked in-memory signing capability for the imported old recovery authority of one
 /// RestoreJob.
 ///
-/// This capability has no KeyVault KeyID, no storage domain, no serialization/export and no
-/// generic signer. It is not `Clone` and its seed is zeroized on drop. It accepts only the exact
-/// imported old-R slots of `migration_reservation` and `recovery_transition` for its one bound
-/// RestoreJob/target, plus the restore-only normal-role `cancel_reservation` exception. The App
-/// root must construct it only after the §5.9 checks and must commit, cancel or abort it
-/// explicitly when the RestoreJob ends.
+/// The capability owns the consuming [`RecoveryImportSeed`] allocation; it has no KeyVault KeyID,
+/// storage domain, serialization/export, clone path or generic signer. It accepts only typed
+/// `HostReservationBody`, `RecoveryTransitionV2Body` and restore-cancel `HostReservationCancel`
+/// values that exactly match its bound RestoreJob/target/old-PCS fields. The App root must
+/// construct it only after the §5.9 checks and must commit, cancel or abort it explicitly.
 ///
 /// ```compile_fail
 /// # use did_sdk::profile_keyvault::RecoveryImportContext;
@@ -2633,29 +3850,55 @@ pub struct RestoreCancelSigningRequest<'a> {
 /// }
 /// ```
 pub struct RecoveryImportContext {
-    old_recovery_seed: Zeroizing<[u8; 32]>,
+    old_recovery_seed: RecoveryImportSeed,
     binding: RecoveryImportBinding,
     #[cfg(test)]
     zeroized: Arc<AtomicBool>,
 }
 
 impl RecoveryImportContext {
-    /// Creates the one-RestoreJob context from the allowlisted imported recovery seed and a
-    /// validated binding. The seed's public DID must equal `binding.old_recovery_authority`.
+    /// Consumes one imported old-R seed and binds it to one RestoreJob/old-PCS/target.
+    ///
+    /// The seed allocation is moved, not copied. Reuse of the same [`RecoveryImportSeed`] is a
+    /// compile-time error; a fresh signature after commit/cancel/abort/drop requires importing a
+    /// fresh seed from the identity backup.
+    ///
+    /// `old_person_control_state` must be the old PCS freshly verified by the App against the
+    /// current chain. This method checks its full authority projection (PersonID, old HostID,
+    /// HostKeyBinding hash, HIA ID, old Person authority, old recovery authority, epoch and state
+    /// digest) against the binding before accepting the seed. Rechecking that the old chain PCS
+    /// is still current at signature time remains an App currentness prerequisite.
     pub fn new(
-        old_recovery_seed: &RecoveryAuthoritySeed,
+        old_recovery_seed: RecoveryImportSeed,
         binding: RecoveryImportBinding,
+        old_person_control_state: &PersonControlState,
     ) -> Result<Self, ProfileVaultError> {
         binding.validate()?;
-        let seed = old_recovery_seed.copy_for_recovery();
-        let did = encode_did_key(&ed25519::public_key_from_seed(&seed));
+        old_person_control_state
+            .validate()
+            .map_err(|error| invalid_import(format!("old PCS: {error}")))?;
+        let old_host = &old_person_control_state.active_host;
+        let fields_match = old_person_control_state.person_id == binding.old_person_id.as_str()
+            && old_host.host_id == binding.old_host_id
+            && old_host.host_key_binding_hash == binding.old_host_key_binding_hash
+            && old_host.hia_id == binding.old_hia_id
+            && old_host.person_authority == binding.old_person_authority
+            && old_person_control_state.recovery_authority == binding.old_recovery_authority
+            && old_person_control_state.epoch == binding.old_person_control_epoch
+            && old_person_control_state.state_digest == binding.old_person_control_state_digest;
+        if !fields_match {
+            return Err(invalid_import(
+                "old PersonControlState does not match the RecoveryImportBinding",
+            ));
+        }
+        let did = old_recovery_seed.public_did();
         if did != binding.old_recovery_authority {
-            return Err(ProfileVaultError::InvalidRecoveryImport(
-                "imported recovery seed does not derive the bound old recovery authority".into(),
+            return Err(invalid_import(
+                "imported recovery seed does not derive the bound old recovery authority",
             ));
         }
         Ok(Self {
-            old_recovery_seed: seed,
+            old_recovery_seed,
             binding,
             #[cfg(test)]
             zeroized: Arc::new(AtomicBool::new(false)),
@@ -2668,30 +3911,192 @@ impl RecoveryImportContext {
         &self.binding
     }
 
-    /// Signs the exact imported old-R current-source slot for this RestoreJob's
-    /// `migration_reservation` or `recovery_transition`.
-    pub fn sign_imported_current_recovery_authority(
+    /// Signs the current-source-recovery slot of this RestoreJob's migration HostReservation.
+    pub fn sign_migration_reservation(
         &self,
-        request: ImportedRecoverySigningRequest<'_>,
-    ) -> Result<Signature, ProfileVaultError> {
-        self.check_request_binding(request.restore_job_id, request.target_profile_ref)?;
-        let signing_input =
-            canonical_signing_input(request.action.signing_domain(), request.unsigned_object)?;
-        self.sign(&signing_input)
+        body: &HostReservationBody,
+        confirmation: &ConfirmationReference,
+    ) -> Result<PersonSignature, ProfileVaultError> {
+        if body.kind != ReservationKind::Migration {
+            return Err(invalid_import(
+                "migration HostReservation body must have kind migration",
+            ));
+        }
+        body.validate()
+            .map_err(|error| invalid_import(error.to_string()))?;
+        if body.person_id != self.binding.old_person_id.as_str() {
+            return Err(invalid_import(
+                "HostReservation person_id does not match the bound old PersonID",
+            ));
+        }
+        if body.host_id != self.binding.target_host_id {
+            return Err(invalid_import(
+                "HostReservation host_id does not match the bound target HostID",
+            ));
+        }
+        if body.host_key_binding_hash != self.binding.target_host_key_binding_hash {
+            return Err(invalid_import(
+                "HostReservation HostKeyBinding hash does not match the bound target HKB",
+            ));
+        }
+        if body.person_authority != self.binding.target_person_authority {
+            return Err(invalid_import(
+                "HostReservation person_authority does not match the bound target A1",
+            ));
+        }
+        if body.recovery_authority != self.binding.target_recovery_authority {
+            return Err(invalid_import(
+                "HostReservation recovery_authority does not match the bound target R1",
+            ));
+        }
+        if body.previous_epoch != Some(self.binding.old_person_control_epoch) {
+            return Err(invalid_import(
+                "HostReservation previous_epoch does not match the bound old PCS epoch",
+            ));
+        }
+        if body.previous_state_digest.as_deref()
+            != Some(self.binding.old_person_control_state_digest.as_str())
+        {
+            return Err(invalid_import(
+                "HostReservation previous_state_digest does not match the bound old PCS digest",
+            ));
+        }
+        let reserved_hia_id = body
+            .reserved_hia_id()
+            .map_err(|error| invalid_import(error.to_string()))?;
+        if reserved_hia_id != self.binding.target_hia_id {
+            return Err(invalid_import(
+                "HostReservation reserved_hia_id does not match the bound target HIA",
+            ));
+        }
+        let input = body
+            .current_recovery_authority_signing_input()
+            .map_err(|error| invalid_import(error.to_string()))?;
+        self.sign(
+            input,
+            PersonSigningAction::MigrationReservation,
+            PersonSigningRole::ImportedCurrentRecoveryAuthority,
+            confirmation,
+        )
     }
 
-    /// Signs the restore-only uncommitted-migration cancellation with the old R seed under the
-    /// normal current-recovery-authority cancel signing domain.
+    /// Signs the old-recovery-authority slot of this RestoreJob's RecoveryTransition v2 body.
+    pub fn sign_recovery_transition(
+        &self,
+        body: &RecoveryTransitionV2Body,
+        confirmation: &ConfirmationReference,
+    ) -> Result<PersonSignature, ProfileVaultError> {
+        body.validate()
+            .map_err(|error| invalid_import(error.to_string()))?;
+        if body.person_id != self.binding.old_person_id.as_str() {
+            return Err(invalid_import(
+                "RecoveryTransition person_id does not match the bound old PersonID",
+            ));
+        }
+        if body.previous_epoch != self.binding.old_person_control_epoch {
+            return Err(invalid_import(
+                "RecoveryTransition previous_epoch does not match the bound old PCS epoch",
+            ));
+        }
+        if body.previous_state_digest != self.binding.old_person_control_state_digest {
+            return Err(invalid_import(
+                "RecoveryTransition previous_state_digest does not match the bound old PCS digest",
+            ));
+        }
+        if body.new_active_host.host_id != self.binding.target_host_id {
+            return Err(invalid_import(
+                "RecoveryTransition new HostID does not match the bound target HostID",
+            ));
+        }
+        if body.new_active_host.host_key_binding_hash != self.binding.target_host_key_binding_hash {
+            return Err(invalid_import(
+                "RecoveryTransition new HostKeyBinding hash does not match the bound target HKB",
+            ));
+        }
+        if body.new_active_host.hia_id != self.binding.target_hia_id {
+            return Err(invalid_import(
+                "RecoveryTransition new HIA ID does not match the bound target HIA",
+            ));
+        }
+        if body.new_active_host.person_authority != self.binding.target_person_authority {
+            return Err(invalid_import(
+                "RecoveryTransition new Person authority does not match the bound target A1",
+            ));
+        }
+        if body.new_recovery_authority != self.binding.target_recovery_authority {
+            return Err(invalid_import(
+                "RecoveryTransition new recovery authority does not match the bound target R1",
+            ));
+        }
+        let input = body
+            .old_recovery_authority_signing_input()
+            .map_err(|error| invalid_import(error.to_string()))?;
+        self.sign(
+            input,
+            PersonSigningAction::RecoveryTransition,
+            PersonSigningRole::ImportedCurrentRecoveryAuthority,
+            confirmation,
+        )
+    }
+
+    /// Signs the restore-only uncommitted-migration cancellation exception using the normal
+    /// current-recovery-authority role token and the RestoreJob signing context.
     pub fn sign_restore_cancel_reservation(
         &self,
-        request: RestoreCancelSigningRequest<'_>,
-    ) -> Result<Signature, ProfileVaultError> {
-        self.check_request_binding(request.restore_job_id, request.target_profile_ref)?;
-        let signing_input = canonical_signing_input(
-            HOST_RESERVATION_CANCEL_SIGNING_DOMAIN,
-            request.unsigned_object,
-        )?;
-        self.sign(&signing_input)
+        object: &HostReservationCancel,
+        confirmation: &ConfirmationReference,
+    ) -> Result<PersonSignature, ProfileVaultError> {
+        if object.reservation_kind != ReservationKind::Migration {
+            return Err(invalid_import(
+                "restore-only cancel_reservation requires a migration cancellation object",
+            ));
+        }
+        if !object.signature.is_empty() {
+            return Err(invalid_import(
+                "cancel_reservation object must not already contain a signature",
+            ));
+        }
+        let input = object
+            .signing_input()
+            .map_err(|error| invalid_import(error.to_string()))?;
+        if object.person_id != self.binding.old_person_id.as_str() {
+            return Err(invalid_import(
+                "cancel_reservation person_id does not match the bound old PersonID",
+            ));
+        }
+        if object.host_id != self.binding.target_host_id {
+            return Err(invalid_import(
+                "cancel_reservation host_id does not match the bound target HostID",
+            ));
+        }
+        if object.host_key_binding_hash != self.binding.target_host_key_binding_hash {
+            return Err(invalid_import(
+                "cancel_reservation HostKeyBinding hash does not match the bound target HKB",
+            ));
+        }
+        if object.previous_epoch != Some(self.binding.old_person_control_epoch) {
+            return Err(invalid_import(
+                "cancel_reservation previous_epoch does not match the bound old PCS epoch",
+            ));
+        }
+        if object.previous_state_digest.as_deref()
+            != Some(self.binding.old_person_control_state_digest.as_str())
+        {
+            return Err(invalid_import(
+                "cancel_reservation previous_state_digest does not match the bound old PCS digest",
+            ));
+        }
+        if object.reserved_hia_id != self.binding.target_hia_id {
+            return Err(invalid_import(
+                "cancel_reservation reserved_hia_id does not match the bound target HIA",
+            ));
+        }
+        self.sign(
+            input,
+            PersonSigningAction::CancelReservation,
+            PersonSigningRole::CurrentRecoveryAuthority { index: None },
+            confirmation,
+        )
     }
 
     /// Explicitly commits and destroys the imported seed.
@@ -2708,39 +4113,36 @@ impl RecoveryImportContext {
         Arc::clone(&self.zeroized)
     }
 
-    fn check_request_binding(
+    fn sign(
         &self,
-        restore_job_id: &RestoreJobId,
-        target_profile_ref: &ProfileRef,
-    ) -> Result<(), ProfileVaultError> {
-        if restore_job_id != &self.binding.restore_job_id {
-            return Err(ProfileVaultError::InvalidRecoveryImport(
-                "RestoreJob ID does not match this RecoveryImportContext".into(),
-            ));
-        }
-        if target_profile_ref != &self.binding.target_profile_ref {
-            return Err(ProfileVaultError::InvalidRecoveryImport(
-                "target ProfileRef does not match this RecoveryImportContext".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn sign(&self, signing_input: &[u8]) -> Result<Signature, ProfileVaultError> {
-        let public = ed25519::public_key_from_seed(&self.old_recovery_seed);
-        let signature = ed25519::sign_with_seed(&self.old_recovery_seed, signing_input);
-        if signature.len() != 64 || !ed25519::verify(&public, signing_input, &signature) {
+        signing_input: Vec<u8>,
+        action: PersonSigningAction,
+        role: PersonSigningRole,
+        confirmation: &ConfirmationReference,
+    ) -> Result<PersonSignature, ProfileVaultError> {
+        let seed = &self.old_recovery_seed.0;
+        let public = ed25519::public_key_from_seed(seed);
+        let signature = ed25519::sign_with_seed(seed, &signing_input);
+        if signature.len() != 64 || !ed25519::verify(&public, &signing_input, &signature) {
             return Err(ProfileVaultError::InvalidPlatformKey(
                 "imported recovery authority signature did not verify".into(),
             ));
         }
-        Ok(Signature(signature))
+        Ok(person_signature_result(
+            Signature(signature),
+            action,
+            role,
+            self.binding.old_recovery_authority.clone(),
+            digest_signing_input(&signing_input),
+            PersonSigningContext::RestoreJob(self.binding.restore_job_id.clone()),
+            confirmation,
+        ))
     }
 }
 
 impl Drop for RecoveryImportContext {
     fn drop(&mut self) {
-        self.old_recovery_seed.zeroize();
+        self.old_recovery_seed.0.zeroize();
         #[cfg(test)]
         self.zeroized.store(true, Ordering::SeqCst);
     }
@@ -2765,14 +4167,24 @@ struct MemoryProfileKeyEntry {
 
 /// Feature-gated in-memory [`ProfileVaultPlatform`] for tests and development only.
 ///
-/// It wraps [`MemoryKeystore`] for platform key handles and a separate in-memory map for opaque
-/// secrets. It is never selected implicitly by [`ProfileKeyVault::open`], is not compiled by a
-/// default production build and must never be installed in the production App.
+/// It wraps [`MemoryKeystore`] for platform key handles and separate in-memory maps for opaque
+/// secrets, wrapping aliases, unknown exact-prefix aliases and artifacts. It is never selected
+/// implicitly, is not compiled by a default production build, and must never be installed in the
+/// production App. Release builds with the `test-profile-keyvault` feature fail compilation.
 #[cfg(any(test, feature = "test-profile-keyvault"))]
 pub struct MemoryProfileVaultPlatform {
     keystore: MemoryKeystore,
     keys: RwLock<HashMap<ProfileVaultKeyAlias, MemoryProfileKeyEntry>>,
     secrets: RwLock<HashMap<ProfileVaultSecretRef, Zeroizing<Vec<u8>>>>,
+    wrap_aliases: RwLock<BTreeSet<ProfileVaultWrapAlias>>,
+    unknown_aliases: RwLock<BTreeSet<ProfileVaultUnclassifiedAlias>>,
+    artifacts: RwLock<BTreeSet<ProfileVaultArtifact>>,
+    #[cfg(test)]
+    retained_artifacts: RwLock<BTreeSet<ProfileVaultArtifact>>,
+    #[cfg(test)]
+    fail_generate_after_store: RwLock<Option<ProfileKeyClass>>,
+    #[cfg(test)]
+    fail_delete_once: RwLock<Option<ProfileKeyClass>>,
 }
 
 #[cfg(any(test, feature = "test-profile-keyvault"))]
@@ -2784,7 +4196,99 @@ impl MemoryProfileVaultPlatform {
             keystore: MemoryKeystore::new(),
             keys: RwLock::new(HashMap::new()),
             secrets: RwLock::new(HashMap::new()),
+            wrap_aliases: RwLock::new(BTreeSet::new()),
+            unknown_aliases: RwLock::new(BTreeSet::new()),
+            artifacts: RwLock::new(BTreeSet::new()),
+            #[cfg(test)]
+            retained_artifacts: RwLock::new(BTreeSet::new()),
+            #[cfg(test)]
+            fail_generate_after_store: RwLock::new(None),
+            #[cfg(test)]
+            fail_delete_once: RwLock::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_cleanup_artifacts_for_test(&self, profile_id: &ProfileId) {
+        let mut wrap_aliases = self
+            .wrap_aliases
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        for kind in [
+            ProfileVaultWrapKind::Host,
+            ProfileVaultWrapKind::Person,
+            ProfileVaultWrapKind::MailCredential,
+        ] {
+            wrap_aliases.insert(ProfileVaultWrapAlias::new(profile_id.clone(), kind));
+        }
+        drop(wrap_aliases);
+        self.unknown_aliases
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(ProfileVaultUnclassifiedAlias {
+                profile_id: profile_id.clone(),
+                alias: format!("aimail-profile-v1:{profile_id}:legacy-unknown"),
+            });
+        let mut artifacts = self
+            .artifacts
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        for (path, kind) in [
+            (
+                "keystore/host-secrets.json",
+                ProfileVaultArtifactKind::SecretSidecar,
+            ),
+            (
+                "keystore/person-secrets.json",
+                ProfileVaultArtifactKind::SecretSidecar,
+            ),
+            (
+                "credentials/mail.json",
+                ProfileVaultArtifactKind::CredentialFile,
+            ),
+        ] {
+            artifacts.insert(ProfileVaultArtifact {
+                profile_id: profile_id.clone(),
+                path: path.to_string(),
+                kind,
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retain_artifact_for_test(&self, artifact: ProfileVaultArtifact) {
+        self.artifacts
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(artifact.clone());
+        self.retained_artifacts
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(artifact);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_retained_artifacts_for_test(&self, profile_id: &ProfileId) {
+        self.retained_artifacts
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|artifact| artifact.profile_id() != profile_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_generate_after_store_for_test(&self, class: ProfileKeyClass) {
+        *self
+            .fail_generate_after_store
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(class);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_delete_for_test(&self, class: ProfileKeyClass) {
+        *self
+            .fail_delete_once
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(class);
     }
 }
 
@@ -2812,7 +4316,7 @@ impl fmt::Debug for MemoryProfileVaultPlatform {
                     .map(|secrets| secrets.len())
                     .unwrap_or(0),
             )
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -2870,6 +4374,27 @@ impl ProfileVaultPlatform for MemoryProfileVaultPlatform {
         if !inserted {
             let _ = self.keystore.delete(&internal).await;
             return Err(KeyVaultError::KeyAlreadyExists(alias.as_str()));
+        }
+        #[cfg(test)]
+        {
+            let key_class = alias.key_id().class();
+            let fail = {
+                let mut flag = self
+                    .fail_generate_after_store
+                    .write()
+                    .unwrap_or_else(|error| error.into_inner());
+                if *flag == Some(key_class) {
+                    *flag = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if fail {
+                return Err(KeyVaultError::SigningFailed(
+                    "injected post-store generate failure".into(),
+                ));
+            }
         }
         Ok(public)
     }
@@ -2974,6 +4499,27 @@ impl ProfileVaultPlatform for MemoryProfileVaultPlatform {
     }
 
     async fn delete_key(&self, alias: &ProfileVaultKeyAlias) -> Result<(), KeyVaultError> {
+        #[cfg(test)]
+        {
+            let key_class = alias.key_id().class();
+            let fail = {
+                let mut flag = self
+                    .fail_delete_once
+                    .write()
+                    .unwrap_or_else(|error| error.into_inner());
+                if *flag == Some(key_class) {
+                    *flag = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if fail {
+                return Err(KeyVaultError::SigningFailed(
+                    "injected delete failure".into(),
+                ));
+            }
+        }
         let internal = self
             .keys
             .write()
@@ -3027,6 +4573,61 @@ impl ProfileVaultPlatform for MemoryProfileVaultPlatform {
         Ok(refs)
     }
 
+    async fn profile_inventory(
+        &self,
+        profile_id: &ProfileId,
+    ) -> Result<ProfileVaultInventory, KeyVaultError> {
+        let mut key_aliases: Vec<_> = self
+            .keys
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .keys()
+            .filter(|alias| alias.profile_id() == profile_id)
+            .cloned()
+            .collect();
+        key_aliases.sort_by_key(ProfileVaultKeyAlias::as_str);
+        let mut secret_refs: Vec<_> = self
+            .secrets
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .keys()
+            .filter(|secret_ref| secret_ref.profile_id() == profile_id)
+            .cloned()
+            .collect();
+        secret_refs.sort_by_key(|secret_ref| {
+            format!("{}:{}", secret_ref.profile_id(), secret_ref.key_id())
+        });
+        Ok(ProfileVaultInventory {
+            profile_id: profile_id.clone(),
+            key_aliases,
+            wrap_aliases: self
+                .wrap_aliases
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter()
+                .filter(|alias| alias.profile_id() == profile_id)
+                .cloned()
+                .collect(),
+            unknown_aliases: self
+                .unknown_aliases
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter()
+                .filter(|alias| alias.profile_id() == profile_id)
+                .cloned()
+                .collect(),
+            secret_refs,
+            artifacts: self
+                .artifacts
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter()
+                .filter(|artifact| artifact.profile_id() == profile_id)
+                .cloned()
+                .collect(),
+        })
+    }
+
     async fn destroy_profile(&self, profile_id: &ProfileId) -> Result<(), KeyVaultError> {
         let internal_ids: Vec<KeyId> = {
             let mut keys = self.keys.write().unwrap_or_else(|error| error.into_inner());
@@ -3050,6 +4651,37 @@ impl ProfileVaultPlatform for MemoryProfileVaultPlatform {
             .write()
             .unwrap_or_else(|error| error.into_inner())
             .retain(|secret_ref, _| secret_ref.profile_id() != profile_id);
+        self.wrap_aliases
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|alias| alias.profile_id() != profile_id);
+        self.unknown_aliases
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|alias| alias.profile_id() != profile_id);
+        let mut artifacts = self
+            .artifacts
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        #[cfg(test)]
+        let retained = self
+            .retained_artifacts
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        artifacts.retain(|artifact| {
+            if artifact.profile_id() != profile_id {
+                return true;
+            }
+            #[cfg(test)]
+            {
+                retained.contains(artifact)
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        });
         Ok(())
     }
 }
@@ -3059,24 +4691,23 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
-    use crate::backup_v2::RecoveryAuthoritySeed;
-    use crate::host::HostRef;
+    use crate::backup_authorization::{
+        BackupAuthorizationOperation, BackupCapability, BackupHttpMethod, BackupPayloadClass,
+        PERSON_BACKUP_AUTHORIZATION_PROFILE,
+    };
+    use crate::backup_v2::identity_snapshot_ref;
+    use crate::host::{HOST_KEY_BINDING_PROFILE, HOST_ROOT_SCHEME, HostRef};
     use crate::host_lifecycle::{
-        HOST_RESERVATION_CANCEL_SIGNING_DOMAIN, HOST_RESERVATION_CURRENT_RECOVERY_AUTHORITY_DOMAIN,
-        HOST_RESERVATION_PERSON_AUTHORITY_DOMAIN, HOST_RESERVATION_RECOVERY_AUTHORITY_DOMAIN,
-        RECOVERY_TRANSITION_V2_OLD_RECOVERY_AUTHORITY_DOMAIN,
-        RECOVERY_TRANSITION_V2_PERSON_AUTHORITY_DOMAIN,
-        RECOVERY_TRANSITION_V2_RECOVERY_AUTHORITY_DOMAIN,
+        HOST_RESERVATION_CANCEL_PROFILE, HOST_RESERVATION_PROFILE,
+        PROVIDER_RESERVATION_AUTHORIZATION_PROFILE, ProviderReservationAuthorization,
+        ReservationKind,
     };
     use crate::keyvault_core::crypto::blake2::blake2b256;
-    use crate::person_control::PERSON_DELETION_RECOVERY_AUTHORITY_DOMAIN;
-    use crate::recovery_factor::KUnlock;
-    use crate::service_v2::{
-        PROVIDER_CREDENTIAL_ACCEPTANCE_SIGNING_DOMAIN,
-        PROVIDER_RESERVATION_AUTHORIZATION_PERSON_AUTHORITY_DOMAIN,
-        PROVIDER_RESERVATION_AUTHORIZATION_RECOVERY_AUTHORITY_DOMAIN,
-        SERVICE_CONFIRMATION_PERSON_CONSENT_SIGNING_DOMAIN,
-    };
+    use crate::keyvault_core::sd::base64url_encode;
+    use crate::person::PersonRelationshipScope;
+    use crate::person_control::{PersonActiveHost, PersonControlState, PersonDeletionBody};
+    use crate::profile::PERSON_IDENTITY_CREDENTIAL_PROFILE;
+    use crate::service_v2::SERVICE_CONFIRMATION_PERSON_CONSENT_PROFILE;
     use serde_json::json;
     use std::sync::atomic::Ordering;
 
@@ -3085,7 +4716,6 @@ mod tests {
     const PERSON_A: &str = "person:11111111111111111111111111111111";
     const PERSON_B: &str = "person:22222222222222222222222222222222";
     const LOCAL: &str = "0123456789abcdef0123456789abcdef";
-    const HOST_ROOT_HASH: [u8; 32] = [0x71; 32];
 
     fn profile(value: &str) -> ProfileId {
         ProfileId::parse(value).unwrap()
@@ -3099,120 +4729,541 @@ mod tests {
         ProfileGeneration::new(value).unwrap()
     }
 
-    fn platform() -> Arc<dyn ProfileVaultPlatform> {
-        Arc::new(MemoryProfileVaultPlatform::new())
+    fn nonce(tag: u8) -> String {
+        format!("{tag:02x}").repeat(32)
     }
 
-    fn open_profile(
-        platform: Arc<dyn ProfileVaultPlatform>,
-        profile_id: ProfileId,
-        generation_value: u64,
-    ) -> (ProfileRefGuard, ProfileKeyVault) {
-        let guard = ProfileRefGuard::open(ProfileRef::new(
-            profile_id.clone(),
-            generation(generation_value),
-        ));
-        let vault =
-            ProfileKeyVault::open(platform, profile_id, generation(generation_value), &guard)
-                .unwrap();
-        (guard, vault)
-    }
-
-    fn hash(label: &[u8]) -> String {
+    fn digest(label: &[u8]) -> String {
         format!("blake2b:{}", hex::encode(blake2b256(label)))
     }
 
-    fn hia(byte: u8) -> String {
-        format!("0x{}", format!("{byte:02x}").repeat(32))
+    fn did_from_seed(tag: u8) -> String {
+        encode_did_key(&ed25519::public_key_from_seed(&[tag; 32]))
     }
 
-    fn ed_did(seed: &[u8; 32]) -> String {
-        encode_did_key(&ed25519::public_key_from_seed(seed))
+    fn hia(tag: u8) -> String {
+        format!("0x{}", format!("{tag:02x}").repeat(32))
     }
 
-    fn key_set(ids: Vec<ProfileKeyId>) -> BTreeSet<ProfileKeyId> {
-        ids.into_iter().collect()
+    fn confirmation() -> ConfirmationReference {
+        ConfirmationReference::new("cfm_test_one_use").unwrap()
     }
 
-    fn canonical_input(domain: &str, object: &Value) -> Vec<u8> {
-        let mut bytes = domain.as_bytes().to_vec();
-        bytes.push(0);
-        bytes.extend_from_slice(canonical_json(object).as_bytes());
-        bytes
+    struct ProfileFixture {
+        profile_id: ProfileId,
+        person_id: PersonId,
+        guard: ProfileRefGuard,
+        vault: ProfileKeyVault,
+        platform: Arc<MemoryProfileVaultPlatform>,
+        host_binding: HostKeyBinding,
+        host_root_hash: [u8; 32],
+        a0: PersonPublicKey,
+        a1: PersonPublicKey,
+        r0: PersonPublicKey,
+        r1: PersonPublicKey,
     }
 
-    async fn assert_authority_case(
-        signer: &PersonSigner,
-        role: PersonAuthorityRole,
-        action: PersonAuthorityAction,
-        domain: &str,
-        public_key: &[u8; 32],
-        object: &Value,
-    ) {
-        let signature = signer
-            .authorize(PersonAuthoritySigningRequest {
-                action,
-                role,
-                unsigned_object: object,
-            })
+    impl ProfileFixture {
+        fn profile_ref(&self) -> ProfileRef {
+            self.guard.current_ref()
+        }
+
+        fn signer(&self) -> PersonSigner {
+            self.vault
+                .person_key_vault()
+                .unwrap()
+                .person_signer()
+                .unwrap()
+        }
+
+        fn host_key_binding_hash(&self) -> String {
+            self.host_binding.binding_hash()
+        }
+
+        fn vault_binding(&self) -> ProfileVaultBinding {
+            ProfileVaultBinding::new(
+                self.person_id.clone(),
+                self.host_binding.clone(),
+                self.host_root_hash,
+            )
+            .unwrap()
+        }
+    }
+
+    fn old_host_id() -> String {
+        host_id_from_key_seed(&[0x81; 32])
+    }
+
+    fn old_host_key_binding_hash() -> String {
+        digest(b"old-hkb")
+    }
+
+    fn old_hia_id() -> String {
+        hia(0x81)
+    }
+
+    fn old_person_authority_did() -> String {
+        did_from_seed(0x82)
+    }
+
+    fn old_recovery_authority_did() -> String {
+        did_from_seed(0x5a)
+    }
+
+    fn old_pcs(profile: &ProfileFixture) -> PersonControlState {
+        let mut state = PersonControlState {
+            person_id: profile.person_id.to_string(),
+            canonical_nickname: "alice".into(),
+            epoch: 3,
+            active_host: PersonActiveHost {
+                host_id: old_host_id(),
+                host_key_binding_hash: old_host_key_binding_hash(),
+                hia_id: old_hia_id(),
+                person_authority: old_person_authority_did(),
+            },
+            recovery_authority: old_recovery_authority_did(),
+            active_backup_set_id: None,
+            backup_head: None,
+            previous_state_digest: Some(digest(b"old-previous-state")),
+            state_digest: String::new(),
+        };
+        state.state_digest = state.compute_state_digest().unwrap();
+        state.validate().unwrap();
+        state
+    }
+
+    async fn profile_fixture(
+        profile_value: &str,
+        person_value: &str,
+        root_tag: u8,
+    ) -> ProfileFixture {
+        let profile_id = profile(profile_value);
+        let person_id = person(person_value);
+        let guard = ProfileRefGuard::open(ProfileRef::new(profile_id.clone(), generation(1)));
+        let platform = Arc::new(MemoryProfileVaultPlatform::new());
+        let dyn_platform: Arc<dyn ProfileVaultPlatform> = platform.clone();
+        let bootstrap = ProfileBootstrapCapability::open(
+            Arc::clone(&dyn_platform),
+            profile_id.clone(),
+            generation(1),
+            &guard,
+            person_id.clone(),
+        )
+        .unwrap();
+        bootstrap.initialize_host_seed().await.unwrap();
+        let host_root_hash = [root_tag; 32];
+        let bootstrap_signing = bootstrap
+            .host_signing_capability(&host_root_hash)
             .await
             .unwrap();
-        assert_eq!(signature.0.len(), 64);
-        assert!(ed25519::verify(
-            public_key,
-            &canonical_input(domain, object),
-            &signature.0
-        ));
+        let host_id = bootstrap_signing.host_id().unwrap().to_string();
+        let mut host_binding = HostKeyBinding {
+            profile: HOST_KEY_BINDING_PROFILE.to_string(),
+            host_id,
+            issued_at: 100,
+            valid_from: Some(100),
+            valid_until: None,
+            host_root_scheme: HOST_ROOT_SCHEME,
+            host_fingerprint_provider: "test.provider".to_string(),
+            signature: Vec::new(),
+        };
+        host_binding.signature = bootstrap_signing
+            .sign_host_payload(&host_binding.signing_input())
+            .unwrap()
+            .0;
+        host_binding.verify_self().unwrap();
+        drop(bootstrap_signing);
+        drop(bootstrap);
+        let binding =
+            ProfileVaultBinding::new(person_id.clone(), host_binding.clone(), host_root_hash)
+                .unwrap();
+        let vault = ProfileKeyVault::open(
+            Arc::clone(&dyn_platform),
+            profile_id.clone(),
+            generation(1),
+            &guard,
+            binding,
+        )
+        .unwrap();
+        let person_vault = vault.person_key_vault().unwrap();
+        let a0 = person_vault.create_person_authority_key(0).await.unwrap();
+        let a1 = person_vault.create_person_authority_key(1).await.unwrap();
+        let r0 = person_vault.create_person_recovery_key(0).await.unwrap();
+        let r1 = person_vault.create_person_recovery_key(1).await.unwrap();
+        ProfileFixture {
+            profile_id,
+            person_id,
+            guard,
+            vault,
+            platform,
+            host_binding,
+            host_root_hash,
+            a0,
+            a1,
+            r0,
+            r1,
+        }
     }
 
-    async fn assert_recovery_case(
-        signer: &PersonSigner,
-        role: PersonRecoveryRole,
-        action: PersonRecoveryAction,
-        domain: &str,
-        public_key: &[u8; 32],
-        object: &Value,
-    ) {
-        let signature = signer
-            .use_recovery_authority(PersonRecoverySigningRequest {
-                action,
-                role,
-                unsigned_object: object,
-            })
-            .await
-            .unwrap();
-        assert_eq!(signature.0.len(), 64);
-        assert!(ed25519::verify(
-            public_key,
-            &canonical_input(domain, object),
-            &signature.0
+    fn provider_body(profile: &ProfileFixture) -> ProviderReservationAuthorizationRequestBody {
+        ProviderReservationAuthorizationRequestBody {
+            provider_id: "test-provider".into(),
+            provider_service_id: "did:web:provider.example".into(),
+            verification_method: "did:web:provider.example#person-issuer".into(),
+            reservation_nonce: nonce(0x11),
+            person_id: profile.person_id.to_string(),
+            person_authority: profile.a0.did_key.clone(),
+            recovery_authority: profile.r0.did_key.clone(),
+            host_id: profile.host_binding.host_id.clone(),
+            host_key_binding_hash: profile.host_key_binding_hash(),
+        }
+    }
+
+    fn provider_authorization(
+        body: &ProviderReservationAuthorizationRequestBody,
+    ) -> ProviderReservationAuthorization {
+        ProviderReservationAuthorization {
+            profile: PROVIDER_RESERVATION_AUTHORIZATION_PROFILE.to_string(),
+            provider_id: body.provider_id.clone(),
+            provider_service_id: body.provider_service_id.clone(),
+            verification_method: body.verification_method.clone(),
+            reservation_nonce: body.reservation_nonce.clone(),
+            person_id: body.person_id.clone(),
+            person_authority: body.person_authority.clone(),
+            recovery_authority: body.recovery_authority.clone(),
+            host_id: body.host_id.clone(),
+            host_key_binding_hash: body.host_key_binding_hash.clone(),
+            issued_at: 1000,
+            expires_at: 1600,
+            provider_signature: String::new(),
+        }
+        .sign(&[0x61; 32])
+        .unwrap()
+    }
+
+    fn enrollment_body(profile: &ProfileFixture) -> HostReservationBody {
+        let provider = provider_body(profile);
+        let authorization = provider_authorization(&provider);
+        let authorization_digest = authorization.provider_authorization_digest().unwrap();
+        let body = HostReservationBody {
+            profile: HOST_RESERVATION_PROFILE.to_string(),
+            kind: ReservationKind::Enrollment,
+            host_id: profile.host_binding.host_id.clone(),
+            host_key_binding_hash: profile.host_key_binding_hash(),
+            person_id: profile.person_id.to_string(),
+            person_authority: profile.a0.did_key.clone(),
+            recovery_authority: profile.r0.did_key.clone(),
+            reservation_nonce: provider.reservation_nonce,
+            provider_id: Some(provider.provider_id),
+            provider_authorization: Some(authorization),
+            provider_authorization_digest: Some(authorization_digest),
+            previous_epoch: None,
+            previous_state_digest: None,
+        };
+        body.validate().unwrap();
+        body
+    }
+
+    fn migration_body(profile: &ProfileFixture) -> HostReservationBody {
+        let body = HostReservationBody {
+            profile: HOST_RESERVATION_PROFILE.to_string(),
+            kind: ReservationKind::Migration,
+            host_id: profile.host_binding.host_id.clone(),
+            host_key_binding_hash: profile.host_key_binding_hash(),
+            person_id: profile.person_id.to_string(),
+            person_authority: profile.a1.did_key.clone(),
+            recovery_authority: profile.r1.did_key.clone(),
+            reservation_nonce: nonce(0x22),
+            provider_id: None,
+            provider_authorization: None,
+            provider_authorization_digest: None,
+            previous_epoch: Some(3),
+            previous_state_digest: Some(old_pcs(profile).state_digest),
+        };
+        body.validate().unwrap();
+        body
+    }
+
+    fn transition_body(
+        profile: &ProfileFixture,
+        migration: &HostReservationBody,
+    ) -> RecoveryTransitionV2Body {
+        let body = RecoveryTransitionV2Body {
+            person_id: profile.person_id.to_string(),
+            previous_epoch: 3,
+            previous_state_digest: old_pcs(profile).state_digest,
+            new_active_host: crate::person_control::PersonActiveHost {
+                host_id: profile.host_binding.host_id.clone(),
+                host_key_binding_hash: profile.host_key_binding_hash(),
+                hia_id: migration.reserved_hia_id().unwrap(),
+                person_authority: profile.a1.did_key.clone(),
+            },
+            new_recovery_authority: profile.r1.did_key.clone(),
+            reservation_id: migration.reservation_id().unwrap(),
+            host_identity_anchor_hash: digest(b"target-hia"),
+            host_bootstrap_acceptance_hash: digest(b"target-bootstrap"),
+            nonce: nonce(0x33),
+            issued_at: 1200,
+        };
+        body.validate().unwrap();
+        body
+    }
+
+    fn enrollment_cancel(profile: &ProfileFixture) -> HostReservationCancel {
+        let body = enrollment_body(profile);
+        let cancel = HostReservationCancel {
+            profile: HOST_RESERVATION_CANCEL_PROFILE.to_string(),
+            reservation_id: body.reservation_id().unwrap(),
+            reserved_hia_id: body.reserved_hia_id().unwrap(),
+            reservation_kind: ReservationKind::Enrollment,
+            host_id: body.host_id,
+            host_key_binding_hash: body.host_key_binding_hash,
+            person_id: body.person_id,
+            previous_epoch: None,
+            previous_state_digest: None,
+            nonce: nonce(0x41),
+            issued_at: 1300,
+            signature: String::new(),
+        };
+        cancel.signing_input().unwrap();
+        cancel
+    }
+
+    fn migration_cancel(profile: &ProfileFixture) -> HostReservationCancel {
+        let body = migration_body(profile);
+        let cancel = HostReservationCancel {
+            profile: HOST_RESERVATION_CANCEL_PROFILE.to_string(),
+            reservation_id: body.reservation_id().unwrap(),
+            reserved_hia_id: body.reserved_hia_id().unwrap(),
+            reservation_kind: ReservationKind::Migration,
+            host_id: body.host_id,
+            host_key_binding_hash: body.host_key_binding_hash,
+            person_id: body.person_id,
+            previous_epoch: body.previous_epoch,
+            previous_state_digest: body.previous_state_digest,
+            nonce: nonce(0x42),
+            issued_at: 1300,
+            signature: String::new(),
+        };
+        cancel.signing_input().unwrap();
+        cancel
+    }
+
+    fn credential_acceptance(profile: &ProfileFixture) -> ProviderCredentialAcceptance {
+        ProviderCredentialAcceptance {
+            provider_id: "test-provider".into(),
+            provider_service_id: "did:web:provider.example".into(),
+            verification_method: "did:web:provider.example#person-issuer".into(),
+            credential_issuance_id: digest(b"issuance-id"),
+            credential_profile: PERSON_IDENTITY_CREDENTIAL_PROFILE.to_string(),
+            credential_issuer: "did:web:provider.example".into(),
+            credential_vc_hash: digest(b"credential-vc"),
+            credential_anchor_id: "credential-anchor-1".into(),
+            issuance_receipt_digest: digest(b"issuance-receipt"),
+            person_id: profile.person_id.to_string(),
+            host_id: profile.host_binding.host_id.clone(),
+            host_key_binding_hash: profile.host_key_binding_hash(),
+            hia_id: hia(0x44),
+            person_authority: profile.a0.did_key.clone(),
+            pcs_epoch: 1,
+            pcs_state_digest: digest(b"pcs-state"),
+            acceptance_nonce: nonce(0x45),
+            issued_at: 1000,
+            expires_at: 1200,
+            signature: String::new(),
+        }
+    }
+
+    fn consent(profile: &ProfileFixture) -> ServiceConfirmationPersonConsentProof {
+        ServiceConfirmationPersonConsentProof {
+            profile: SERVICE_CONFIRMATION_PERSON_CONSENT_PROFILE.to_string(),
+            service_id: "did:web:service.example".into(),
+            request_id: nonce(0x51),
+            challenge: nonce(0x52),
+            request_hash: digest(b"service-request"),
+            scope: PersonRelationshipScope::Person,
+            relation: "friend".into(),
+            person_id: profile.person_id.to_string(),
+            host_ref: HostRef {
+                host_id: profile.host_binding.host_id.clone(),
+                host_key_binding_hash: profile.host_key_binding_hash(),
+            },
+            hia_id: hia(0x44),
+            person_authority: profile.a0.did_key.clone(),
+            pcs_epoch: 1,
+            pcs_state_digest: digest(b"pcs-state"),
+            provider_id: "test-provider".into(),
+            provider_credential_profile: PERSON_IDENTITY_CREDENTIAL_PROFILE.to_string(),
+            provider_credential_issuer: "did:web:provider.example".into(),
+            provider_credential_vc_hash: digest(b"credential-vc"),
+            provider_credential_anchor_id: "credential-anchor-1".into(),
+            person_host_binding_hash: digest(b"phb-hash"),
+            person_host_binding_digest: digest(b"phb-digest"),
+            host_confirmation_hash: digest(b"host-confirmation"),
+            confirmed_at: 900,
+            valid_until: 1800,
+            consent_nonce: nonce(0x53),
+            issued_at: 900,
+            expires_at: 1800,
+            address: None,
+            address_evidence_nonce: None,
+            address_host_binding_hash: None,
+            email_binding_anchor_id: None,
+            email_binding_vc_hash: None,
+            gateway_service_id: None,
+            gateway_address_evidence_hash: None,
+            signature: String::new(),
+        }
+    }
+
+    fn host_binding_claims(
+        profile: &ProfileFixture,
+        valid_from: u64,
+        valid_until: Option<u64>,
+    ) -> HostBindingClaims {
+        let hkb = profile.host_key_binding_hash();
+        HostBindingClaims {
+            issuer: profile.a0.did_key.clone(),
+            subject_kind: "person".into(),
+            subject_id: profile.person_id.to_string(),
+            host_id: profile.host_binding.host_id.clone(),
+            role: None,
+            scope: None,
+            workspace: None,
+            valid_from,
+            valid_until,
+            binding_state: HostBindingState::Active,
+            initial_host_key_binding_hash: hkb.clone(),
+            issuer_host: HostRef {
+                host_id: profile.host_binding.host_id.clone(),
+                host_key_binding_hash: hkb,
+            },
+        }
+    }
+
+    fn backup_common(
+        profile: &ProfileFixture,
+        operation: BackupAuthorizationOperation,
+    ) -> BackupAuthorization {
+        let backup_set_id = base64url_encode(&[0x55; 32]);
+        BackupAuthorization {
+            profile: PERSON_BACKUP_AUTHORIZATION_PROFILE.to_string(),
+            operation,
+            backup_set_id,
+            nonce: nonce(0x61),
+            issued_at: 1000,
+            person_id: Some(profile.person_id.clone()),
+            person_authority: Some(profile.a0.did_key.clone()),
+            recovery_authority: Some(profile.r0.did_key.clone()),
+            host_id: Some(profile.host_binding.host_id.clone()),
+            host_key_binding_hash: Some(profile.host_key_binding_hash()),
+            hia_id: Some(hia(0x44)),
+            pcs_epoch: Some(1),
+            pcs_state_digest: Some(digest(b"pcs-state")),
+            owner_authority: None,
+            backup_access_authority: None,
+            catalog_salt: None,
+            catalog_created_at: None,
+            initial_catalog_digest: None,
+            collection_binding_digest: None,
+            capability: None,
+            method: None,
+            target: None,
+            body_digest: None,
+            payload_class: None,
+            object_ref: None,
+            person_authority_signature: None,
+            host_key_signature: None,
+            capability_signature: None,
+        }
+    }
+
+    fn backup_collection_binding(profile: &ProfileFixture) -> BackupAuthorization {
+        let mut auth = backup_common(profile, BackupAuthorizationOperation::CollectionBinding);
+        auth.owner_authority = Some(did_from_seed(0x71));
+        auth.backup_access_authority = Some(did_from_seed(0x72));
+        auth.catalog_salt = Some(base64url_encode(&[0x5a; 16]));
+        auth.catalog_created_at = Some("2027-01-02T00:00:00Z".into());
+        auth.initial_catalog_digest = Some(digest(b"initial-catalog"));
+        auth.signing_input().unwrap();
+        auth
+    }
+
+    fn backup_identity_request(profile: &ProfileFixture) -> BackupAuthorization {
+        let backup_set_id = base64url_encode(&[0x55; 32]);
+        let mut auth = backup_common(profile, BackupAuthorizationOperation::Request);
+        auth.collection_binding_digest = Some(digest(b"collection-binding"));
+        auth.capability = Some(BackupCapability::Writer);
+        auth.method = Some(BackupHttpMethod::Put);
+        auth.target = Some(format!(
+            "/person-backups/{backup_set_id}/identity/{}/1",
+            profile.host_binding.host_id
         ));
+        auth.body_digest = Some(digest(b"identity-body"));
+        auth.payload_class = Some(BackupPayloadClass::IdentityPayloadV2);
+        auth.object_ref = Some(identity_snapshot_ref(
+            &backup_set_id,
+            &profile.host_binding.host_id,
+            1,
+        ));
+        auth.signing_input().unwrap();
+        auth
+    }
+
+    fn deletion(profile: &ProfileFixture) -> PersonDeletion {
+        let body = PersonDeletionBody {
+            person_id: profile.person_id.to_string(),
+            previous_epoch: 3,
+            previous_state_digest: old_pcs(profile).state_digest,
+            nonce: "71".repeat(16),
+            issued_at: 1400,
+        };
+        body.validate().unwrap();
+        PersonDeletion {
+            body,
+            host_key_signature: String::new(),
+            recovery_authority_signature: String::new(),
+        }
+    }
+
+    fn recovery_binding(
+        profile: &ProfileFixture,
+        migration: &HostReservationBody,
+    ) -> RecoveryImportBinding {
+        let binding = RecoveryImportBinding {
+            restore_job_id: RestoreJobId::parse(format!("rst_{}", "a".repeat(32))).unwrap(),
+            old_person_id: profile.person_id.clone(),
+            old_host_id: old_host_id(),
+            old_host_key_binding_hash: old_host_key_binding_hash(),
+            old_hia_id: old_hia_id(),
+            old_person_authority: old_person_authority_did(),
+            old_recovery_authority: old_recovery_authority_did(),
+            old_person_control_epoch: 3,
+            old_person_control_state_digest: old_pcs(profile).state_digest,
+            target_profile_ref: profile.profile_ref(),
+            target_host_id: profile.host_binding.host_id.clone(),
+            target_host_key_binding_hash: profile.host_key_binding_hash(),
+            target_person_authority: profile.a1.did_key.clone(),
+            target_recovery_authority: profile.r1.did_key.clone(),
+            target_hia_id: migration.reserved_hia_id().unwrap(),
+        };
+        binding.validate().unwrap();
+        binding
+    }
+
+    fn fresh_import_seed() -> RecoveryImportSeed {
+        RecoveryImportSeed::from_backup_seed(RecoveryAuthoritySeed::from_seed_bytes([0x5a; 32]))
     }
 
     #[test]
-    fn profile_and_fixed_key_ids_are_closed() {
+    fn fixed_key_ids_aliases_tokens_and_generation_are_validated() {
         let profile_a = profile(PROFILE_A);
-        assert_eq!(profile_a.as_str(), PROFILE_A);
         assert!(ProfileId::parse("prf_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").is_err());
         assert!(ProfileId::parse("prf_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_err());
-        assert!(ProfileId::parse("xrf_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_err());
-        assert!(ProfileId::parse("prf_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaag").is_err());
-        assert!(ProfileId::parse("prf_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_err());
-
         assert!(ProfileGeneration::new(0).is_err());
-        assert_eq!(generation(1).get(), 1);
-        assert_eq!(generation(1).next().unwrap().get(), 2);
-        assert!(matches!(
-            generation(u64::MAX).next(),
-            Err(ProfileVaultError::GenerationOverflow)
-        ));
-
-        let profile_ref = ProfileRef::new(profile_a.clone(), generation(7));
-        let wire = serde_json::to_value(&profile_ref).unwrap();
-        assert_eq!(wire, json!({"profile_id": PROFILE_A, "generation": 7}));
         assert_eq!(
-            serde_json::from_value::<ProfileRef>(wire).unwrap(),
-            profile_ref
+            serde_json::to_value(ProfileRef::new(profile_a.clone(), generation(7))).unwrap(),
+            json!({"profile_id": PROFILE_A, "generation": 7})
         );
         assert!(
             serde_json::from_value::<ProfileRef>(json!({
@@ -3224,37 +5275,26 @@ mod tests {
 
         let person_a = person(PERSON_A);
         let pid32 = "11111111111111111111111111111111";
-        let host_seed_id = ProfileKeyId::host_root_seed();
+        let host_seed = ProfileKeyId::host_root_seed();
         let host_address = ProfileKeyId::host_address(LOCAL).unwrap();
         let host_agreement = ProfileKeyId::host_address_agreement(LOCAL).unwrap();
         let authority = ProfileKeyId::person_authority(&person_a, 1).unwrap();
         let recovery = ProfileKeyId::person_recovery(&person_a, 0).unwrap();
         let unlock = ProfileKeyId::person_k_unlock(&person_a, "col_A-1.2_3").unwrap();
-
-        assert_eq!(host_seed_id.as_str(), "host-root/seed");
-        assert_eq!(host_seed_id.domain(), ProfileKeyDomain::Host);
-        assert_eq!(host_seed_id.class(), ProfileKeyClass::Secret);
+        assert_eq!(host_seed.as_str(), "host-root/seed");
         assert_eq!(host_address.as_str(), format!("host-address/{LOCAL}"));
-        assert_eq!(host_address.class(), ProfileKeyClass::Signing);
-        assert_eq!(host_address.algorithm(), Some(KeyAlgorithm::Ed25519));
         assert_eq!(
             host_agreement.as_str(),
             format!("host-address-agreement/{LOCAL}")
         );
-        assert_eq!(host_agreement.class(), ProfileKeyClass::Agreement);
-        assert_eq!(host_agreement.algorithm(), Some(KeyAlgorithm::X25519));
         assert_eq!(authority.as_str(), format!("person-authority/{pid32}/a1"));
-        assert_eq!(authority.domain(), ProfileKeyDomain::Person);
-        assert_eq!(authority.class(), ProfileKeyClass::Signing);
         assert_eq!(recovery.as_str(), format!("person-recovery/{pid32}/r0"));
-        assert!(recovery.is_recovery_seed());
         assert_eq!(
             unlock.as_str(),
             format!("person-k-unlock/{pid32}/col_A-1.2_3")
         );
-
         for key_id in [
-            &host_seed_id,
+            &host_seed,
             &host_address,
             &host_agreement,
             &authority,
@@ -3263,37 +5303,23 @@ mod tests {
         ] {
             assert_eq!(&ProfileKeyId::parse(key_id.as_str()).unwrap(), key_id);
         }
-
-        assert!(ProfileKeyId::host_address("ABCDEF").is_err());
-        assert!(ProfileKeyId::host_address(&"a".repeat(31)).is_err());
-        assert!(ProfileKeyId::host_address(&"a".repeat(33)).is_err());
-        assert!(ProfileKeyId::host_address("0123456789abcdef0123456789abcdeg").is_err());
-        assert!(ProfileKeyId::host_address("host-address/outside").is_err());
-        assert!(
-            ProfileKeyId::person_authority(&person("person:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), 0)
-                .is_err()
-        );
-        assert!(
-            ProfileKeyId::person_authority(&person("person:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), 0)
-                .is_err()
-        );
-        assert!(
-            ProfileKeyId::person_authority(&person("person:1111111111111111111111111111111111"), 0)
-                .is_err()
-        );
+        for bad in [
+            "host-address/ABCDEF",
+            "host-address/0123456789abcdef0123456789abcdeg",
+            "host-root/other",
+            "host-address/../seed",
+            "client-did/legacy",
+            &format!("{PROFILE_A}:host-root/seed"),
+        ] {
+            assert!(ProfileKeyId::parse(bad).is_err(), "{bad}");
+        }
         assert!(ProfileKeyId::parse(format!("person-authority/{pid32}/a00")).is_err());
         assert!(ProfileKeyId::parse(format!("person-authority/{pid32}/a")).is_err());
         assert!(ProfileKeyId::parse(format!("person-authority/{pid32}/a1/extra")).is_err());
         assert!(ProfileKeyId::parse(format!("person-recovery/{pid32}/r01")).is_err());
-        assert!(ProfileKeyId::parse(format!("person-recovery/{pid32}/a0")).is_err());
         assert!(ProfileKeyId::parse(format!("person-k-unlock/{pid32}/")).is_err());
-        assert!(ProfileKeyId::parse(format!("person-k-unlock/{pid32}/a/b")).is_err());
         assert!(ProfileKeyId::parse(format!("person-k-unlock/{pid32}/a+b")).is_err());
         assert!(ProfileKeyId::person_k_unlock(&person_a, &"a".repeat(129)).is_err());
-        assert!(ProfileKeyId::parse("host-address/../seed").is_err());
-        assert!(ProfileKeyId::parse("client-did/legacy").is_err());
-        assert!(ProfileKeyId::parse("host-root/other").is_err());
-        assert!(ProfileKeyId::parse(format!("{PROFILE_A}:host-root/seed")).is_err());
 
         let alias = ProfileVaultKeyAlias::new(&profile_a, &host_address).unwrap();
         assert_eq!(
@@ -3301,7 +5327,7 @@ mod tests {
             format!("aimail-profile-v1:{PROFILE_A}:key:host-address/{LOCAL}")
         );
         assert_eq!(ProfileVaultKeyAlias::parse(&alias.as_str()).unwrap(), alias);
-        assert!(ProfileVaultKeyAlias::new(&profile_a, &host_seed_id).is_err());
+        assert!(ProfileVaultKeyAlias::new(&profile_a, &host_seed).is_err());
         assert!(
             ProfileVaultKeyAlias::parse(&format!(
                 "aimail-profile-v1:{PROFILE_A}:key:host-root/seed"
@@ -3312,24 +5338,31 @@ mod tests {
             ProfileVaultKeyAlias::parse(&format!("aimail-profile-v1:{PROFILE_A}:host-wrap"))
                 .is_err()
         );
-        assert!(ProfileVaultKeyAlias::parse("host-root/seed").is_err());
-        let profile_b = profile(PROFILE_B);
-        assert!(matches!(
-            alias.ensure_profile(&profile_b),
-            Err(ProfileVaultError::ProfileMismatch { .. })
-        ));
-        alias.ensure_profile(&profile_a).unwrap();
-
-        let secret_ref = ProfileVaultSecretRef::new(&profile_a, &host_seed_id).unwrap();
+        assert!(ProfileVaultSecretRef::new(&profile_a, &host_seed).is_ok());
         assert!(ProfileVaultSecretRef::new(&profile_a, &host_address).is_err());
         assert!(matches!(
-            secret_ref.ensure_profile(&profile_b),
+            alias.ensure_profile(&profile(PROFILE_B)),
             Err(ProfileVaultError::ProfileMismatch { .. })
         ));
+
+        let wrap =
+            ProfileVaultWrapAlias::new(profile_a.clone(), ProfileVaultWrapKind::MailCredential);
+        assert_eq!(
+            wrap.as_str(),
+            format!("aimail-profile-v1:{PROFILE_A}:mail-credential-wrap")
+        );
         assert!(
-            ProfileVaultKeyAlias::parse(&format!(
-                "aimail-profile-v1:{PROFILE_A}:key:person-authority/{pid32}/A0"
-            ))
+            ProfileVaultUnclassifiedAlias::new(
+                profile_a.clone(),
+                format!("aimail-profile-v1:{PROFILE_A}:legacy")
+            )
+            .is_ok()
+        );
+        assert!(
+            ProfileVaultUnclassifiedAlias::new(
+                profile_a.clone(),
+                format!("aimail-profile-v1:{PROFILE_B}:legacy")
+            )
             .is_err()
         );
 
@@ -3341,25 +5374,26 @@ mod tests {
                 .is_err()
         );
         assert!(
-            PersonAuthorityRole::TargetProof { index: 1 }
+            PersonRecoveryRole::TargetProof { index: 1 }
                 .validate()
                 .is_ok()
         );
-        assert!(PersonRecoveryRole::Initial.validate().is_ok());
-        assert!(PersonRecoveryRole::Current { index: 2 }.validate().is_ok());
-        assert!(
-            PersonRecoveryRole::TargetProof { index: 0 }
-                .validate()
-                .is_err()
-        );
         assert_eq!(
-            PersonAuthorityRole::Current { index: 4 }.as_token(),
+            PersonSigningRole::from(PersonAuthorityRole::Current { index: 4 }).as_token(),
             "current_person_authority"
         );
         assert_eq!(
-            PersonRecoveryRole::TargetProof { index: 5 }.as_token(),
+            PersonSigningRole::from(PersonRecoveryRole::TargetProof { index: 5 }).as_token(),
             "target_recovery_authority_proof"
         );
+        assert_eq!(
+            PersonSigningRole::ImportedCurrentRecoveryAuthority.as_token(),
+            "imported_current_recovery_authority"
+        );
+        assert!(ConfirmationReference::new("cfm-1").is_ok());
+        assert!(ConfirmationReference::new("").is_err());
+        assert!(VerifiedTime::new(0).is_err());
+        assert_eq!(VerifiedTime::new(7).unwrap().get(), 7);
 
         let guard = ProfileRefGuard::open(ProfileRef::new(profile_a.clone(), generation(1)));
         assert!(matches!(
@@ -3377,68 +5411,122 @@ mod tests {
             Err(ProfileVaultError::GenerationOverflow)
         ));
         assert!(!max_guard.is_open());
+        let old_ref = ProfileRef::new(profile(PROFILE_A), generation(9));
+        let current_guard = ProfileRefGuard::open(old_ref.clone());
+        let next_ref = current_guard.advance_generation().unwrap();
         assert!(matches!(
-            max_guard.advance_generation(),
-            Err(ProfileVaultError::Closed)
+            close_guard_if_current(&current_guard.inner, &old_ref),
+            Err(ProfileVaultError::StaleGeneration { .. })
+        ));
+        assert!(current_guard.is_open());
+        close_guard_if_current(&current_guard.inner, &next_ref).unwrap();
+        assert!(!current_guard.is_open());
+    }
+
+    #[tokio::test]
+    async fn runtime_binding_validates_person_host_signature_and_root_hash() {
+        let profile = profile_fixture(PROFILE_A, PERSON_A, 0x71).await;
+        let host = profile.vault.host_key_vault().unwrap();
+        let host_signing = host.host_signing_capability().await.unwrap();
+        assert_eq!(
+            host_signing.host_id().unwrap(),
+            profile.host_binding.host_id
+        );
+        let signature = host_signing.sign_host_payload(b"HostBound-v1").unwrap();
+        assert!(ed25519::verify(
+            &host_signing.public_key().unwrap(),
+            b"HostBound-v1",
+            &signature.0
+        ));
+
+        let bad_root = ProfileKeyVault::open(
+            profile.platform.clone(),
+            profile.profile_id.clone(),
+            generation(1),
+            &profile.guard,
+            ProfileVaultBinding::new(
+                profile.person_id.clone(),
+                profile.host_binding.clone(),
+                [0x99; 32],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            bad_root
+                .host_key_vault()
+                .unwrap()
+                .host_signing_capability()
+                .await,
+            Err(ProfileVaultError::InvalidVaultBinding(_))
+        ));
+
+        assert!(matches!(
+            ProfileVaultBinding::new(
+                person("person:not-hex"),
+                profile.host_binding.clone(),
+                profile.host_root_hash,
+            ),
+            Err(ProfileVaultError::InvalidVaultBinding(_))
+        ));
+        let mut valid_until_binding = profile.host_binding.clone();
+        valid_until_binding.valid_until = Some(200);
+        valid_until_binding.signature = host_signing
+            .sign_host_payload(&valid_until_binding.signing_input())
+            .unwrap()
+            .0;
+        valid_until_binding.verify_self().unwrap();
+        assert!(matches!(
+            ProfileVaultBinding::new(
+                profile.person_id.clone(),
+                valid_until_binding,
+                profile.host_root_hash,
+            ),
+            Err(ProfileVaultError::InvalidVaultBinding(_))
+        ));
+        let mut tampered = profile.host_binding.clone();
+        tampered.signature[0] ^= 0xff;
+        assert!(matches!(
+            ProfileVaultBinding::new(profile.person_id.clone(), tampered, profile.host_root_hash,),
+            Err(ProfileVaultError::InvalidVaultBinding(_))
+        ));
+        assert!(matches!(
+            ProfileBootstrapCapability::open(
+                profile.platform.clone(),
+                profile.profile_id.clone(),
+                generation(1),
+                &profile.guard,
+                person("person:not-hex"),
+            ),
+            Err(ProfileVaultError::InvalidVaultBinding(_))
         ));
     }
 
     #[tokio::test]
-    async fn guard_generation_close_and_drop_fail_every_capability() {
-        let platform = platform();
-        let profile_id = profile(PROFILE_A);
-        let (guard, vault) = open_profile(Arc::clone(&platform), profile_id.clone(), 1);
-        let host = vault.host_key_vault().unwrap();
-        host.initialize_host_seed().await.unwrap();
-        let host_signing = host.host_signing_capability(&HOST_ROOT_HASH).await.unwrap();
-        let host_id = host_signing.host_id().unwrap().to_string();
-        let address = host
-            .host_address_capability()
-            .unwrap()
-            .generate_address_key(LOCAL)
-            .await
-            .unwrap();
-        assert_eq!(
-            address.signing_did_key,
-            encode_did_key(&address.signing_public_key)
-        );
-
-        let person_id = person(PERSON_A);
-        let person_vault = vault.person_key_vault().unwrap();
+    async fn guard_advance_close_and_cleanup_never_close_a_newer_generation() {
+        let profile = profile_fixture(PROFILE_A, PERSON_A, 0x71).await;
+        let host = profile.vault.host_key_vault().unwrap();
+        let host_signing = host.host_signing_capability().await.unwrap();
+        host.generate_address_key(LOCAL).await.unwrap();
+        let person_vault = profile.vault.person_key_vault().unwrap();
         person_vault
-            .create_person_authority_key(&person_id, 0)
+            .store_collection_unlock("col-a", &KUnlock::from_device_store_bytes([0x66; 32]))
             .await
             .unwrap();
-        person_vault
-            .create_person_recovery_key(&person_id, 0)
-            .await
-            .unwrap();
-        let unlock = KUnlock::from_device_store_bytes([0x44; 32]);
-        person_vault
-            .store_collection_unlock(&person_id, "col-a", &unlock)
-            .await
-            .unwrap();
-        let signer = person_vault.person_signer(&person_id).unwrap();
+        let signer = person_vault.person_signer().unwrap();
         let handle = signer
             .open_collection_unlock(CollectionUnlockRequest {
                 collection_id: "col-a",
             })
             .await
             .unwrap();
-        let admin = vault.profile_admin_only().unwrap();
-        let object = json!({"probe": "stale"});
+        let admin = profile.vault.profile_admin_only().unwrap();
+        let host_public = host_signing.public_key().unwrap();
 
-        let next = guard.advance_generation().unwrap();
+        let next = profile.guard.advance_generation().unwrap();
         assert_eq!(next.generation().get(), 2);
         assert!(matches!(
-            vault.profile_ref(),
-            Err(ProfileVaultError::StaleGeneration {
-                current: 2,
-                requested: 1
-            })
-        ));
-        assert!(matches!(
-            vault.host_key_vault(),
+            profile.vault.profile_ref(),
             Err(ProfileVaultError::StaleGeneration { .. })
         ));
         assert!(matches!(
@@ -3446,16 +5534,8 @@ mod tests {
             Err(ProfileVaultError::StaleGeneration { .. })
         ));
         assert!(matches!(
-            host_signing.host_id(),
-            Err(ProfileVaultError::StaleGeneration { .. })
-        ));
-        assert!(matches!(
             signer
-                .authorize(PersonAuthoritySigningRequest {
-                    action: PersonAuthorityAction::EnrollmentReservation,
-                    role: PersonAuthorityRole::Initial,
-                    unsigned_object: &object,
-                })
+                .authority_public_key(PersonAuthorityRole::Current { index: 0 })
                 .await,
             Err(ProfileVaultError::StaleGeneration { .. })
         ));
@@ -3468,47 +5548,39 @@ mod tests {
             Err(ProfileVaultError::StaleGeneration { .. })
         ));
         assert!(matches!(
-            ProfileKeyVault::open(
-                Arc::clone(&platform),
-                profile_id.clone(),
-                generation(1),
-                &guard
-            ),
-            Err(ProfileVaultError::StaleGeneration {
-                current: 2,
-                requested: 1
-            })
+            admin.destroy_profile().await,
+            Err(ProfileVaultError::StaleGeneration { .. })
         ));
+        assert!(profile.guard.is_open());
         assert!(matches!(
             ProfileKeyVault::open(
-                Arc::clone(&platform),
-                profile(PROFILE_B),
-                generation(2),
-                &guard
+                profile.platform.clone(),
+                profile.profile_id.clone(),
+                generation(1),
+                &profile.guard,
+                profile.vault_binding(),
             ),
-            Err(ProfileVaultError::ProfileMismatch { .. })
+            Err(ProfileVaultError::StaleGeneration { .. })
         ));
 
         let vault2 = ProfileKeyVault::open(
-            Arc::clone(&platform),
-            profile_id.clone(),
+            profile.platform.clone(),
+            profile.profile_id.clone(),
             generation(2),
-            &guard,
+            &profile.guard,
+            profile.vault_binding(),
         )
         .unwrap();
         assert_eq!(vault2.profile_ref().unwrap(), next);
         let host2 = vault2.host_key_vault().unwrap();
-        let host_signing2 = host2
-            .host_signing_capability(&HOST_ROOT_HASH)
-            .await
-            .unwrap();
-        assert_eq!(host_signing2.host_id().unwrap(), host_id);
-        assert!(host_signing2.sign_host_payload(b"fresh").is_ok());
-        let signer2 = vault2
-            .person_key_vault()
-            .unwrap()
-            .person_signer(&person_id)
-            .unwrap();
+        let host_signing2 = host2.host_signing_capability().await.unwrap();
+        assert_eq!(
+            host_signing2.host_id().unwrap(),
+            profile.host_binding.host_id
+        );
+        assert_eq!(host_signing2.public_key().unwrap(), host_public);
+        assert!(host_signing2.sign_host_payload(b"new-generation").is_ok());
+        let signer2 = vault2.person_key_vault().unwrap().person_signer().unwrap();
         let handle2 = signer2
             .open_collection_unlock(CollectionUnlockRequest {
                 collection_id: "col-a",
@@ -3517,8 +5589,7 @@ mod tests {
             .unwrap();
         let admin2 = vault2.profile_admin_only().unwrap();
 
-        guard.close();
-        assert!(!guard.is_open());
+        profile.guard.close();
         assert!(matches!(
             vault2.profile_ref(),
             Err(ProfileVaultError::Closed)
@@ -3528,16 +5599,8 @@ mod tests {
             Err(ProfileVaultError::Closed)
         ));
         assert!(matches!(
-            host_signing2.host_id(),
-            Err(ProfileVaultError::Closed)
-        ));
-        assert!(matches!(
             signer2
-                .authorize(PersonAuthoritySigningRequest {
-                    action: PersonAuthorityAction::EnrollmentReservation,
-                    role: PersonAuthorityRole::Initial,
-                    unsigned_object: &object,
-                })
+                .authority_public_key(PersonAuthorityRole::Initial)
                 .await,
             Err(ProfileVaultError::Closed)
         ));
@@ -3546,308 +5609,182 @@ mod tests {
             admin2.list_own_key_ids(None, None).await,
             Err(ProfileVaultError::Closed)
         ));
-        assert!(matches!(
-            ProfileKeyVault::open(
-                Arc::clone(&platform),
-                profile_id.clone(),
-                generation(2),
-                &guard
-            ),
-            Err(ProfileVaultError::Closed)
-        ));
-
-        let guard2 = ProfileRefGuard::open(ProfileRef::new(profile_id.clone(), generation(4)));
-        let vault3 =
-            ProfileKeyVault::open(Arc::clone(&platform), profile_id, generation(4), &guard2)
-                .unwrap();
-        let host3 = vault3.host_key_vault().unwrap();
-        let signing3 = host3
-            .host_signing_capability(&HOST_ROOT_HASH)
-            .await
-            .unwrap();
-        drop(guard2);
-        assert!(matches!(
-            signing3.sign_host_payload(b"dropped"),
-            Err(ProfileVaultError::Closed)
-        ));
     }
 
     #[tokio::test]
-    async fn two_profiles_are_isolated_and_destroy_only_their_exact_prefix() {
-        let platform = platform();
-        let profile_a = profile(PROFILE_A);
-        let profile_b = profile(PROFILE_B);
-        let (guard_a, vault_a) = open_profile(Arc::clone(&platform), profile_a.clone(), 1);
-        let (guard_b, vault_b) = open_profile(Arc::clone(&platform), profile_b.clone(), 1);
-        let person_a_id = person(PERSON_A);
-        let person_b_id = person(PERSON_B);
+    async fn two_profiles_cleanup_inventory_is_exact_and_leftovers_keep_guard_open() {
+        let profile_a = profile_fixture(PROFILE_A, PERSON_A, 0x71).await;
+        let profile_b = profile_fixture(PROFILE_B, PERSON_B, 0x72).await;
+        let host_a = profile_a.vault.host_key_vault().unwrap();
+        let host_b = profile_b.vault.host_key_vault().unwrap();
+        let address_a = host_a.generate_fresh_address_key().await.unwrap();
+        let address_b = host_b.generate_fresh_address_key().await.unwrap();
+        assert_eq!(
+            address_a.signing_did_key,
+            encode_did_key(&address_a.signing_public_key)
+        );
+        assert_eq!(
+            address_b.signing_did_key,
+            encode_did_key(&address_b.signing_public_key)
+        );
+        profile_a
+            .vault
+            .person_key_vault()
+            .unwrap()
+            .store_collection_unlock("col-a", &KUnlock::from_device_store_bytes([0x66; 32]))
+            .await
+            .unwrap();
+        profile_b
+            .vault
+            .person_key_vault()
+            .unwrap()
+            .store_collection_unlock("col-b", &KUnlock::from_device_store_bytes([0x67; 32]))
+            .await
+            .unwrap();
+        profile_a
+            .platform
+            .seed_cleanup_artifacts_for_test(&profile_a.profile_id);
+        profile_b
+            .platform
+            .seed_cleanup_artifacts_for_test(&profile_b.profile_id);
 
-        let host_a = vault_a.host_key_vault().unwrap();
-        let host_b = vault_b.host_key_vault().unwrap();
-        host_a.initialize_host_seed().await.unwrap();
-        host_b.initialize_host_seed().await.unwrap();
-        let address_a = host_a.generate_address_key(LOCAL).await.unwrap();
-        let address_b = host_b.generate_address_key(LOCAL).await.unwrap();
-        assert_eq!(address_a.signing_key_id, address_b.signing_key_id);
-        assert_eq!(address_a.agreement_key_id, address_b.agreement_key_id);
-        assert_ne!(
-            ProfileVaultKeyAlias::new(&profile_a, &address_a.signing_key_id)
-                .unwrap()
-                .as_str(),
-            ProfileVaultKeyAlias::new(&profile_b, &address_b.signing_key_id)
-                .unwrap()
-                .as_str()
-        );
-
-        let person_a = vault_a.person_key_vault().unwrap();
-        let person_b = vault_b.person_key_vault().unwrap();
-        let authority_a = person_a
-            .create_person_authority_key(&person_a_id, 0)
-            .await
-            .unwrap();
-        let authority_b = person_b
-            .create_person_authority_key(&person_b_id, 0)
-            .await
-            .unwrap();
-        let recovery_a = person_a
-            .create_person_recovery_key(&person_a_id, 0)
-            .await
-            .unwrap();
-        let recovery_b = person_b
-            .create_person_recovery_key(&person_b_id, 0)
-            .await
-            .unwrap();
-        let unlock = KUnlock::from_device_store_bytes([0x55; 32]);
-        person_a
-            .store_collection_unlock(&person_a_id, "col-shared", &unlock)
-            .await
-            .unwrap();
-        person_b
-            .store_collection_unlock(&person_b_id, "col-shared", &unlock)
-            .await
-            .unwrap();
-
-        let admin_a = vault_a.profile_admin_only().unwrap();
-        let admin_b = vault_b.profile_admin_only().unwrap();
-        let expected_a: BTreeSet<_> = [
-            ProfileKeyId::host_root_seed(),
-            ProfileKeyId::host_address(LOCAL).unwrap(),
-            ProfileKeyId::host_address_agreement(LOCAL).unwrap(),
-            authority_a.key_id.clone(),
-            recovery_a.key_id.clone(),
-            ProfileKeyId::person_k_unlock(&person_a_id, "col-shared").unwrap(),
-        ]
-        .into_iter()
-        .collect();
-        let expected_b: BTreeSet<_> = [
-            ProfileKeyId::host_root_seed(),
-            ProfileKeyId::host_address(LOCAL).unwrap(),
-            ProfileKeyId::host_address_agreement(LOCAL).unwrap(),
-            authority_b.key_id.clone(),
-            recovery_b.key_id.clone(),
-            ProfileKeyId::person_k_unlock(&person_b_id, "col-shared").unwrap(),
-        ]
-        .into_iter()
-        .collect();
-        assert_eq!(
-            key_set(admin_a.list_own_key_ids(None, None).await.unwrap()),
-            expected_a
-        );
-        assert_eq!(
-            key_set(admin_b.list_own_key_ids(None, None).await.unwrap()),
-            expected_b
-        );
-        assert_ne!(authority_a.key_id, authority_b.key_id);
-        assert_ne!(recovery_a.key_id, recovery_b.key_id);
-
-        assert_eq!(
-            admin_a
-                .list_own_key_ids(Some(ProfileKeyDomain::Host), None)
-                .await
-                .unwrap()
-                .len(),
-            3
-        );
-        assert_eq!(
-            admin_a
-                .list_own_key_ids(Some(ProfileKeyDomain::Person), None)
-                .await
-                .unwrap()
-                .len(),
-            3
-        );
-        assert_eq!(
-            admin_a
-                .list_own_key_ids(None, Some(ProfileKeyClass::Signing))
-                .await
-                .unwrap()
-                .len(),
-            2
-        );
-        assert_eq!(
-            admin_a
-                .list_own_key_ids(None, Some(ProfileKeyClass::Agreement))
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            admin_a
-                .list_own_key_ids(None, Some(ProfileKeyClass::Secret))
-                .await
-                .unwrap()
-                .len(),
-            3
-        );
-
-        let aliases_a = platform.list_key_aliases(&profile_a).await.unwrap();
-        let aliases_b = platform.list_key_aliases(&profile_b).await.unwrap();
-        let prefix_a = format!("aimail-profile-v1:{PROFILE_A}:key:");
-        let prefix_b = format!("aimail-profile-v1:{PROFILE_B}:key:");
-        assert!(!aliases_a.is_empty());
-        assert!(!aliases_b.is_empty());
+        let admin_a = profile_a.vault.profile_admin_only().unwrap();
+        let admin_b = profile_b.vault.profile_admin_only().unwrap();
+        assert_eq!(admin_a.list_own_key_ids(None, None).await.unwrap().len(), 8);
+        assert_eq!(admin_b.list_own_key_ids(None, None).await.unwrap().len(), 8);
+        let inventory_a = admin_a.profile_inventory().await.unwrap();
+        let inventory_b = admin_b.profile_inventory().await.unwrap();
+        assert_eq!(inventory_a.key_aliases.len(), 4);
+        assert_eq!(inventory_a.secret_refs.len(), 4);
+        assert_eq!(inventory_a.wrap_aliases.len(), 3);
+        assert_eq!(inventory_a.unknown_aliases.len(), 1);
+        assert_eq!(inventory_a.artifacts.len(), 3);
+        assert_eq!(inventory_b.wrap_aliases.len(), 3);
         assert!(
-            aliases_a
+            inventory_a
+                .wrap_aliases
                 .iter()
-                .all(|alias| alias.profile_id() == &profile_a
-                    && alias.as_str().starts_with(&prefix_a))
+                .all(|alias| alias.profile_id() == &profile_a.profile_id)
         );
         assert!(
-            aliases_b
+            inventory_b
+                .wrap_aliases
                 .iter()
-                .all(|alias| alias.profile_id() == &profile_b
-                    && alias.as_str().starts_with(&prefix_b))
+                .all(|alias| alias.profile_id() == &profile_b.profile_id)
         );
-        assert!(
-            aliases_a
-                .iter()
-                .all(|alias| !alias.as_str().starts_with(&prefix_b))
+        let exports = admin_a
+            .export_backup_entries(PersonRecoveryRole::Current { index: 0 })
+            .await
+            .unwrap();
+        assert_eq!(exports.len(), 1);
+        assert_eq!(exports[0].key_id, profile_a.r0.key_id);
+        assert_eq!(
+            exports[0]
+                .recovery_authority_seed
+                .recovery_authority_did_key(),
+            profile_a.r0.did_key
         );
-        let secrets_a = platform.list_secret_refs(&profile_a).await.unwrap();
-        let secrets_b = platform.list_secret_refs(&profile_b).await.unwrap();
-        assert!(
-            secrets_a
-                .iter()
-                .all(|secret| secret.profile_id() == &profile_a)
-        );
-        assert!(
-            secrets_b
-                .iter()
-                .all(|secret| secret.profile_id() == &profile_b)
-        );
+        assert!(matches!(
+            admin_a
+                .export_backup_entries(PersonRecoveryRole::Initial)
+                .await,
+            Err(ProfileVaultError::InvalidRecoveryExportRole(_))
+        ));
 
-        // Exact deletion of Profile A's address entries leaves Profile B's same local IDs usable.
+        // Removing both A address aliases does not touch B's same KeyIDs.
+        admin_a.delete_key(&address_a.signing_key_id).await.unwrap();
         admin_a
-            .delete_key(&ProfileKeyId::host_address(LOCAL).unwrap())
-            .await
-            .unwrap();
-        admin_a
-            .delete_key(&ProfileKeyId::host_address_agreement(LOCAL).unwrap())
+            .delete_key(&address_a.agreement_key_id)
             .await
             .unwrap();
         assert!(matches!(
-            host_a.sign_host_address(LOCAL, b"deleted").await,
+            host_a
+                .sign_host_address(&address_a.local_id, b"deleted")
+                .await,
             Err(ProfileVaultError::Platform(KeyVaultError::KeyNotFound(_)))
         ));
-        assert!(host_b.sign_host_address(LOCAL, b"b-still").await.is_ok());
-        assert_eq!(admin_a.list_own_key_ids(None, None).await.unwrap().len(), 4);
-        assert_eq!(
-            key_set(admin_b.list_own_key_ids(None, None).await.unwrap()),
-            expected_b
-        );
+        host_b
+            .sign_host_address(&address_b.local_id, b"b-still")
+            .await
+            .unwrap();
+        assert_eq!(admin_a.list_own_key_ids(None, None).await.unwrap().len(), 6);
 
-        // Destroy only A; B must survive with all state and usable capabilities.
-        admin_a.destroy_profile().await.unwrap();
-        assert!(!guard_a.is_open());
+        // A leftover artifact makes cleanup incomplete and keeps A's guard open.
+        let retained = ProfileVaultArtifact::new(
+            profile_a.profile_id.clone(),
+            "credentials/retained.bin",
+            ProfileVaultArtifactKind::Other,
+        )
+        .unwrap();
+        profile_a
+            .platform
+            .retain_artifact_for_test(retained.clone());
         assert!(matches!(
-            vault_a.profile_ref(),
-            Err(ProfileVaultError::Closed)
+            admin_a.destroy_profile().await,
+            Err(ProfileVaultError::CleanupIncomplete(_))
         ));
+        assert!(profile_a.guard.is_open());
+        let after_failed = admin_a.profile_inventory().await.unwrap();
+        assert_eq!(after_failed.artifacts, vec![retained.clone()]);
+        assert_eq!(after_failed.key_aliases.len(), 0);
+        assert_eq!(after_failed.secret_refs.len(), 0);
+        assert_eq!(after_failed.wrap_aliases.len(), 0);
+        assert_eq!(after_failed.unknown_aliases.len(), 0);
+        assert_eq!(admin_b.list_own_key_ids(None, None).await.unwrap().len(), 8);
+
+        profile_a
+            .platform
+            .clear_retained_artifacts_for_test(&profile_a.profile_id);
+        admin_a.destroy_profile().await.unwrap();
+        assert!(!profile_a.guard.is_open());
         assert!(
-            platform
-                .list_key_aliases(&profile_a)
+            profile_a
+                .platform
+                .profile_inventory(&profile_a.profile_id)
                 .await
                 .unwrap()
                 .is_empty()
         );
-        assert!(
-            platform
-                .list_secret_refs(&profile_a)
+        let inventory_b_after = admin_b.profile_inventory().await.unwrap();
+        assert_eq!(inventory_b_after.key_aliases.len(), 4);
+        assert_eq!(inventory_b_after.secret_refs.len(), 4);
+        assert_eq!(inventory_b_after.wrap_aliases.len(), 3);
+        assert_eq!(inventory_b_after.unknown_aliases.len(), 1);
+        assert_eq!(inventory_b_after.artifacts.len(), 3);
+        host_b
+            .host_signing_capability()
+            .await
+            .unwrap()
+            .sign_host_payload(b"b-after-a-destroy")
+            .unwrap();
+        assert_eq!(
+            profile_b
+                .signer()
+                .authority_public_key(PersonAuthorityRole::Current { index: 0 })
                 .await
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            profile_b.a0
         );
-        assert_eq!(
-            key_set(admin_b.list_own_key_ids(None, None).await.unwrap()),
-            expected_b
-        );
-        assert_eq!(
-            platform.list_secret_refs(&profile_b).await.unwrap().len(),
-            3
-        );
-        let host_signing_b = host_b
-            .host_signing_capability(&HOST_ROOT_HASH)
-            .await
-            .unwrap();
-        assert!(host_signing_b.sign_host_payload(b"b-after-destroy").is_ok());
-        let signer_b = person_b.person_signer(&person_b_id).unwrap();
-        let object = json!({"probe": "profile-b-after-a-destroy"});
-        signer_b
-            .authorize(PersonAuthoritySigningRequest {
-                action: PersonAuthorityAction::CredentialAcceptance,
-                role: PersonAuthorityRole::Current { index: 0 },
-                unsigned_object: &object,
-            })
-            .await
-            .unwrap();
-        assert!(guard_b.is_open());
     }
 
     #[tokio::test]
-    async fn host_and_person_capabilities_keep_seed_and_domain_boundaries() {
-        let platform = platform();
-        let (guard, vault) = open_profile(platform, profile(PROFILE_A), 1);
-        let host = vault.host_key_vault().unwrap();
-        host.initialize_host_seed().await.unwrap();
-        assert!(matches!(
-            host.initialize_host_seed().await,
-            Err(ProfileVaultError::Platform(
-                KeyVaultError::KeyAlreadyExists(_)
-            ))
-        ));
-
-        let host_signing = host.host_signing_capability(&HOST_ROOT_HASH).await.unwrap();
-        let host_signing_again = host.host_signing_capability(&HOST_ROOT_HASH).await.unwrap();
-        let host_signing_other = host.host_signing_capability(&[0x72; 32]).await.unwrap();
-        assert_eq!(
-            host_signing.host_id().unwrap(),
-            host_signing_again.host_id().unwrap()
-        );
-        assert_eq!(
-            host_signing.public_key().unwrap(),
-            host_signing_again.public_key().unwrap()
-        );
-        assert_ne!(
-            host_signing.host_id().unwrap(),
-            host_signing_other.host_id().unwrap()
-        );
-        assert_eq!(
-            crate::crypto::decode_did_key_pubkey(host_signing.host_id().unwrap()).unwrap(),
-            host_signing.public_key().unwrap()
-        );
-        let host_signature = host_signing.sign_host_payload(b"HostProof-v1").unwrap();
-        assert!(ed25519::verify(
-            &host_signing.public_key().unwrap(),
-            b"HostProof-v1",
-            &host_signature.0
-        ));
-
+    async fn host_address_and_collection_unlock_remain_domain_separated() {
+        let profile = profile_fixture(PROFILE_A, PERSON_A, 0x71).await;
+        let host = profile.vault.host_key_vault().unwrap();
         let address = host.generate_address_key(LOCAL).await.unwrap();
         assert_eq!(
             address.signing_did_key,
             encode_did_key(&address.signing_public_key)
         );
+        let signature = host
+            .sign_host_address(LOCAL, b"address-binding")
+            .await
+            .unwrap();
+        assert!(ed25519::verify(
+            &address.signing_public_key,
+            b"address-binding",
+            &signature.0
+        ));
         let fresh = host.generate_fresh_address_key().await.unwrap();
         assert_eq!(fresh.local_id.len(), 32);
         assert!(
@@ -3856,773 +5793,1422 @@ mod tests {
                 .bytes()
                 .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         );
-        assert_eq!(
-            fresh.signing_key_id,
-            ProfileKeyId::host_address(&fresh.local_id).unwrap()
-        );
-        assert_eq!(
-            fresh.agreement_key_id,
-            ProfileKeyId::host_address_agreement(&fresh.local_id).unwrap()
-        );
-        let address_signature = host
-            .sign_host_address(LOCAL, b"address-binding")
-            .await
-            .unwrap();
-        assert!(ed25519::verify(
-            &address.signing_public_key,
-            b"address-binding",
-            &address_signature.0
-        ));
-        assert_eq!(
-            host.host_address_agreement_public_key(LOCAL).await.unwrap(),
-            address.agreement_public_key
-        );
-        let peer_local = "fedcba9876543210fedcba9876543210";
-        let peer = host.generate_address_key(peer_local).await.unwrap();
+        let peer = host.generate_fresh_address_key().await.unwrap();
         let shared = host
-            .agree_host_address(LOCAL, &peer.agreement_public_key)
+            .agree_host_address(&address.local_id, &peer.agreement_public_key)
             .await
             .unwrap();
         assert_eq!(shared.as_bytes().len(), 32);
-        assert_eq!(
-            host.sign_host_address(peer_local, b"peer")
-                .await
-                .unwrap()
-                .0
-                .len(),
-            64
-        );
+        host.delete_address_key(&address.local_id).await.unwrap();
         assert!(matches!(
-            host.generate_address_key("person-authority/11111111111111111111111111111111/a0")
-                .await,
-            Err(ProfileVaultError::InvalidKeyId(_))
+            host.sign_host_address(&address.local_id, b"deleted").await,
+            Err(ProfileVaultError::Platform(KeyVaultError::KeyNotFound(_)))
         ));
 
-        let person_id = person(PERSON_A);
-        let person_vault = vault.person_key_vault().unwrap();
-        assert!(matches!(
-            person_vault
-                .create_person_authority_key(&person("person:not-hex"), 0)
-                .await,
-            Err(ProfileVaultError::InvalidKeyId(_))
-        ));
-        let a0 = person_vault
-            .create_person_authority_key(&person_id, 0)
-            .await
-            .unwrap();
-        let r0 = person_vault
-            .create_person_recovery_key(&person_id, 0)
-            .await
-            .unwrap();
-        let signer = person_vault.person_signer(&person_id).unwrap();
-        assert_eq!(
-            signer
-                .authority_public_key(PersonAuthorityRole::Initial)
-                .await
-                .unwrap(),
-            a0
-        );
-        assert_eq!(
-            signer
-                .recovery_public_key(PersonRecoveryRole::Initial)
-                .await
-                .unwrap(),
-            r0
-        );
-
-        let object = json!({"personAction": "boundary"});
-        let authority_signature = signer
-            .authorize(PersonAuthoritySigningRequest {
-                action: PersonAuthorityAction::EnrollmentReservation,
-                role: PersonAuthorityRole::Initial,
-                unsigned_object: &object,
-            })
-            .await
-            .unwrap();
-        assert!(ed25519::verify(
-            &a0.public_key,
-            &canonical_input(HOST_RESERVATION_PERSON_AUTHORITY_DOMAIN, &object),
-            &authority_signature.0
-        ));
-        let recovery_signature = signer
-            .use_recovery_authority(PersonRecoverySigningRequest {
-                action: PersonRecoveryAction::CancelReservation,
-                role: PersonRecoveryRole::Initial,
-                unsigned_object: &object,
-            })
-            .await
-            .unwrap();
-        assert!(ed25519::verify(
-            &r0.public_key,
-            &canonical_input(HOST_RESERVATION_CANCEL_SIGNING_DOMAIN, &object),
-            &recovery_signature.0
-        ));
-
-        let unlock = KUnlock::from_device_store_bytes([0x66; 32]);
+        let person_vault = profile.vault.person_key_vault().unwrap();
+        let unlock = KUnlock::from_device_store_bytes([0x68; 32]);
         person_vault
-            .store_collection_unlock(&person_id, "col-boundary", &unlock)
+            .store_collection_unlock("col-boundary", &unlock)
             .await
             .unwrap();
-        let handle = signer
+        let handle = person_vault
+            .person_signer()
+            .unwrap()
             .open_collection_unlock(CollectionUnlockRequest {
                 collection_id: "col-boundary",
             })
             .await
             .unwrap();
-        assert_eq!(handle.unlock().unwrap().as_bytes(), &[0x66; 32]);
+        assert_eq!(handle.unlock().unwrap().as_bytes(), &[0x68; 32]);
+        assert_eq!(handle.collection_id().unwrap(), "col-boundary");
+    }
 
-        // Non-current and cross-domain action/role combinations are rejected before signing.
-        assert!(matches!(
-            signer
-                .authorize(PersonAuthoritySigningRequest {
-                    action: PersonAuthorityAction::ServiceConfirmation,
+    #[allow(clippy::too_many_arguments)]
+    fn assert_person_signature(
+        signature: &PersonSignature,
+        public_key: &[u8; 32],
+        signing_input: &[u8],
+        action: PersonSigningAction,
+        role: PersonSigningRole,
+        authority_did: &str,
+        signing_context: &PersonSigningContext,
+        expected_digest: &str,
+        confirmation: &ConfirmationReference,
+    ) {
+        assert_eq!(signature.action, action);
+        assert_eq!(signature.role, role);
+        assert_eq!(signature.authority_did, authority_did);
+        assert_eq!(signature.signing_context, *signing_context);
+        assert_eq!(signature.object_digest, expected_digest);
+        assert_eq!(&signature.confirmation_reference, confirmation);
+        assert_eq!(signature.signature_hex.len(), 128);
+        assert_eq!(signature.signature.0.len(), 64);
+        assert_eq!(signature.signature_hex, hex::encode(&signature.signature.0));
+        let bytes = hex::decode(&signature.signature_hex).unwrap();
+        assert_eq!(bytes, signature.signature.0);
+        assert!(ed25519::verify(public_key, signing_input, &bytes));
+    }
+
+    fn input_digest(input: &[u8]) -> String {
+        format!("blake2b:{}", hex::encode(blake2b256(input)))
+    }
+
+    #[tokio::test]
+    async fn person_signer_initial_current_backup_and_host_binding_typed_actions() {
+        let profile = profile_fixture(PROFILE_A, PERSON_A, 0x71).await;
+        let signer = profile.signer();
+        let confirmation = confirmation();
+        let context = PersonSigningContext::Profile(profile.profile_ref());
+
+        let provider = provider_body(&profile);
+        let provider_a_input = provider.person_authority_signing_input().unwrap();
+        let provider_a = signer
+            .authorize(
+                PersonAuthoritySigningRequest::ProviderReservationAuthorization {
                     role: PersonAuthorityRole::Initial,
-                    unsigned_object: &object,
-                })
-                .await,
-            Err(ProfileVaultError::InvalidSigningRequest(_))
-        ));
-        assert!(matches!(
-            signer
-                .use_recovery_authority(PersonRecoverySigningRequest {
-                    action: PersonRecoveryAction::PersonDeletion,
-                    role: PersonRecoveryRole::TargetProof { index: 1 },
-                    unsigned_object: &object,
-                })
-                .await,
-            Err(ProfileVaultError::InvalidSigningRequest(_))
-        ));
-        assert!(guard.is_open());
-    }
-
-    #[tokio::test]
-    async fn person_signer_closed_action_table_has_exact_domains_and_host_binding_wire() {
-        let platform = platform();
-        let (_guard, vault) = open_profile(platform, profile(PROFILE_A), 1);
-        let person_id = person(PERSON_A);
-        let person = vault.person_key_vault().unwrap();
-        let a0 = person
-            .create_person_authority_key(&person_id, 0)
+                    body: &provider,
+                },
+                &confirmation,
+            )
             .await
             .unwrap();
-        let a1 = person
-            .create_person_authority_key(&person_id, 1)
-            .await
-            .unwrap();
-        let a2 = person
-            .create_person_authority_key(&person_id, 2)
-            .await
-            .unwrap();
-        let r0 = person
-            .create_person_recovery_key(&person_id, 0)
-            .await
-            .unwrap();
-        let r1 = person
-            .create_person_recovery_key(&person_id, 1)
-            .await
-            .unwrap();
-        let r2 = person
-            .create_person_recovery_key(&person_id, 2)
-            .await
-            .unwrap();
-        let signer = person.person_signer(&person_id).unwrap();
-        let initial = PersonAuthorityRole::Initial;
-        let current = PersonAuthorityRole::Current { index: 1 };
-        let target = PersonAuthorityRole::TargetProof { index: 2 };
-        let recovery_initial = PersonRecoveryRole::Initial;
-        let recovery_current = PersonRecoveryRole::Current { index: 1 };
-        let recovery_target = PersonRecoveryRole::TargetProof { index: 2 };
-        assert_eq!(signer.authority_public_key(initial).await.unwrap(), a0);
-        assert_eq!(signer.authority_public_key(current).await.unwrap(), a1);
-        assert_eq!(signer.authority_public_key(target).await.unwrap(), a2);
-        assert_eq!(
-            signer.recovery_public_key(recovery_initial).await.unwrap(),
-            r0
+        assert_person_signature(
+            &provider_a,
+            &profile.a0.public_key,
+            &provider_a_input,
+            PersonSigningAction::ProviderReservationAuthorization,
+            PersonSigningRole::InitialPersonAuthority,
+            &profile.a0.did_key,
+            &context,
+            &input_digest(&provider_a_input),
+            &confirmation,
         );
-        assert_eq!(
-            signer.recovery_public_key(recovery_current).await.unwrap(),
-            r1
-        );
-        assert_eq!(
-            signer.recovery_public_key(recovery_target).await.unwrap(),
-            r2
+        let provider_r_input = provider.recovery_authority_signing_input().unwrap();
+        let provider_r = signer
+            .use_recovery_authority(
+                PersonRecoverySigningRequest::ProviderReservationAuthorization {
+                    role: PersonRecoveryRole::Initial,
+                    body: &provider,
+                },
+                &confirmation,
+            )
+            .await
+            .unwrap();
+        assert_person_signature(
+            &provider_r,
+            &profile.r0.public_key,
+            &provider_r_input,
+            PersonSigningAction::ProviderReservationAuthorization,
+            PersonSigningRole::InitialRecoveryAuthority,
+            &profile.r0.did_key,
+            &context,
+            &input_digest(&provider_r_input),
+            &confirmation,
         );
 
-        let object = json!({"closedActionProbe": true});
-        assert_authority_case(
-            &signer,
-            initial,
-            PersonAuthorityAction::ProviderReservationAuthorization,
-            PROVIDER_RESERVATION_AUTHORIZATION_PERSON_AUTHORITY_DOMAIN,
-            &a0.public_key,
-            &object,
-        )
-        .await;
-        assert_authority_case(
-            &signer,
-            initial,
-            PersonAuthorityAction::EnrollmentReservation,
-            HOST_RESERVATION_PERSON_AUTHORITY_DOMAIN,
-            &a0.public_key,
-            &object,
-        )
-        .await;
-        assert_authority_case(
-            &signer,
-            current,
-            PersonAuthorityAction::CredentialAcceptance,
-            PROVIDER_CREDENTIAL_ACCEPTANCE_SIGNING_DOMAIN,
-            &a1.public_key,
-            &object,
-        )
-        .await;
-        assert_authority_case(
-            &signer,
-            current,
-            PersonAuthorityAction::ServiceConfirmation,
-            SERVICE_CONFIRMATION_PERSON_CONSENT_SIGNING_DOMAIN,
-            &a1.public_key,
-            &object,
-        )
-        .await;
-        assert_authority_case(
-            &signer,
-            target,
-            PersonAuthorityAction::MigrationReservation,
-            HOST_RESERVATION_PERSON_AUTHORITY_DOMAIN,
-            &a2.public_key,
-            &object,
-        )
-        .await;
-        assert_authority_case(
-            &signer,
-            target,
-            PersonAuthorityAction::RecoveryTransition,
-            RECOVERY_TRANSITION_V2_PERSON_AUTHORITY_DOMAIN,
-            &a2.public_key,
-            &object,
-        )
-        .await;
-
-        assert_recovery_case(
-            &signer,
-            recovery_initial,
-            PersonRecoveryAction::ProviderReservationAuthorization,
-            PROVIDER_RESERVATION_AUTHORIZATION_RECOVERY_AUTHORITY_DOMAIN,
-            &r0.public_key,
-            &object,
-        )
-        .await;
-        assert_recovery_case(
-            &signer,
-            recovery_initial,
-            PersonRecoveryAction::EnrollmentReservation,
-            HOST_RESERVATION_RECOVERY_AUTHORITY_DOMAIN,
-            &r0.public_key,
-            &object,
-        )
-        .await;
-        assert_recovery_case(
-            &signer,
-            recovery_initial,
-            PersonRecoveryAction::CancelReservation,
-            HOST_RESERVATION_CANCEL_SIGNING_DOMAIN,
-            &r0.public_key,
-            &object,
-        )
-        .await;
-        assert_recovery_case(
-            &signer,
-            recovery_current,
-            PersonRecoveryAction::MigrationReservation,
-            HOST_RESERVATION_CURRENT_RECOVERY_AUTHORITY_DOMAIN,
-            &r1.public_key,
-            &object,
-        )
-        .await;
-        assert_recovery_case(
-            &signer,
-            recovery_current,
-            PersonRecoveryAction::RecoveryTransition,
-            RECOVERY_TRANSITION_V2_OLD_RECOVERY_AUTHORITY_DOMAIN,
-            &r1.public_key,
-            &object,
-        )
-        .await;
-        assert_recovery_case(
-            &signer,
-            recovery_current,
-            PersonRecoveryAction::CancelReservation,
-            HOST_RESERVATION_CANCEL_SIGNING_DOMAIN,
-            &r1.public_key,
-            &object,
-        )
-        .await;
-        assert_recovery_case(
-            &signer,
-            recovery_current,
-            PersonRecoveryAction::PersonDeletion,
-            PERSON_DELETION_RECOVERY_AUTHORITY_DOMAIN,
-            &r1.public_key,
-            &object,
-        )
-        .await;
-        assert_recovery_case(
-            &signer,
-            recovery_target,
-            PersonRecoveryAction::MigrationReservation,
-            HOST_RESERVATION_RECOVERY_AUTHORITY_DOMAIN,
-            &r2.public_key,
-            &object,
-        )
-        .await;
-        assert_recovery_case(
-            &signer,
-            recovery_target,
-            PersonRecoveryAction::RecoveryTransition,
-            RECOVERY_TRANSITION_V2_RECOVERY_AUTHORITY_DOMAIN,
-            &r2.public_key,
-            &object,
-        )
-        .await;
-
-        let host_id = host_id_from_key_seed(&[0x31; 32]);
-        let hkb = hash(b"host-binding-hkb");
-        let claims = HostBindingClaims {
-            issuer: a1.did_key.clone(),
-            subject_kind: "person".into(),
-            subject_id: person_id.as_str().to_string(),
-            host_id: host_id.clone(),
-            role: None,
-            scope: None,
-            workspace: None,
-            valid_from: 1,
-            valid_until: Some(100),
-            binding_state: HostBindingState::Active,
-            initial_host_key_binding_hash: hkb.clone(),
-            issuer_host: HostRef {
-                host_id: host_id.clone(),
-                host_key_binding_hash: hkb.clone(),
-            },
-        };
-        let binding_signature = signer
-            .authorize_person_host_binding(PersonHostBindingRequest {
-                role: current,
-                claims: &claims,
-            })
+        let enrollment = enrollment_body(&profile);
+        let enrollment_a_input = enrollment.person_authority_signing_input().unwrap();
+        let enrollment_a = signer
+            .authorize(
+                PersonAuthoritySigningRequest::EnrollmentReservation {
+                    role: PersonAuthorityRole::Initial,
+                    body: &enrollment,
+                },
+                &confirmation,
+            )
             .await
             .unwrap();
-        assert!(ed25519::verify(
-            &a1.public_key,
-            &claims.signing_input().unwrap(),
-            &binding_signature.0
-        ));
+        assert_person_signature(
+            &enrollment_a,
+            &profile.a0.public_key,
+            &enrollment_a_input,
+            PersonSigningAction::EnrollmentReservation,
+            PersonSigningRole::InitialPersonAuthority,
+            &profile.a0.did_key,
+            &context,
+            &input_digest(&enrollment_a_input),
+            &confirmation,
+        );
+        let enrollment_r_input = enrollment.recovery_authority_signing_input().unwrap();
+        let enrollment_r = signer
+            .use_recovery_authority(
+                PersonRecoverySigningRequest::EnrollmentReservation {
+                    role: PersonRecoveryRole::Initial,
+                    body: &enrollment,
+                },
+                &confirmation,
+            )
+            .await
+            .unwrap();
+        assert_person_signature(
+            &enrollment_r,
+            &profile.r0.public_key,
+            &enrollment_r_input,
+            PersonSigningAction::EnrollmentReservation,
+            PersonSigningRole::InitialRecoveryAuthority,
+            &profile.r0.did_key,
+            &context,
+            &input_digest(&enrollment_r_input),
+            &confirmation,
+        );
 
-        let mut wrong_subject_kind = claims.clone();
-        wrong_subject_kind.subject_kind = "service".into();
-        assert!(matches!(
-            signer
-                .authorize_person_host_binding(PersonHostBindingRequest {
-                    role: current,
-                    claims: &wrong_subject_kind,
-                })
-                .await,
-            Err(ProfileVaultError::InvalidHostBindingClaims(_))
-        ));
-        let mut wrong_issuer = claims.clone();
-        wrong_issuer.issuer = a0.did_key.clone();
-        assert!(matches!(
-            signer
-                .authorize_person_host_binding(PersonHostBindingRequest {
-                    role: current,
-                    claims: &wrong_issuer,
-                })
-                .await,
-            Err(ProfileVaultError::InvalidHostBindingClaims(_))
-        ));
-        let mut wrong_role_claim = claims.clone();
-        wrong_role_claim.role = Some("admin".into());
-        assert!(matches!(
-            signer
-                .authorize_person_host_binding(PersonHostBindingRequest {
-                    role: current,
-                    claims: &wrong_role_claim,
-                })
-                .await,
-            Err(ProfileVaultError::InvalidHostBindingClaims(_))
-        ));
-        let mut wrong_issuer_host = claims.clone();
-        wrong_issuer_host.issuer_host.host_key_binding_hash = hash(b"different-hkb");
-        assert!(matches!(
-            signer
-                .authorize_person_host_binding(PersonHostBindingRequest {
-                    role: current,
-                    claims: &wrong_issuer_host,
-                })
-                .await,
-            Err(ProfileVaultError::InvalidHostBindingClaims(_))
-        ));
-        assert!(matches!(
-            signer
-                .authorize_person_host_binding(PersonHostBindingRequest {
-                    role: target,
+        let acceptance = credential_acceptance(&profile);
+        let acceptance_input = acceptance.signing_input().unwrap();
+        let acceptance_signature = signer
+            .authorize(
+                PersonAuthoritySigningRequest::CredentialAcceptance {
+                    role: PersonAuthorityRole::Current { index: 0 },
+                    object: &acceptance,
+                },
+                &confirmation,
+            )
+            .await
+            .unwrap();
+        assert_person_signature(
+            &acceptance_signature,
+            &profile.a0.public_key,
+            &acceptance_input,
+            PersonSigningAction::CredentialAcceptance,
+            PersonSigningRole::CurrentPersonAuthority { index: 0 },
+            &profile.a0.did_key,
+            &context,
+            &input_digest(&acceptance_input),
+            &confirmation,
+        );
+        let mut signed_acceptance = acceptance.clone();
+        signed_acceptance.signature = acceptance_signature.signature_hex.clone();
+        signed_acceptance.validate().unwrap();
+
+        let consent = consent(&profile);
+        let consent_input = consent.signing_input().unwrap();
+        let consent_signature = signer
+            .authorize(
+                PersonAuthoritySigningRequest::ServiceConfirmation {
+                    role: PersonAuthorityRole::Current { index: 0 },
+                    object: &consent,
+                },
+                &confirmation,
+            )
+            .await
+            .unwrap();
+        assert_person_signature(
+            &consent_signature,
+            &profile.a0.public_key,
+            &consent_input,
+            PersonSigningAction::ServiceConfirmation,
+            PersonSigningRole::CurrentPersonAuthority { index: 0 },
+            &profile.a0.did_key,
+            &context,
+            &input_digest(&consent_input),
+            &confirmation,
+        );
+        let mut signed_consent = consent.clone();
+        signed_consent.signature = consent_signature.signature_hex.clone();
+        signed_consent.validate().unwrap();
+
+        let claims = host_binding_claims(&profile, 500, Some(1500));
+        let claims_input = claims.signing_input().unwrap();
+        let claims_digest = claims.binding_hash().unwrap();
+        let claims_signature = signer
+            .authorize(
+                PersonAuthoritySigningRequest::PersonHostBinding {
+                    role: PersonAuthorityRole::Current { index: 0 },
                     claims: &claims,
-                })
-                .await,
-            Err(ProfileVaultError::InvalidSigningRequest(_))
-        ));
+                    verified_at: VerifiedTime::new(1000).unwrap(),
+                },
+                &confirmation,
+            )
+            .await
+            .unwrap();
+        assert_person_signature(
+            &claims_signature,
+            &profile.a0.public_key,
+            &claims_input,
+            PersonSigningAction::PersonHostBinding,
+            PersonSigningRole::CurrentPersonAuthority { index: 0 },
+            &profile.a0.did_key,
+            &context,
+            &claims_digest,
+            &confirmation,
+        );
 
-        // Every action/role mismatch and invalid target index is rejected before signing.
-        assert!(matches!(
-            signer
-                .authorize(PersonAuthoritySigningRequest {
-                    action: PersonAuthorityAction::CredentialAcceptance,
-                    role: initial,
-                    unsigned_object: &object,
-                })
-                .await,
-            Err(ProfileVaultError::InvalidSigningRequest(_))
-        ));
-        assert!(matches!(
-            signer
-                .authorize(PersonAuthoritySigningRequest {
-                    action: PersonAuthorityAction::ProviderReservationAuthorization,
-                    role: current,
-                    unsigned_object: &object,
-                })
-                .await,
-            Err(ProfileVaultError::InvalidSigningRequest(_))
-        ));
-        assert!(matches!(
-            signer
-                .authorize(PersonAuthoritySigningRequest {
-                    action: PersonAuthorityAction::EnrollmentReservation,
-                    role: target,
-                    unsigned_object: &object,
-                })
-                .await,
-            Err(ProfileVaultError::InvalidSigningRequest(_))
-        ));
-        assert!(matches!(
-            signer
-                .authorize(PersonAuthoritySigningRequest {
-                    action: PersonAuthorityAction::CredentialAcceptance,
-                    role: PersonAuthorityRole::TargetProof { index: 0 },
-                    unsigned_object: &object,
-                })
-                .await,
-            Err(ProfileVaultError::InvalidSigningRequest(_))
-        ));
-        assert!(matches!(
-            signer
-                .use_recovery_authority(PersonRecoverySigningRequest {
-                    action: PersonRecoveryAction::MigrationReservation,
-                    role: recovery_initial,
-                    unsigned_object: &object,
-                })
-                .await,
-            Err(ProfileVaultError::InvalidSigningRequest(_))
-        ));
-        assert!(matches!(
-            signer
-                .use_recovery_authority(PersonRecoverySigningRequest {
-                    action: PersonRecoveryAction::ProviderReservationAuthorization,
-                    role: recovery_current,
-                    unsigned_object: &object,
-                })
-                .await,
-            Err(ProfileVaultError::InvalidSigningRequest(_))
-        ));
-        assert!(matches!(
-            signer
-                .use_recovery_authority(PersonRecoverySigningRequest {
-                    action: PersonRecoveryAction::CancelReservation,
-                    role: recovery_target,
-                    unsigned_object: &object,
-                })
-                .await,
-            Err(ProfileVaultError::InvalidSigningRequest(_))
-        ));
-        assert!(matches!(
-            signer
-                .use_recovery_authority(PersonRecoverySigningRequest {
-                    action: PersonRecoveryAction::PersonDeletion,
-                    role: PersonRecoveryRole::TargetProof { index: 0 },
-                    unsigned_object: &object,
-                })
-                .await,
-            Err(ProfileVaultError::InvalidSigningRequest(_))
-        ));
-        assert!(matches!(
-            signer
-                .authorize(PersonAuthoritySigningRequest {
-                    action: PersonAuthorityAction::CredentialAcceptance,
-                    role: current,
-                    unsigned_object: &json!(["not", "an", "object"]),
-                })
-                .await,
-            Err(ProfileVaultError::InvalidSigningRequest(_))
+        for authorization in [
+            backup_collection_binding(&profile),
+            backup_identity_request(&profile),
+        ] {
+            let input = authorization.signing_input().unwrap();
+            let signature = signer
+                .authorize(
+                    PersonAuthoritySigningRequest::BackupAuthorization {
+                        role: PersonAuthorityRole::Current { index: 0 },
+                        authorization: &authorization,
+                    },
+                    &confirmation,
+                )
+                .await
+                .unwrap();
+            assert_person_signature(
+                &signature,
+                &profile.a0.public_key,
+                &input,
+                PersonSigningAction::PersonBackupAuthorization,
+                PersonSigningRole::CurrentPersonAuthority { index: 0 },
+                &profile.a0.did_key,
+                &context,
+                &input_digest(&input),
+                &confirmation,
+            );
+            let mut signed = authorization.clone();
+            signed.person_authority_signature = Some(signature.signature_hex);
+            signed.verify_person_authority_signature().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn person_signer_migration_transition_cancel_and_deletion_typed_actions() {
+        let profile = profile_fixture(PROFILE_A, PERSON_A, 0x71).await;
+        let signer = profile.signer();
+        let confirmation = confirmation();
+        let context = PersonSigningContext::Profile(profile.profile_ref());
+        let migration = migration_body(&profile);
+        let transition = transition_body(&profile, &migration);
+
+        let migration_a_input = migration.person_authority_signing_input().unwrap();
+        let signature = signer
+            .authorize(
+                PersonAuthoritySigningRequest::MigrationReservationTargetProof {
+                    role: PersonAuthorityRole::TargetProof { index: 1 },
+                    body: &migration,
+                },
+                &confirmation,
+            )
+            .await
+            .unwrap();
+        assert_person_signature(
+            &signature,
+            &profile.a1.public_key,
+            &migration_a_input,
+            PersonSigningAction::MigrationReservation,
+            PersonSigningRole::TargetPersonAuthorityProof { index: 1 },
+            &profile.a1.did_key,
+            &context,
+            &input_digest(&migration_a_input),
+            &confirmation,
+        );
+
+        let transition_a_input = transition.new_person_authority_signing_input().unwrap();
+        let signature = signer
+            .authorize(
+                PersonAuthoritySigningRequest::RecoveryTransitionTargetProof {
+                    role: PersonAuthorityRole::TargetProof { index: 1 },
+                    body: &transition,
+                },
+                &confirmation,
+            )
+            .await
+            .unwrap();
+        assert_person_signature(
+            &signature,
+            &profile.a1.public_key,
+            &transition_a_input,
+            PersonSigningAction::RecoveryTransition,
+            PersonSigningRole::TargetPersonAuthorityProof { index: 1 },
+            &profile.a1.did_key,
+            &context,
+            &input_digest(&transition_a_input),
+            &confirmation,
+        );
+
+        let migration_r_current_input = migration
+            .current_recovery_authority_signing_input()
+            .unwrap();
+        let signature = signer
+            .use_recovery_authority(
+                PersonRecoverySigningRequest::MigrationReservationCurrentRecovery {
+                    role: PersonRecoveryRole::Current { index: 0 },
+                    body: &migration,
+                },
+                &confirmation,
+            )
+            .await
+            .unwrap();
+        assert_person_signature(
+            &signature,
+            &profile.r0.public_key,
+            &migration_r_current_input,
+            PersonSigningAction::MigrationReservation,
+            PersonSigningRole::CurrentRecoveryAuthority { index: Some(0) },
+            &profile.r0.did_key,
+            &context,
+            &input_digest(&migration_r_current_input),
+            &confirmation,
+        );
+
+        let migration_r_target_input = migration.recovery_authority_signing_input().unwrap();
+        let signature = signer
+            .use_recovery_authority(
+                PersonRecoverySigningRequest::MigrationReservationTargetProof {
+                    role: PersonRecoveryRole::TargetProof { index: 1 },
+                    body: &migration,
+                },
+                &confirmation,
+            )
+            .await
+            .unwrap();
+        assert_person_signature(
+            &signature,
+            &profile.r1.public_key,
+            &migration_r_target_input,
+            PersonSigningAction::MigrationReservation,
+            PersonSigningRole::TargetRecoveryAuthorityProof { index: 1 },
+            &profile.r1.did_key,
+            &context,
+            &input_digest(&migration_r_target_input),
+            &confirmation,
+        );
+
+        let transition_r_current_input = transition.old_recovery_authority_signing_input().unwrap();
+        let signature = signer
+            .use_recovery_authority(
+                PersonRecoverySigningRequest::RecoveryTransitionCurrentRecovery {
+                    role: PersonRecoveryRole::Current { index: 0 },
+                    body: &transition,
+                },
+                &confirmation,
+            )
+            .await
+            .unwrap();
+        assert_person_signature(
+            &signature,
+            &profile.r0.public_key,
+            &transition_r_current_input,
+            PersonSigningAction::RecoveryTransition,
+            PersonSigningRole::CurrentRecoveryAuthority { index: Some(0) },
+            &profile.r0.did_key,
+            &context,
+            &input_digest(&transition_r_current_input),
+            &confirmation,
+        );
+
+        let transition_r_target_input = transition.new_recovery_authority_signing_input().unwrap();
+        let signature = signer
+            .use_recovery_authority(
+                PersonRecoverySigningRequest::RecoveryTransitionTargetProof {
+                    role: PersonRecoveryRole::TargetProof { index: 1 },
+                    body: &transition,
+                },
+                &confirmation,
+            )
+            .await
+            .unwrap();
+        assert_person_signature(
+            &signature,
+            &profile.r1.public_key,
+            &transition_r_target_input,
+            PersonSigningAction::RecoveryTransition,
+            PersonSigningRole::TargetRecoveryAuthorityProof { index: 1 },
+            &profile.r1.did_key,
+            &context,
+            &input_digest(&transition_r_target_input),
+            &confirmation,
+        );
+
+        let initial_cancel = enrollment_cancel(&profile);
+        let initial_cancel_input = initial_cancel.signing_input().unwrap();
+        let signature = signer
+            .use_recovery_authority(
+                PersonRecoverySigningRequest::CancelReservation {
+                    role: PersonRecoveryRole::Initial,
+                    object: &initial_cancel,
+                },
+                &confirmation,
+            )
+            .await
+            .unwrap();
+        assert_person_signature(
+            &signature,
+            &profile.r0.public_key,
+            &initial_cancel_input,
+            PersonSigningAction::CancelReservation,
+            PersonSigningRole::InitialRecoveryAuthority,
+            &profile.r0.did_key,
+            &context,
+            &input_digest(&initial_cancel_input),
+            &confirmation,
+        );
+        let mut signed_cancel = initial_cancel.clone();
+        signed_cancel.signature = signature.signature_hex;
+        signed_cancel.verify_signature(&profile.r0.did_key).unwrap();
+
+        let current_cancel = migration_cancel(&profile);
+        let current_cancel_input = current_cancel.signing_input().unwrap();
+        let signature = signer
+            .use_recovery_authority(
+                PersonRecoverySigningRequest::CancelReservation {
+                    role: PersonRecoveryRole::Current { index: 0 },
+                    object: &current_cancel,
+                },
+                &confirmation,
+            )
+            .await
+            .unwrap();
+        assert_person_signature(
+            &signature,
+            &profile.r0.public_key,
+            &current_cancel_input,
+            PersonSigningAction::CancelReservation,
+            PersonSigningRole::CurrentRecoveryAuthority { index: Some(0) },
+            &profile.r0.did_key,
+            &context,
+            &input_digest(&current_cancel_input),
+            &confirmation,
+        );
+        let mut signed_cancel = current_cancel.clone();
+        signed_cancel.signature = signature.signature_hex;
+        signed_cancel.verify_signature(&profile.r0.did_key).unwrap();
+
+        let deletion = deletion(&profile);
+        let deletion_input = deletion.body.recovery_authority_signing_input().unwrap();
+        let signature = signer
+            .use_recovery_authority(
+                PersonRecoverySigningRequest::PersonDeletion {
+                    role: PersonRecoveryRole::Current { index: 0 },
+                    object: &deletion,
+                },
+                &confirmation,
+            )
+            .await
+            .unwrap();
+        assert_person_signature(
+            &signature,
+            &profile.r0.public_key,
+            &deletion_input,
+            PersonSigningAction::PersonDeletion,
+            PersonSigningRole::CurrentRecoveryAuthority { index: Some(0) },
+            &profile.r0.did_key,
+            &context,
+            &input_digest(&deletion_input),
+            &confirmation,
+        );
+        let recovery_bytes = hex::decode(&signature.signature_hex).unwrap();
+        assert!(ed25519::verify(
+            &profile.r0.public_key,
+            &deletion_input,
+            &recovery_bytes
         ));
     }
 
     #[tokio::test]
-    async fn recovery_import_context_is_action_bound_and_zeroizes_on_every_exit() {
-        let seed = RecoveryAuthoritySeed::from_seed_bytes([0x5a; 32]);
+    async fn person_signer_rejects_wrong_roles_shapes_signatures_and_binding_fields() {
+        let profile = profile_fixture(PROFILE_A, PERSON_A, 0x71).await;
+        let signer = profile.signer();
+        let confirmation = confirmation();
+        let credential = credential_acceptance(&profile);
+        let consent = consent(&profile);
+        let enrollment = enrollment_body(&profile);
+        let migration = migration_body(&profile);
+        let transition = transition_body(&profile, &migration);
+        let claims = host_binding_claims(&profile, 500, Some(1500));
+        let backup = backup_collection_binding(&profile);
+        let backup_request = backup_identity_request(&profile);
+        let enrollment_cancel = enrollment_cancel(&profile);
+        let migration_cancel = migration_cancel(&profile);
+        let deletion = deletion(&profile);
+        let other_person = person(PERSON_B);
+
+        assert!(matches!(
+            signer
+                .authorize(
+                    PersonAuthoritySigningRequest::CredentialAcceptance {
+                        role: PersonAuthorityRole::Initial,
+                        object: &credential,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        assert!(matches!(
+            signer
+                .authorize(
+                    PersonAuthoritySigningRequest::EnrollmentReservation {
+                        role: PersonAuthorityRole::Current { index: 0 },
+                        body: &enrollment,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        assert!(matches!(
+            signer
+                .authorize(
+                    PersonAuthoritySigningRequest::MigrationReservationTargetProof {
+                        role: PersonAuthorityRole::Current { index: 0 },
+                        body: &migration,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        assert!(matches!(
+            signer
+                .authorize(
+                    PersonAuthoritySigningRequest::MigrationReservationTargetProof {
+                        role: PersonAuthorityRole::TargetProof { index: 0 },
+                        body: &migration,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        assert!(matches!(
+            signer
+                .authorize(
+                    PersonAuthoritySigningRequest::EnrollmentReservation {
+                        role: PersonAuthorityRole::Initial,
+                        body: &migration,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        assert!(matches!(
+            signer
+                .authorize(
+                    PersonAuthoritySigningRequest::MigrationReservationTargetProof {
+                        role: PersonAuthorityRole::TargetProof { index: 1 },
+                        body: &enrollment,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        let mut missing_epoch = migration.clone();
+        missing_epoch.previous_epoch = None;
+        assert!(matches!(
+            signer
+                .authorize(
+                    PersonAuthoritySigningRequest::MigrationReservationTargetProof {
+                        role: PersonAuthorityRole::TargetProof { index: 1 },
+                        body: &missing_epoch,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        let mut missing_state = migration.clone();
+        missing_state.previous_state_digest = None;
+        assert!(matches!(
+            signer
+                .authorize(
+                    PersonAuthoritySigningRequest::MigrationReservationTargetProof {
+                        role: PersonAuthorityRole::TargetProof { index: 1 },
+                        body: &missing_state,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        let mut missing_provider = enrollment.clone();
+        missing_provider.provider_id = None;
+        missing_provider.provider_authorization = None;
+        missing_provider.provider_authorization_digest = None;
+        assert!(matches!(
+            signer
+                .authorize(
+                    PersonAuthoritySigningRequest::EnrollmentReservation {
+                        role: PersonAuthorityRole::Initial,
+                        body: &missing_provider,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        let mut missing_salt = backup.clone();
+        missing_salt.catalog_salt = None;
+        assert!(matches!(
+            signer
+                .authorize(
+                    PersonAuthoritySigningRequest::BackupAuthorization {
+                        role: PersonAuthorityRole::Current { index: 0 },
+                        authorization: &missing_salt,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        assert!(matches!(
+            signer
+                .authorize(
+                    PersonAuthoritySigningRequest::PersonHostBinding {
+                        role: PersonAuthorityRole::TargetProof { index: 1 },
+                        claims: &claims,
+                        verified_at: VerifiedTime::new(1000).unwrap(),
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        assert!(matches!(
+            signer
+                .authorize(
+                    PersonAuthoritySigningRequest::BackupAuthorization {
+                        role: PersonAuthorityRole::Initial,
+                        authorization: &backup,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        assert!(matches!(
+            signer
+                .use_recovery_authority(
+                    PersonRecoverySigningRequest::MigrationReservationCurrentRecovery {
+                        role: PersonRecoveryRole::TargetProof { index: 1 },
+                        body: &migration,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        assert!(matches!(
+            signer
+                .use_recovery_authority(
+                    PersonRecoverySigningRequest::MigrationReservationTargetProof {
+                        role: PersonRecoveryRole::Current { index: 0 },
+                        body: &migration,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        assert!(matches!(
+            signer
+                .use_recovery_authority(
+                    PersonRecoverySigningRequest::CancelReservation {
+                        role: PersonRecoveryRole::Current { index: 0 },
+                        object: &enrollment_cancel,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        assert!(matches!(
+            signer
+                .use_recovery_authority(
+                    PersonRecoverySigningRequest::CancelReservation {
+                        role: PersonRecoveryRole::Initial,
+                        object: &migration_cancel,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        assert!(matches!(
+            signer
+                .use_recovery_authority(
+                    PersonRecoverySigningRequest::CancelReservation {
+                        role: PersonRecoveryRole::TargetProof { index: 1 },
+                        object: &migration_cancel,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        assert!(matches!(
+            signer
+                .use_recovery_authority(
+                    PersonRecoverySigningRequest::PersonDeletion {
+                        role: PersonRecoveryRole::Initial,
+                        object: &deletion,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        assert!(matches!(
+            signer
+                .use_recovery_authority(
+                    PersonRecoverySigningRequest::RecoveryTransitionTargetProof {
+                        role: PersonRecoveryRole::TargetProof { index: 0 },
+                        body: &transition,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+
+        let mut bad_person = credential.clone();
+        bad_person.person_id = other_person.to_string();
+        assert!(matches!(
+            signer
+                .authorize(
+                    PersonAuthoritySigningRequest::CredentialAcceptance {
+                        role: PersonAuthorityRole::Current { index: 0 },
+                        object: &bad_person,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::PersonMismatch { .. })
+        ));
+        let mut bad_authority = credential.clone();
+        bad_authority.person_authority = profile.a1.did_key.clone();
+        assert!(matches!(
+            signer
+                .authorize(
+                    PersonAuthoritySigningRequest::CredentialAcceptance {
+                        role: PersonAuthorityRole::Current { index: 0 },
+                        object: &bad_authority,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        let mut bad_enrollment_authority = enrollment.clone();
+        bad_enrollment_authority.person_authority = profile.a1.did_key.clone();
+        assert!(matches!(
+            signer
+                .authorize(
+                    PersonAuthoritySigningRequest::EnrollmentReservation {
+                        role: PersonAuthorityRole::Initial,
+                        body: &bad_enrollment_authority,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        let mut bad_target_a = migration.clone();
+        bad_target_a.person_authority = profile.a0.did_key.clone();
+        assert!(matches!(
+            signer
+                .authorize(
+                    PersonAuthoritySigningRequest::MigrationReservationTargetProof {
+                        role: PersonAuthorityRole::TargetProof { index: 1 },
+                        body: &bad_target_a,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        let mut bad_target_r = migration.clone();
+        bad_target_r.recovery_authority = profile.r0.did_key.clone();
+        assert!(matches!(
+            signer
+                .use_recovery_authority(
+                    PersonRecoverySigningRequest::MigrationReservationTargetProof {
+                        role: PersonRecoveryRole::TargetProof { index: 1 },
+                        body: &bad_target_r,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        let mut bad_claims = claims.clone();
+        bad_claims.subject_id = other_person.to_string();
+        assert!(matches!(
+            signer
+                .authorize(
+                    PersonAuthoritySigningRequest::PersonHostBinding {
+                        role: PersonAuthorityRole::Current { index: 0 },
+                        claims: &bad_claims,
+                        verified_at: VerifiedTime::new(1000).unwrap(),
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidHostBindingClaims(_))
+        ));
+        let mut bad_claims = claims.clone();
+        bad_claims.issuer = profile.a1.did_key.clone();
+        assert!(matches!(
+            signer
+                .authorize(
+                    PersonAuthoritySigningRequest::PersonHostBinding {
+                        role: PersonAuthorityRole::Current { index: 0 },
+                        claims: &bad_claims,
+                        verified_at: VerifiedTime::new(1000).unwrap(),
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidHostBindingClaims(_))
+        ));
+        let mut bad_backup_person = backup.clone();
+        bad_backup_person.person_id = Some(other_person);
+        assert!(matches!(
+            signer
+                .authorize(
+                    PersonAuthoritySigningRequest::BackupAuthorization {
+                        role: PersonAuthorityRole::Current { index: 0 },
+                        authorization: &bad_backup_person,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::PersonMismatch { .. })
+        ));
+        let mut bad_backup_authority = backup.clone();
+        bad_backup_authority.person_authority = Some(profile.a1.did_key.clone());
+        assert!(matches!(
+            signer
+                .authorize(
+                    PersonAuthoritySigningRequest::BackupAuthorization {
+                        role: PersonAuthorityRole::Current { index: 0 },
+                        authorization: &bad_backup_authority,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+
+        let mut signed_credential = credential.clone();
+        signed_credential.signature = "00".repeat(64);
+        assert!(matches!(
+            signer
+                .authorize(
+                    PersonAuthoritySigningRequest::CredentialAcceptance {
+                        role: PersonAuthorityRole::Current { index: 0 },
+                        object: &signed_credential,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        let mut signed_consent = consent.clone();
+        signed_consent.signature = "00".repeat(64);
+        assert!(matches!(
+            signer
+                .authorize(
+                    PersonAuthoritySigningRequest::ServiceConfirmation {
+                        role: PersonAuthorityRole::Current { index: 0 },
+                        object: &signed_consent,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        for mutate in [0usize, 1, 2] {
+            let mut signed_backup = backup.clone();
+            let signature = "00".repeat(64);
+            match mutate {
+                0 => signed_backup.person_authority_signature = Some(signature),
+                1 => signed_backup.host_key_signature = Some(signature),
+                _ => signed_backup.capability_signature = Some(signature),
+            }
+            assert!(matches!(
+                signer
+                    .authorize(
+                        PersonAuthoritySigningRequest::BackupAuthorization {
+                            role: PersonAuthorityRole::Current { index: 0 },
+                            authorization: &signed_backup,
+                        },
+                        &confirmation,
+                    )
+                    .await,
+                Err(ProfileVaultError::InvalidSigningRequest(_))
+            ));
+        }
+        let mut signed_cancel = migration_cancel.clone();
+        signed_cancel.signature = "00".repeat(64);
+        assert!(matches!(
+            signer
+                .use_recovery_authority(
+                    PersonRecoverySigningRequest::CancelReservation {
+                        role: PersonRecoveryRole::Current { index: 0 },
+                        object: &signed_cancel,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        let mut signed_deletion = deletion.clone();
+        signed_deletion.host_key_signature = "00".repeat(64);
+        assert!(matches!(
+            signer
+                .use_recovery_authority(
+                    PersonRecoverySigningRequest::PersonDeletion {
+                        role: PersonRecoveryRole::Current { index: 0 },
+                        object: &signed_deletion,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+
+        let mut binding_probe = backup.clone();
+        binding_probe.operation = BackupAuthorizationOperation::BindingProbe;
+        assert!(matches!(
+            signer
+                .authorize(
+                    PersonAuthoritySigningRequest::BackupAuthorization {
+                        role: PersonAuthorityRole::Current { index: 0 },
+                        authorization: &binding_probe,
+                    },
+                    &confirmation,
+                )
+                .await,
+            Err(ProfileVaultError::InvalidSigningRequest(_))
+        ));
+        for class in [
+            BackupPayloadClass::Catalog,
+            BackupPayloadClass::PrivateBlock,
+        ] {
+            let mut wrong_class = backup_request.clone();
+            wrong_class.payload_class = Some(class);
+            assert!(matches!(
+                signer
+                    .authorize(
+                        PersonAuthoritySigningRequest::BackupAuthorization {
+                            role: PersonAuthorityRole::Current { index: 0 },
+                            authorization: &wrong_class,
+                        },
+                        &confirmation,
+                    )
+                    .await,
+                Err(ProfileVaultError::InvalidSigningRequest(_))
+            ));
+        }
+
+        for verified_at in [400u64, 1500, 1600] {
+            assert!(matches!(
+                signer
+                    .authorize(
+                        PersonAuthoritySigningRequest::PersonHostBinding {
+                            role: PersonAuthorityRole::Current { index: 0 },
+                            claims: &claims,
+                            verified_at: VerifiedTime::new(verified_at).unwrap(),
+                        },
+                        &confirmation,
+                    )
+                    .await,
+                Err(ProfileVaultError::InvalidHostBindingClaims(_))
+            ));
+        }
+        let open_claims = host_binding_claims(&profile, 500, None);
+        signer
+            .authorize(
+                PersonAuthoritySigningRequest::PersonHostBinding {
+                    role: PersonAuthorityRole::Current { index: 0 },
+                    claims: &open_claims,
+                    verified_at: VerifiedTime::new(2000).unwrap(),
+                },
+                &confirmation,
+            )
+            .await
+            .unwrap();
+    }
+
+    fn assert_closed_typed_object<T>(value: &T, required_fields: &[&str])
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+    {
+        let mut value_with_extra = serde_json::to_value(value).unwrap();
+        value_with_extra
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpectedExtra".into(), json!(true));
+        assert!(serde_json::from_value::<T>(value_with_extra).is_err());
+        for field in required_fields {
+            let mut value_with_missing = serde_json::to_value(value).unwrap();
+            assert!(
+                value_with_missing
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(*field)
+                    .is_some(),
+                "fixture must contain {field}"
+            );
+            assert!(
+                serde_json::from_value::<T>(value_with_missing).is_err(),
+                "missing {field} must be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_types_reject_unknown_missing_and_signature_shaped_members() {
+        // The protocol owners already use deny_unknown_fields and required fields; the closed
+        // PersonSigner request enums make those exact types the only accepted inputs.
+        let profile = profile_fixture(PROFILE_A, PERSON_A, 0x71).await;
+        let provider = provider_body(&profile);
+        let enrollment = enrollment_body(&profile);
+        let migration = migration_body(&profile);
+        let transition = transition_body(&profile, &migration);
+        let credential = credential_acceptance(&profile);
+        let consent = consent(&profile);
+        let claims = host_binding_claims(&profile, 500, Some(1500));
+        let backup = backup_collection_binding(&profile);
+        let cancel = migration_cancel(&profile);
+        let deletion = deletion(&profile);
+        assert_closed_typed_object(&provider, &["provider_id", "reservation_nonce", "host_id"]);
+        assert_closed_typed_object(&enrollment, &["profile", "kind", "host_id", "person_id"]);
+        assert_closed_typed_object(&migration, &["kind", "reservation_nonce", "person_id"]);
+        assert_closed_typed_object(
+            &transition,
+            &["person_id", "new_active_host", "nonce", "issued_at"],
+        );
+        assert_closed_typed_object(&credential, &["person_id", "signature", "expires_at"]);
+        assert_closed_typed_object(&consent, &["person_id", "signature", "request_hash"]);
+        assert_closed_typed_object(&claims, &["issuer", "subject_kind", "valid_from"]);
+        assert_closed_typed_object(&backup, &["profile", "operation", "backup_set_id"]);
+        assert_closed_typed_object(&cancel, &["reservation_id", "signature", "nonce"]);
+        assert_closed_typed_object(
+            &deletion,
+            &["body", "host_key_signature", "recovery_authority_signature"],
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_import_signs_only_exact_bound_typed_objects_and_consumes_the_seed() {
+        let profile = profile_fixture(PROFILE_A, PERSON_A, 0x71).await;
+        let migration = migration_body(&profile);
+        let transition = transition_body(&profile, &migration);
+        let cancel = migration_cancel(&profile);
+        let binding = recovery_binding(&profile, &migration);
+        let old_state = old_pcs(&profile);
+        let job_id = binding.restore_job_id.clone();
         let old_recovery_public = ed25519::public_key_from_seed(&[0x5a; 32]);
-        let old_person_id = person(PERSON_A);
-        let old_host_id = host_id_from_key_seed(&[0x31; 32]);
-        let target_host_id = host_id_from_key_seed(&[0x32; 32]);
-        let old_hkb = hash(b"old-hkb");
-        let target_hkb = hash(b"target-hkb");
-        let target_profile_ref = ProfileRef::new(profile(PROFILE_A), generation(3));
-        let binding = RecoveryImportBinding {
-            restore_job_id: RestoreJobId::parse(format!("rst_{}", "a".repeat(32))).unwrap(),
-            old_person_id: old_person_id.clone(),
-            old_host_id: old_host_id.clone(),
-            old_host_key_binding_hash: old_hkb.clone(),
-            old_hia_id: hia(0x41),
-            old_person_authority: ed_did(&[0x11; 32]),
-            old_recovery_authority: seed.recovery_authority_did_key(),
-            old_person_control_epoch: 9,
-            old_person_control_state_digest: hash(b"old-pcs-state"),
-            target_profile_ref: target_profile_ref.clone(),
-            target_host_id: target_host_id.clone(),
-            target_host_key_binding_hash: target_hkb.clone(),
-            target_person_authority: ed_did(&[0x22; 32]),
-            target_recovery_authority: ed_did(&[0x24; 32]),
-            target_hia_id: hia(0x42),
-        };
-        binding.validate().unwrap();
-
-        let target_platform = platform();
-        let target_guard = ProfileRefGuard::open(target_profile_ref.clone());
-        let target_vault = ProfileKeyVault::open(
-            target_platform,
-            target_profile_ref.profile_id().clone(),
-            target_profile_ref.generation(),
-            &target_guard,
-        )
-        .unwrap();
-        let target_admin = target_vault.profile_admin_only().unwrap();
-        assert!(
-            target_admin
-                .list_own_key_ids(None, None)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-
-        let context = RecoveryImportContext::new(&seed, binding.clone()).unwrap();
+        assert!(matches!(
+            RecoveryImportContext::new(
+                RecoveryImportSeed::from_backup_seed(RecoveryAuthoritySeed::from_seed_bytes(
+                    [0x5b; 32]
+                )),
+                binding.clone(),
+                &old_state,
+            ),
+            Err(ProfileVaultError::InvalidRecoveryImport(_))
+        ));
+        for mutate in 0..7 {
+            let mut bad = old_state.clone();
+            match mutate {
+                0 => bad.active_host.host_id = host_id_from_key_seed(&[0x91; 32]),
+                1 => bad.active_host.host_key_binding_hash = digest(b"other-old-hkb"),
+                2 => bad.active_host.hia_id = hia(0x82),
+                3 => bad.active_host.person_authority = did_from_seed(0x83),
+                4 => bad.recovery_authority = did_from_seed(0x5b),
+                5 => bad.epoch = 4,
+                _ => bad.state_digest = digest(b"wrong-old-state"),
+            }
+            if mutate != 6 {
+                bad.state_digest = bad.compute_state_digest().unwrap();
+            }
+            assert!(
+                RecoveryImportContext::new(fresh_import_seed(), binding.clone(), &bad).is_err()
+            );
+        }
+        for mutate in 0..5 {
+            let mut invalid = binding.clone();
+            match mutate {
+                0 => invalid.old_host_id = "not-a-host".into(),
+                1 => invalid.old_hia_id = "0x12".into(),
+                2 => invalid.old_person_authority = "not-a-did".into(),
+                3 => invalid.old_person_control_epoch = 0,
+                _ => invalid.old_person_control_state_digest = "blake2b:bad".into(),
+            }
+            assert!(invalid.validate().is_err());
+        }
+        let context =
+            RecoveryImportContext::new(fresh_import_seed(), binding.clone(), &old_state).unwrap();
         assert_eq!(context.binding(), &binding);
-        assert_eq!(
-            seed.recovery_authority_did_key(),
-            encode_did_key(&old_recovery_public)
+        let confirmation = confirmation();
+        let restore_context = PersonSigningContext::RestoreJob(job_id);
+
+        let migration_input = migration
+            .current_recovery_authority_signing_input()
+            .unwrap();
+        let signature = context
+            .sign_migration_reservation(&migration, &confirmation)
+            .unwrap();
+        assert_person_signature(
+            &signature,
+            &old_recovery_public,
+            &migration_input,
+            PersonSigningAction::MigrationReservation,
+            PersonSigningRole::ImportedCurrentRecoveryAuthority,
+            &did_from_seed(0x5a),
+            &restore_context,
+            &input_digest(&migration_input),
+            &confirmation,
         );
-        let migration = json!({"slot": "current-recovery-authority", "test": 1});
-        let migration_signature = context
-            .sign_imported_current_recovery_authority(ImportedRecoverySigningRequest {
-                action: ImportedRecoveryAction::MigrationReservation,
-                restore_job_id: &binding.restore_job_id,
-                target_profile_ref: &target_profile_ref,
-                unsigned_object: &migration,
-            })
+
+        let transition_input = transition.old_recovery_authority_signing_input().unwrap();
+        let signature = context
+            .sign_recovery_transition(&transition, &confirmation)
             .unwrap();
-        assert!(ed25519::verify(
+        assert_person_signature(
+            &signature,
             &old_recovery_public,
-            &canonical_input(
-                HOST_RESERVATION_CURRENT_RECOVERY_AUTHORITY_DOMAIN,
-                &migration
-            ),
-            &migration_signature.0
-        ));
-        let transition = json!({"slot": "old-recovery-authority", "test": 2});
-        let transition_signature = context
-            .sign_imported_current_recovery_authority(ImportedRecoverySigningRequest {
-                action: ImportedRecoveryAction::RecoveryTransition,
-                restore_job_id: &binding.restore_job_id,
-                target_profile_ref: &target_profile_ref,
-                unsigned_object: &transition,
-            })
-            .unwrap();
-        assert!(ed25519::verify(
-            &old_recovery_public,
-            &canonical_input(
-                RECOVERY_TRANSITION_V2_OLD_RECOVERY_AUTHORITY_DOMAIN,
-                &transition
-            ),
-            &transition_signature.0
-        ));
-        let cancel = json!({"cancel": "restore-only", "test": 3});
+            &transition_input,
+            PersonSigningAction::RecoveryTransition,
+            PersonSigningRole::ImportedCurrentRecoveryAuthority,
+            &did_from_seed(0x5a),
+            &restore_context,
+            &input_digest(&transition_input),
+            &confirmation,
+        );
+
+        let cancel_input = cancel.signing_input().unwrap();
         let cancel_signature = context
-            .sign_restore_cancel_reservation(RestoreCancelSigningRequest {
-                restore_job_id: &binding.restore_job_id,
-                target_profile_ref: &target_profile_ref,
-                unsigned_object: &cancel,
-            })
+            .sign_restore_cancel_reservation(&cancel, &confirmation)
             .unwrap();
-        assert!(ed25519::verify(
+        assert_person_signature(
+            &cancel_signature,
             &old_recovery_public,
-            &canonical_input(HOST_RESERVATION_CANCEL_SIGNING_DOMAIN, &cancel),
-            &cancel_signature.0
-        ));
-        assert!(
-            target_admin
-                .list_own_key_ids(None, None)
-                .await
-                .unwrap()
-                .is_empty()
+            &cancel_input,
+            PersonSigningAction::CancelReservation,
+            PersonSigningRole::CurrentRecoveryAuthority { index: None },
+            &did_from_seed(0x5a),
+            &restore_context,
+            &input_digest(&cancel_input),
+            &confirmation,
         );
+        let mut signed_cancel = cancel.clone();
+        signed_cancel.signature = cancel_signature.signature_hex;
+        signed_cancel
+            .verify_signature(&did_from_seed(0x5a))
+            .unwrap();
 
-        let wrong_job = RestoreJobId::parse(format!("rst_{}", "b".repeat(32))).unwrap();
-        let wrong_profile = ProfileRef::new(profile(PROFILE_B), generation(3));
-        assert!(matches!(
-            context.sign_imported_current_recovery_authority(ImportedRecoverySigningRequest {
-                action: ImportedRecoveryAction::MigrationReservation,
-                restore_job_id: &wrong_job,
-                target_profile_ref: &target_profile_ref,
-                unsigned_object: &migration,
-            }),
-            Err(ProfileVaultError::InvalidRecoveryImport(_))
-        ));
-        assert!(matches!(
-            context.sign_imported_current_recovery_authority(ImportedRecoverySigningRequest {
-                action: ImportedRecoveryAction::RecoveryTransition,
-                restore_job_id: &binding.restore_job_id,
-                target_profile_ref: &wrong_profile,
-                unsigned_object: &migration,
-            }),
-            Err(ProfileVaultError::InvalidRecoveryImport(_))
-        ));
-        assert!(matches!(
-            context.sign_restore_cancel_reservation(RestoreCancelSigningRequest {
-                restore_job_id: &wrong_job,
-                target_profile_ref: &target_profile_ref,
-                unsigned_object: &cancel,
-            }),
-            Err(ProfileVaultError::InvalidRecoveryImport(_))
-        ));
-        assert!(matches!(
-            context.sign_restore_cancel_reservation(RestoreCancelSigningRequest {
-                restore_job_id: &binding.restore_job_id,
-                target_profile_ref: &wrong_profile,
-                unsigned_object: &cancel,
-            }),
-            Err(ProfileVaultError::InvalidRecoveryImport(_))
-        ));
+        let bad_migration = |body: &HostReservationBody| {
+            assert!(matches!(
+                context.sign_migration_reservation(body, &confirmation),
+                Err(ProfileVaultError::InvalidRecoveryImport(_))
+            ));
+        };
+        let mut bad = migration.clone();
+        bad.person_id = PERSON_B.into();
+        bad_migration(&bad);
+        let mut bad = migration.clone();
+        bad.host_id = host_id_from_key_seed(&[0x91; 32]);
+        bad_migration(&bad);
+        let mut bad = migration.clone();
+        bad.host_key_binding_hash = digest(b"other-target-hkb");
+        bad_migration(&bad);
+        let mut bad = migration.clone();
+        bad.person_authority = profile.a0.did_key.clone();
+        bad_migration(&bad);
+        let mut bad = migration.clone();
+        bad.recovery_authority = profile.r0.did_key.clone();
+        bad_migration(&bad);
+        let mut bad = migration.clone();
+        bad.previous_epoch = Some(4);
+        bad_migration(&bad);
+        let mut bad = migration.clone();
+        bad.previous_state_digest = Some(digest(b"other-old-state"));
+        bad_migration(&bad);
+        let mut bad = migration.clone();
+        bad.reservation_nonce = nonce(0x23);
+        bad_migration(&bad);
+        let mut bad = migration.clone();
+        bad.kind = ReservationKind::Enrollment;
+        bad_migration(&bad);
 
-        let wrong_seed = RecoveryAuthoritySeed::from_seed_bytes([0x5b; 32]);
-        assert!(matches!(
-            RecoveryImportContext::new(&wrong_seed, binding.clone()),
-            Err(ProfileVaultError::InvalidRecoveryImport(_))
-        ));
-        let mut invalid_host = binding.clone();
-        invalid_host.target_host_id = invalid_host.old_host_id.clone();
-        assert!(invalid_host.validate().is_err());
-        let mut invalid_hia = binding.clone();
-        invalid_hia.old_hia_id = "0x12".into();
-        assert!(invalid_hia.validate().is_err());
-        let mut invalid_person = binding.clone();
-        invalid_person.old_person_id = person("person:nothex");
-        assert!(invalid_person.validate().is_err());
-        let mut reused_authority = binding.clone();
-        reused_authority.target_person_authority = reused_authority.old_person_authority.clone();
-        assert!(reused_authority.validate().is_err());
+        let bad_transition = |body: &RecoveryTransitionV2Body| {
+            assert!(matches!(
+                context.sign_recovery_transition(body, &confirmation),
+                Err(ProfileVaultError::InvalidRecoveryImport(_))
+            ));
+        };
+        let mut bad = transition.clone();
+        bad.person_id = PERSON_B.into();
+        bad_transition(&bad);
+        let mut bad = transition.clone();
+        bad.previous_epoch = 4;
+        bad_transition(&bad);
+        let mut bad = transition.clone();
+        bad.previous_state_digest = digest(b"other-old-state");
+        bad_transition(&bad);
+        let mut bad = transition.clone();
+        bad.new_active_host.host_id = host_id_from_key_seed(&[0x91; 32]);
+        bad_transition(&bad);
+        let mut bad = transition.clone();
+        bad.new_active_host.host_key_binding_hash = digest(b"other-target-hkb");
+        bad_transition(&bad);
+        let mut bad = transition.clone();
+        bad.new_active_host.hia_id = hia(0x82);
+        bad_transition(&bad);
+        let mut bad = transition.clone();
+        bad.new_active_host.person_authority = profile.a0.did_key.clone();
+        bad_transition(&bad);
+        let mut bad = transition.clone();
+        bad.new_recovery_authority = profile.r0.did_key.clone();
+        bad_transition(&bad);
 
-        let context = RecoveryImportContext::new(&seed, binding.clone()).unwrap();
+        let bad_cancel = |object: &HostReservationCancel| {
+            assert!(matches!(
+                context.sign_restore_cancel_reservation(object, &confirmation),
+                Err(ProfileVaultError::InvalidRecoveryImport(_))
+            ));
+        };
+        let mut bad = cancel.clone();
+        bad.person_id = PERSON_B.into();
+        bad_cancel(&bad);
+        let mut bad = cancel.clone();
+        bad.host_id = host_id_from_key_seed(&[0x91; 32]);
+        bad_cancel(&bad);
+        let mut bad = cancel.clone();
+        bad.host_key_binding_hash = digest(b"other-target-hkb");
+        bad_cancel(&bad);
+        let mut bad = cancel.clone();
+        bad.previous_epoch = Some(4);
+        bad_cancel(&bad);
+        let mut bad = cancel.clone();
+        bad.previous_state_digest = Some(digest(b"other-old-state"));
+        bad_cancel(&bad);
+        let mut bad = cancel.clone();
+        bad.reserved_hia_id = hia(0x82);
+        bad_cancel(&bad);
+        let mut bad = cancel.clone();
+        bad.reservation_kind = ReservationKind::Enrollment;
+        bad_cancel(&bad);
+        let mut bad = cancel.clone();
+        bad.signature = "00".repeat(64);
+        bad_cancel(&bad);
+
         let probe = context.zeroization_probe();
         context.commit();
         assert!(probe.load(Ordering::SeqCst));
-        let context = RecoveryImportContext::new(&seed, binding.clone()).unwrap();
+        let context =
+            RecoveryImportContext::new(fresh_import_seed(), binding.clone(), &old_state).unwrap();
         let probe = context.zeroization_probe();
         context.cancel();
         assert!(probe.load(Ordering::SeqCst));
-        let context = RecoveryImportContext::new(&seed, binding.clone()).unwrap();
+        let context =
+            RecoveryImportContext::new(fresh_import_seed(), binding.clone(), &old_state).unwrap();
         let probe = context.zeroization_probe();
         context.abort();
         assert!(probe.load(Ordering::SeqCst));
-        let context = RecoveryImportContext::new(&seed, binding.clone()).unwrap();
+        let context =
+            RecoveryImportContext::new(fresh_import_seed(), binding.clone(), &old_state).unwrap();
         let probe = context.zeroization_probe();
         drop(context);
         assert!(probe.load(Ordering::SeqCst));
-        assert!(target_guard.is_open());
+
+        // A fresh import is required and works after the previous seed is gone.
+        let context = RecoveryImportContext::new(fresh_import_seed(), binding, &old_state).unwrap();
+        context
+            .sign_migration_reservation(&migration, &confirmation)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn address_pair_attempts_both_cleanup_paths_after_partial_platform_failure() {
+        let profile = profile_fixture(PROFILE_A, PERSON_A, 0x71).await;
+        let host = profile.vault.host_key_vault().unwrap();
+        let local_two = "fedcba9876543210fedcba9876543210";
+        let local_three = "00112233445566778899aabbccddeeff";
+        let signing_two = ProfileKeyId::host_address(local_two).unwrap();
+        let agreement_two = ProfileKeyId::host_address_agreement(local_two).unwrap();
+
+        // The adapter stores the agreement key and then reports failure. The capability must
+        // remove both already-created aliases.
+        profile
+            .platform
+            .fail_next_generate_after_store_for_test(ProfileKeyClass::Agreement);
+        assert!(matches!(
+            host.generate_address_key(local_two).await,
+            Err(ProfileVaultError::Platform(_))
+        ));
+        let aliases = profile
+            .platform
+            .list_key_aliases(&profile.profile_id)
+            .await
+            .unwrap();
+        assert!(aliases.iter().all(|alias| alias.key_id() != &signing_two));
+        assert!(aliases.iter().all(|alias| alias.key_id() != &agreement_two));
+
+        let address_three = host.generate_address_key(local_three).await.unwrap();
+        profile
+            .platform
+            .fail_next_delete_for_test(ProfileKeyClass::Signing);
+        assert!(matches!(
+            host.delete_address_key(local_three).await,
+            Err(ProfileVaultError::Platform(_))
+        ));
+        let aliases = profile
+            .platform
+            .list_key_aliases(&profile.profile_id)
+            .await
+            .unwrap();
         assert!(
-            target_admin
-                .list_own_key_ids(None, None)
-                .await
-                .unwrap()
-                .is_empty()
+            aliases
+                .iter()
+                .any(|alias| alias.key_id() == &address_three.signing_key_id)
+        );
+        assert!(
+            aliases
+                .iter()
+                .all(|alias| alias.key_id() != &address_three.agreement_key_id)
+        );
+        host.delete_address_key(local_three).await.unwrap();
+        let aliases = profile
+            .platform
+            .list_key_aliases(&profile.profile_id)
+            .await
+            .unwrap();
+        assert!(
+            aliases
+                .iter()
+                .all(|alias| alias.key_id() != &address_three.signing_key_id)
+        );
+        assert!(
+            aliases
+                .iter()
+                .all(|alias| alias.key_id() != &address_three.agreement_key_id)
         );
     }
 
     #[tokio::test]
-    async fn admin_backup_export_is_exactly_the_current_person_recovery_seed() {
-        let platform = platform();
-        let (_guard, vault) = open_profile(platform, profile(PROFILE_A), 1);
-        let host = vault.host_key_vault().unwrap();
-        host.initialize_host_seed().await.unwrap();
-        host.generate_address_key(LOCAL).await.unwrap();
-
-        let person_id = person(PERSON_A);
-        let person = vault.person_key_vault().unwrap();
-        person
-            .create_person_authority_key(&person_id, 0)
+    async fn dropping_the_guard_closes_issued_capabilities() {
+        let profile = profile_fixture(PROFILE_A, PERSON_A, 0x71).await;
+        let signing = profile
+            .vault
+            .host_key_vault()
+            .unwrap()
+            .host_signing_capability()
             .await
             .unwrap();
-        person
-            .create_person_authority_key(&person_id, 1)
-            .await
-            .unwrap();
-        person
-            .create_person_recovery_key(&person_id, 0)
-            .await
-            .unwrap();
-        let current_recovery = person
-            .create_person_recovery_key(&person_id, 1)
-            .await
-            .unwrap();
-        let unlock = KUnlock::from_device_store_bytes([0x77; 32]);
-        person
-            .store_collection_unlock(&person_id, "col-backup", &unlock)
-            .await
-            .unwrap();
-
-        let admin = vault.profile_admin_only().unwrap();
-        assert_eq!(admin.list_own_key_ids(None, None).await.unwrap().len(), 8);
-        let exports = admin
-            .export_backup_entries(PersonRecoveryRole::Current { index: 1 }, &person_id)
-            .await
-            .unwrap();
-        assert_eq!(exports.len(), 1);
-        assert_eq!(exports[0].key_id, current_recovery.key_id);
-        assert_eq!(
-            exports[0]
-                .recovery_authority_seed
-                .recovery_authority_did_key(),
-            current_recovery.did_key
-        );
-        assert!(!format!("{:?}", exports[0]).contains(&hex::encode([0x77; 32])));
+        let admin = profile.vault.profile_admin_only().unwrap();
+        let ProfileFixture { guard, vault, .. } = profile;
+        drop(guard);
         assert!(matches!(
-            admin
-                .export_backup_entries(PersonRecoveryRole::Initial, &person_id)
-                .await,
-            Err(ProfileVaultError::InvalidRecoveryExportRole(_))
+            vault.profile_ref(),
+            Err(ProfileVaultError::Closed)
         ));
         assert!(matches!(
-            admin
-                .export_backup_entries(PersonRecoveryRole::TargetProof { index: 2 }, &person_id,)
-                .await,
-            Err(ProfileVaultError::InvalidRecoveryExportRole(_))
+            signing.sign_host_payload(b"closed"),
+            Err(ProfileVaultError::Closed)
         ));
-        assert_eq!(
-            admin
-                .list_own_key_ids(
-                    Some(ProfileKeyDomain::Person),
-                    Some(ProfileKeyClass::Signing)
-                )
-                .await
-                .unwrap()
-                .len(),
-            2
-        );
+        assert!(matches!(
+            admin.list_own_key_ids(None, None).await,
+            Err(ProfileVaultError::Closed)
+        ));
     }
 }

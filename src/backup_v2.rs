@@ -1209,6 +1209,11 @@ impl RecoveryAuthoritySeed {
         Zeroizing::new(*self.0)
     }
 
+    /// Consumes the seed into a zeroizing import allocation without copying it.
+    pub(crate) fn into_recovery_bytes(self) -> Zeroizing<[u8; 32]> {
+        self.0
+    }
+
     /// Public Ed25519 `did:key` derived from this seed.
     #[must_use]
     pub fn recovery_authority_did_key(&self) -> String {
