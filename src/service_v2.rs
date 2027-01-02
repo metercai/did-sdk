@@ -29,7 +29,7 @@ use crate::host_lifecycle::{
     HostClaimState, HostCurrentnessBundle, HostEnrollmentActivationReceiptPayload,
     HostIdentityAnchorV3, HostInitialRegistration, HostLifecycleError, HostProof,
     PERSON_HOST_CURRENTNESS_PROFILE, PERSON_HOST_CURRENTNESS_PROOF_DOMAIN,
-    PROVIDER_HOST_ACTIVATION_PROFILE, ProviderHostActivation,
+    PROVIDER_HOST_ACTIVATION_PROFILE, ProviderHostActivation, ReservationKind,
 };
 use crate::issuance_policy::IssuanceReason;
 use crate::issuance_v2::IssuanceReceipt;
@@ -141,8 +141,12 @@ pub const GATEWAY_ADDRESS_EVIDENCE_SIGNING_DOMAIN: &str = GATEWAY_ADDRESS_EVIDEN
 pub const GATEWAY_ADDRESS_EVIDENCE_DIGEST_DOMAIN: &str =
     "aimail.gateway-address-evidence.digest/v1";
 
-/// Frozen PCS epoch used by the v2 Provider/Service flows.
-pub const SERVICE_V2_PCS_EPOCH: u64 = 1;
+/// Minimum valid PCS epoch for signing-time PCS evidence in general Provider/Service v2
+/// objects.
+pub const SERVICE_V2_MIN_PCS_EPOCH: u64 = 1;
+/// Exact PCS epoch required for an enrollment activation fallback bundle and the initial
+/// enrollment activation receipt.
+pub const SERVICE_V2_ENROLLMENT_PCS_EPOCH: u64 = 1;
 /// Maximum future skew accepted for Host/Person/Service first-processing timestamps.
 pub const SERVICE_V2_FUTURE_CLOCK_SKEW_SECS: u64 = 60;
 /// Maximum ServiceConfirmation request lifetime.
@@ -391,9 +395,12 @@ fn validate_relationship_validity(value: u64) -> Result<(), ServiceV2Error> {
     Ok(())
 }
 
-fn validate_pcs_epoch(value: u64) -> Result<(), ServiceV2Error> {
-    if value != SERVICE_V2_PCS_EPOCH {
-        return Err(invalid("pcs_epoch", "must be exactly 1"));
+fn validate_current_pcs_epoch(value: u64) -> Result<(), ServiceV2Error> {
+    if value < SERVICE_V2_MIN_PCS_EPOCH {
+        return Err(invalid(
+            "pcs_epoch",
+            "must be a valid nonzero current PCS epoch",
+        ));
     }
     Ok(())
 }
@@ -1040,27 +1047,18 @@ impl EnrollmentActivationRequest {
     /// signatures.
     pub fn validate(&self) -> Result<(), ServiceV2Error> {
         let activation = self.placeholder_activation()?;
-        activation.validate()?;
-        self.verify_host_signatures()
+        activation.verify_host_signatures().map_err(Into::into)
     }
 
     /// Verify the HIA v3 Host signature, the bootstrap-acceptance Host signature and the initial
     /// registration H0 HostKey acceptance.
+    ///
+    /// This reuses the existing [`ProviderHostActivation::verify_host_signatures`] cross-checks,
+    /// including `HostBootstrapAcceptance.accepted_at >= HostBootstrapBinding.issued_at` via
+    /// `HostBootstrapAcceptance::validate_against_binding`.
     pub fn verify_host_signatures(&self) -> Result<(), ServiceV2Error> {
-        self.host_identity_anchor.verify_host_signature()?;
-        self.host_bootstrap_acceptance.verify_host_signature()?;
-        self.initial_registration.verify_host_acceptance()?;
-        if self.host_identity_anchor.host_bootstrap_acceptance_hash
-            != self
-                .host_bootstrap_acceptance
-                .host_bootstrap_acceptance_hash()?
-        {
-            return Err(invalid(
-                "host_bootstrap_acceptance_hash",
-                "does not match the supplied HostBootstrapAcceptance",
-            ));
-        }
-        Ok(())
+        let activation = self.placeholder_activation()?;
+        activation.verify_host_signatures().map_err(Into::into)
     }
 
     /// Verify the embedded chain-owner HostBootstrapBinding signature against pinned roots.
@@ -1190,14 +1188,20 @@ impl ActivationEvidence {
 
     /// Validate the evidence fields, exact digest and bundle/lifecycle consistency.
     ///
-    /// The chain-owner proof signature is additionally checked by
-    /// [`ActivationEvidence::verify_proof_envelope`] against pinned trust roots.
+    /// This is a shape/digest check only. It intentionally does not bind the bundle to the
+    /// expected activation or the stored Provider authorization digest; fallback acceptance must
+    /// use [`ActivationEvidence::validate_against_activation`] or
+    /// [`ActivationEvidence::verify_proof_envelope`], and the response-level
+    /// [`EnrollmentActivationResponse::verify_activation_evidence`] enforces the same binding.
     pub fn validate(&self) -> Result<(), ServiceV2Error> {
         self.validate_fields()
     }
 
     /// Decode the complete signed `HostCurrentnessBundle` payload without treating it as a
     /// currentness lease.
+    ///
+    /// Like [`ActivationEvidence::validate`], this does not bind the bundle to an expected
+    /// activation; use the expected-binding verification methods for fallback acceptance.
     pub fn host_currentness_bundle(&self) -> Result<HostCurrentnessBundle, ServiceV2Error> {
         self.validate_fields()?;
         self.host_currentness_bundle
@@ -1205,13 +1209,44 @@ impl ActivationEvidence {
             .map_err(Into::into)
     }
 
-    /// Verify the embedded `HostProof` envelope/signature against pinned chain-owner roots.
+    /// Validate the decoded bundle against the exact expected signed Provider activation and the
+    /// expected stored Provider authorization digest, without re-verifying the chain-owner proof
+    /// envelope.
+    ///
+    /// The expected digest is not carried by the evidence or response. The caller MUST obtain it
+    /// from the Provider-ops authorization ledger (or compute it from the stored signed
+    /// `ProviderReservationAuthorization`) and pass it here. The caller also remains responsible
+    /// for authenticating the expected activation's Provider signature against the current
+    /// active Provider record/`provider_issuer` lifetime; this method verifies the activation's
+    /// Host-side inputs/signatures and the bundle-to-activation binding.
+    pub fn validate_against_activation(
+        &self,
+        expected_activation: &ProviderHostActivation,
+        expected_provider_authorization_digest: &str,
+    ) -> Result<HostCurrentnessBundle, ServiceV2Error> {
+        self.validate_fields()?;
+        let bundle: HostCurrentnessBundle = self.host_currentness_bundle.decode_payload()?;
+        validate_activation_evidence_binding(
+            &bundle,
+            expected_activation,
+            expected_provider_authorization_digest,
+        )?;
+        Ok(bundle)
+    }
+
+    /// Verify the embedded `HostProof` envelope/signature against pinned chain-owner roots and
+    /// strictly bind the decoded bundle to the expected signed activation and authorization
+    /// digest (`03` §3.3).
     ///
     /// The proof's own nonce is used (the App does not choose it); no freshness check is applied
-    /// because this is retained activation evidence, not a currentness read.
+    /// because this is retained activation evidence, not a currentness read. The expected
+    /// Provider authorization digest MUST be supplied by the caller from its stored Provider
+    /// authorization record; it is not present in the response or bundle.
     pub fn verify_proof_envelope(
         &self,
         trusted_signers: &[String],
+        expected_activation: &ProviderHostActivation,
+        expected_provider_authorization_digest: &str,
     ) -> Result<HostCurrentnessBundle, ServiceV2Error> {
         self.validate_fields()?;
         self.host_currentness_bundle.verify_envelope(
@@ -1221,8 +1256,144 @@ impl ActivationEvidence {
         )?;
         let bundle: HostCurrentnessBundle = self.host_currentness_bundle.decode_payload()?;
         bundle.verify_lifecycle_embedded_signatures(trusted_signers)?;
+        validate_activation_evidence_binding(
+            &bundle,
+            expected_activation,
+            expected_provider_authorization_digest,
+        )?;
         Ok(bundle)
     }
+}
+
+/// Strict expected-binding validation for a decoded enrollment activation fallback bundle
+/// (`03` §3.3).
+///
+/// It enforces the exact expected signed activation (HIA v3, acceptance, initial registration),
+/// PersonID/HostID/HKB/HIA id/reservation identity, enrollment reservation kind, Active
+/// HostClaim/lifecycle, PCS epoch exactly 1, A0/R0, provider id and the expected stored
+/// `provider_authorization_digest`. The expected activation's Provider signature/current
+/// Provider record and the source of the expected authorization digest remain caller
+/// obligations; the expected digest must be passed in and is compared to the HostClaim.
+pub fn validate_activation_evidence_binding(
+    bundle: &HostCurrentnessBundle,
+    expected_activation: &ProviderHostActivation,
+    expected_provider_authorization_digest: &str,
+) -> Result<(), ServiceV2Error> {
+    validate_digest(
+        "expected_provider_authorization_digest",
+        expected_provider_authorization_digest,
+    )?;
+    expected_activation.verify_host_signatures()?;
+    bundle.validate_lifecycle()?;
+    let initial = &expected_activation.initial_registration.body;
+    let pcs = &bundle.person_control_state;
+    let claim = &bundle.host_claim;
+    let hia = &bundle.host_identity_anchor;
+    let acceptance = &bundle.host_bootstrap_acceptance;
+    if claim.reservation_kind != ReservationKind::Enrollment
+        || hia.reservation_kind != ReservationKind::Enrollment
+        || acceptance.reservation_kind != ReservationKind::Enrollment
+        || hia.host_bootstrap_binding.reservation_kind != ReservationKind::Enrollment
+    {
+        return Err(invalid(
+            "reservation_kind",
+            "fallback activation evidence requires an enrollment reservation",
+        ));
+    }
+    if pcs.epoch != SERVICE_V2_ENROLLMENT_PCS_EPOCH {
+        return Err(invalid(
+            "person_control_state.epoch",
+            "fallback activation evidence requires the epoch-1 enrollment PCS",
+        ));
+    }
+    if bundle.person_id != expected_activation.host_bootstrap_acceptance.person_id
+        || bundle.person_id != initial.person_id
+        || bundle.person_id != acceptance.person_id
+        || bundle.person_id != pcs.person_id
+        || bundle.person_id != claim.person_id
+    {
+        return Err(invalid(
+            "person_id",
+            "bundle, activation and PCS PersonIDs disagree",
+        ));
+    }
+
+    if acceptance != &expected_activation.host_bootstrap_acceptance {
+        return Err(invalid(
+            "host_bootstrap_acceptance",
+            "does not equal the expected signed activation acceptance",
+        ));
+    }
+    if hia != &expected_activation.host_identity_anchor {
+        return Err(invalid(
+            "host_identity_anchor",
+            "does not equal the expected signed activation HIA v3",
+        ));
+    }
+    if claim.reservation_id != expected_activation.reservation_id
+        || hia.reservation_id != expected_activation.reservation_id
+        || acceptance.reservation_id != expected_activation.reservation_id
+        || claim.hia_id != expected_activation.reserved_hia_id
+        || hia.anchor_id != expected_activation.reserved_hia_id
+        || acceptance.reserved_hia_id != expected_activation.reserved_hia_id
+    {
+        return Err(invalid(
+            "reservation_id",
+            "fallback bundle reservation/HIA identity does not equal the expected activation",
+        ));
+    }
+    if claim.host_id != expected_activation.host_id
+        || hia.host_id != expected_activation.host_id
+        || acceptance.host_id != expected_activation.host_id
+        || pcs.active_host.host_id != expected_activation.host_id
+        || claim.host_key_binding_hash != expected_activation.host_key_binding_hash
+        || hia.host_key_binding_hash != expected_activation.host_key_binding_hash
+        || acceptance.host_key_binding_hash != expected_activation.host_key_binding_hash
+        || pcs.active_host.host_key_binding_hash != expected_activation.host_key_binding_hash
+    {
+        return Err(invalid(
+            "host_id",
+            "fallback bundle Host/HIA id/HostKeyBinding does not equal the expected activation",
+        ));
+    }
+    if pcs.canonical_nickname != initial.canonical_nickname
+        || pcs.active_host != initial.active_host
+        || pcs.recovery_authority != initial.recovery_authority
+    {
+        return Err(invalid(
+            "person_control_state",
+            "PCS authority/nickname evidence does not equal the expected activation initial registration",
+        ));
+    }
+    if claim.person_authority != acceptance.person_authority
+        || claim.recovery_authority != acceptance.recovery_authority
+        || pcs.active_host.person_authority != acceptance.person_authority
+        || pcs.recovery_authority != acceptance.recovery_authority
+        || initial.active_host.person_authority != acceptance.person_authority
+        || initial.recovery_authority != acceptance.recovery_authority
+    {
+        return Err(invalid(
+            "person_authority",
+            "A0/R0 evidence does not equal the expected activation acceptance",
+        ));
+    }
+    if claim.provider_id.as_deref() != Some(expected_activation.provider_id.as_str())
+        || initial.provider_id != expected_activation.provider_id
+    {
+        return Err(invalid(
+            "provider_id",
+            "fallback bundle provider id does not equal the expected activation",
+        ));
+    }
+    if claim.provider_authorization_digest.as_deref()
+        != Some(expected_provider_authorization_digest)
+    {
+        return Err(invalid(
+            "provider_authorization_digest",
+            "HostClaim does not commit to the expected stored Provider authorization digest",
+        ));
+    }
+    Ok(())
 }
 
 /// Credential delivery status reported by activation and reissue responses.
@@ -1330,6 +1501,20 @@ impl EnrollmentActivationResponse {
         }
         if let Some(evidence) = &self.activation_evidence {
             evidence.validate()?;
+            let bundle = evidence.host_currentness_bundle()?;
+            if matches!(
+                bundle.host_lifecycle.hia_state,
+                Some(HiaState::Revoked | HiaState::Expired)
+            ) && (self.credential_status.is_some()
+                || self.credential_issuance_id.is_some()
+                || self.credential.is_some()
+                || self.issuance_receipt.is_some())
+            {
+                return Err(invalid(
+                    "credential_status",
+                    "all credential members must be absent for a terminal-HIA lifecycle-only fallback",
+                ));
+            }
         }
         let chain_active = self.activation_state == ActivationState::ChainActive;
         if chain_active {
@@ -1400,7 +1585,11 @@ impl EnrollmentActivationResponse {
                 if let (Some(credential), Some(receipt)) =
                     (&self.credential, &self.issuance_receipt)
                 {
-                    validate_provider_credential_delivery(credential, receipt, Some(issuance_id))?;
+                    validate_enrollment_credential_delivery(
+                        credential,
+                        receipt,
+                        Some(issuance_id),
+                    )?;
                 }
             }
         }
@@ -1409,18 +1598,18 @@ impl EnrollmentActivationResponse {
 
     /// Validate the closed response shape, chain-active evidence exclusivity and credential
     /// delivery consistency.
+    ///
+    /// Fallback evidence is only shape/digest-validated here. Acceptance of a fallback must
+    /// additionally call [`Self::verify_activation_evidence`] or
+    /// [`Self::verify_activation_evidence_against`] with the expected stored
+    /// `provider_authorization_digest`, which binds the bundle to the exact expected activation.
     pub fn validate(&self) -> Result<(), ServiceV2Error> {
         self.validate_fields()
     }
 
-    /// Verify a receipt-path `activation_receipt` against pinned chain-owner roots and the
-    /// expected stored operation nonce, and cross-check its payload with the response identity
-    /// and signed activation.
-    pub fn verify_activation_receipt(
+    fn activation_receipt_parts(
         &self,
-        trusted_signers: &[String],
-        expected_nonce: &str,
-    ) -> Result<HostEnrollmentActivationReceiptPayload, ServiceV2Error> {
+    ) -> Result<(&HostProof, &ProviderHostActivation), ServiceV2Error> {
         self.validate_fields()?;
         if self.activation_state != ActivationState::ChainActive {
             return Err(invalid(
@@ -1440,11 +1629,14 @@ impl EnrollmentActivationResponse {
                 "is required for the receipt path",
             ));
         };
-        let payload = HostEnrollmentActivationReceiptPayload::verify_proof(
-            proof,
-            trusted_signers,
-            expected_nonce,
-        )?;
+        Ok((proof, activation))
+    }
+
+    fn validate_activation_receipt_payload(
+        &self,
+        payload: &HostEnrollmentActivationReceiptPayload,
+        activation: &ProviderHostActivation,
+    ) -> Result<(), ServiceV2Error> {
         if payload.host_identity_anchor != activation.host_identity_anchor {
             return Err(invalid(
                 "activation_receipt",
@@ -1483,23 +1675,92 @@ impl EnrollmentActivationResponse {
             || pcs.active_host.hia_id != self.reserved_hia_id
             || pcs.active_host.person_authority != acceptance.person_authority
             || pcs.recovery_authority != acceptance.recovery_authority
+            || pcs.epoch != SERVICE_V2_ENROLLMENT_PCS_EPOCH
         {
             return Err(invalid(
                 "activation_receipt",
-                "receipt PersonControlState does not match the activation identity",
+                "receipt PersonControlState does not match the epoch-1 enrollment activation identity",
             ));
         }
+        Ok(())
+    }
+
+    /// Verify a **fresh** initial-transition enrollment activation receipt (`03` §3.3) against
+    /// pinned chain-owner roots, the expected stored operation nonce and the verifier clock.
+    ///
+    /// Provider-ops MUST use this fresh verifier at the first `chain_active` transition because
+    /// the receipt proof is a fresh chain-owner read (`attested_at` within the 300-second
+    /// symmetric window). The response must be in `chain_active` state, carry a receipt and the
+    /// exact signed activation.
+    pub fn verify_activation_receipt_fresh(
+        &self,
+        trusted_signers: &[String],
+        expected_nonce: &str,
+        now: u64,
+    ) -> Result<HostEnrollmentActivationReceiptPayload, ServiceV2Error> {
+        let (proof, activation) = self.activation_receipt_parts()?;
+        proof.verify_fresh(
+            HOST_ENROLLMENT_ACTIVATION_RECEIPT_PROOF_DOMAIN,
+            expected_nonce,
+            trusted_signers,
+            now,
+        )?;
+        let payload = HostEnrollmentActivationReceiptPayload::verify_proof(
+            proof,
+            trusted_signers,
+            expected_nonce,
+        )?;
+        self.validate_activation_receipt_payload(&payload, activation)?;
         Ok(payload)
     }
 
-    /// Verify a fallback `activation_evidence` proof against pinned chain-owner roots and return
-    /// the complete decoded bundle.
+    /// Verify an already-stored enrollment activation receipt for exact replay.
     ///
-    /// The bundle may carry an independently revoked/expired HIA (lifecycle-only chain-active
-    /// evidence); callers must not treat it as credential currentness in that case.
+    /// This verifies the envelope/domain/nonce/signers and payload signatures but deliberately
+    /// does **not** re-evaluate the 300-second freshness window; it is for stored-replay and
+    /// receipt-resume paths after the initial fresh verification has already succeeded. First
+    /// `chain_active` transitions must use [`EnrollmentActivationResponse::verify_activation_receipt_fresh`].
+    pub fn verify_activation_receipt_stored_replay(
+        &self,
+        trusted_signers: &[String],
+        expected_nonce: &str,
+    ) -> Result<HostEnrollmentActivationReceiptPayload, ServiceV2Error> {
+        let (proof, activation) = self.activation_receipt_parts()?;
+        let payload = HostEnrollmentActivationReceiptPayload::verify_proof(
+            proof,
+            trusted_signers,
+            expected_nonce,
+        )?;
+        self.validate_activation_receipt_payload(&payload, activation)?;
+        Ok(payload)
+    }
+
+    /// Backward-compatible alias for [`Self::verify_activation_receipt_stored_replay`].
+    ///
+    /// This is the non-fresh stored-replay verifier. New first-transition callers must use
+    /// [`Self::verify_activation_receipt_fresh`].
+    pub fn verify_activation_receipt(
+        &self,
+        trusted_signers: &[String],
+        expected_nonce: &str,
+    ) -> Result<HostEnrollmentActivationReceiptPayload, ServiceV2Error> {
+        self.verify_activation_receipt_stored_replay(trusted_signers, expected_nonce)
+    }
+
+    /// Verify a fallback `activation_evidence` proof against pinned chain-owner roots and bind
+    /// it to the response's own signed activation and the expected stored Provider authorization
+    /// digest.
+    ///
+    /// The expected digest is not carried by the response; the caller MUST pass it from the
+    /// stored Provider authorization ledger (or compute it from the stored signed
+    /// `ProviderReservationAuthorization`). The bundle may carry an independently
+    /// revoked/expired HIA (lifecycle-only chain-active evidence); callers must not treat it as
+    /// credential currentness in that case. For a separately supplied expected activation, use
+    /// [`Self::verify_activation_evidence_against`].
     pub fn verify_activation_evidence(
         &self,
         trusted_signers: &[String],
+        expected_provider_authorization_digest: &str,
     ) -> Result<HostCurrentnessBundle, ServiceV2Error> {
         self.validate_fields()?;
         if self.activation_state != ActivationState::ChainActive {
@@ -1514,7 +1775,52 @@ impl EnrollmentActivationResponse {
                 "is required for the fallback path",
             ));
         };
-        evidence.verify_proof_envelope(trusted_signers)
+        let Some(activation) = &self.provider_host_activation else {
+            return Err(invalid(
+                "provider_host_activation",
+                "is required for the fallback path",
+            ));
+        };
+        evidence.verify_proof_envelope(
+            trusted_signers,
+            activation,
+            expected_provider_authorization_digest,
+        )
+    }
+
+    /// Verify fallback evidence against an externally supplied expected signed activation and
+    /// expected stored Provider authorization digest, requiring the response's activation to
+    /// equal that expected activation.
+    pub fn verify_activation_evidence_against(
+        &self,
+        trusted_signers: &[String],
+        expected_activation: &ProviderHostActivation,
+        expected_provider_authorization_digest: &str,
+    ) -> Result<HostCurrentnessBundle, ServiceV2Error> {
+        self.validate_fields()?;
+        if self.activation_state != ActivationState::ChainActive {
+            return Err(invalid(
+                "activation_state",
+                "must be chain_active for fallback evidence verification",
+            ));
+        }
+        let Some(evidence) = &self.activation_evidence else {
+            return Err(invalid(
+                "activation_evidence",
+                "is required for the fallback path",
+            ));
+        };
+        if self.provider_host_activation.as_ref() != Some(expected_activation) {
+            return Err(invalid(
+                "provider_host_activation",
+                "must equal the expected signed activation",
+            ));
+        }
+        evidence.verify_proof_envelope(
+            trusted_signers,
+            expected_activation,
+            expected_provider_authorization_digest,
+        )
     }
 }
 
@@ -1538,7 +1844,7 @@ pub enum CredentialIssuanceKind {
 pub struct ProviderPcsIdentity {
     /// PersonID.
     pub person_id: String,
-    /// PCS epoch; exactly 1 for this flow.
+    /// Valid nonzero current PCS epoch.
     pub pcs_epoch: u64,
     /// Current HostID.
     pub host_id: String,
@@ -1556,7 +1862,7 @@ impl ProviderPcsIdentity {
     /// Validate field shapes, exact epoch 1 and distinct Host/person/recovery keys.
     pub fn validate(&self) -> Result<(), ServiceV2Error> {
         validate_person_id("person_id", &self.person_id)?;
-        validate_pcs_epoch(self.pcs_epoch)?;
+        validate_current_pcs_epoch(self.pcs_epoch)?;
         validate_ed25519_did_key("host_id", &self.host_id)?;
         validate_digest("host_key_binding_hash", &self.host_key_binding_hash)?;
         validate_hia_id("hia_id", &self.hia_id)?;
@@ -1768,7 +2074,7 @@ pub struct ProviderCredentialAcceptance {
     pub hia_id: String,
     /// Current Person authority A.
     pub person_authority: String,
-    /// Signing-time PCS epoch; exactly 1.
+    /// Signing-time valid nonzero current PCS epoch.
     pub pcs_epoch: u64,
     /// Signing-time PCS state digest.
     pub pcs_state_digest: String,
@@ -1802,7 +2108,7 @@ impl ProviderCredentialAcceptance {
         validate_digest("host_key_binding_hash", &self.host_key_binding_hash)?;
         validate_hia_id("hia_id", &self.hia_id)?;
         validate_ed25519_did_key("person_authority", &self.person_authority)?;
-        validate_pcs_epoch(self.pcs_epoch)?;
+        validate_current_pcs_epoch(self.pcs_epoch)?;
         validate_digest("pcs_state_digest", &self.pcs_state_digest)?;
         validate_nonce64("acceptance_nonce", &self.acceptance_nonce)?;
         if self.issued_at == 0 {
@@ -1916,6 +2222,25 @@ impl ProviderCredentialAcceptance {
         receipt: &IssuanceReceipt,
     ) -> Result<(), ServiceV2Error> {
         self.validate_fields()?;
+        let vc = credential.credential();
+        let Some(proof) = vc.proof.as_ref() else {
+            return Err(invalid(
+                "credential.proof",
+                "is required for a Provider credential acceptance",
+            ));
+        };
+        if self.provider_service_id != vc.issuer {
+            return Err(invalid(
+                "provider_service_id",
+                "must equal the exact credential issuer",
+            ));
+        }
+        if self.verification_method != proof.verification_method {
+            return Err(invalid(
+                "verification_method",
+                "must equal the credential proof verificationMethod",
+            ));
+        }
         validate_provider_credential_delivery(
             credential,
             receipt,
@@ -2295,6 +2620,12 @@ fn validate_provider_credential_delivery(
 ) -> Result<(), ServiceV2Error> {
     let vc = credential.credential();
     let claims = credential.claims();
+    if vc.proof.is_none() {
+        return Err(invalid(
+            "credential.proof",
+            "is required for a Provider credential delivery",
+        ));
+    }
     if receipt.profile != PERSON_IDENTITY_CREDENTIAL_PROFILE {
         return Err(invalid(
             "issuance_receipt.profile",
@@ -2415,6 +2746,26 @@ fn validate_provider_credential_delivery(
                 "must equal urn:aimail:provider-credential:<credential_issuance_id hex>",
             ));
         }
+    }
+    Ok(())
+}
+
+/// Enrollment activation credential delivery is always a first Fresh issuance: no renewal,
+/// predecessor or authorization digest is accepted (`03` §4.2).
+fn validate_enrollment_credential_delivery(
+    credential: &PersonIdentityCredential,
+    receipt: &IssuanceReceipt,
+    credential_issuance_id: Option<&str>,
+) -> Result<(), ServiceV2Error> {
+    validate_provider_credential_delivery(credential, receipt, credential_issuance_id)?;
+    if receipt.issuance_reason != IssuanceReason::Fresh
+        || receipt.predecessor.is_some()
+        || receipt.authorization_digest.is_some()
+    {
+        return Err(invalid(
+            "issuance_receipt.issuance_reason",
+            "enrollment activation delivery requires Fresh issuance with no predecessor and null authorization_digest",
+        ));
     }
     Ok(())
 }
@@ -2817,7 +3168,7 @@ pub struct ServiceConfirmationHostStatement {
     pub hia_id: String,
     /// Current Person authority A.
     pub person_authority: String,
-    /// PCS epoch; exactly 1.
+    /// Valid nonzero current PCS epoch (signing-time evidence).
     pub pcs_epoch: u64,
     /// Signing-time PCS state digest.
     pub pcs_state_digest: String,
@@ -2903,7 +3254,7 @@ impl ServiceConfirmationHostStatement {
             .map_err(|error| invalid("host_ref", error.to_string()))?;
         validate_hia_id("hia_id", &self.hia_id)?;
         validate_ed25519_did_key("person_authority", &self.person_authority)?;
-        validate_pcs_epoch(self.pcs_epoch)?;
+        validate_current_pcs_epoch(self.pcs_epoch)?;
         validate_digest("pcs_state_digest", &self.pcs_state_digest)?;
         validate_provider_id("provider_id", &self.provider_id)?;
         validate_profile(
@@ -3064,7 +3415,7 @@ pub struct ServiceConfirmationPersonConsentProof {
     pub hia_id: String,
     /// Current Person authority A.
     pub person_authority: String,
-    /// PCS epoch; exactly 1.
+    /// Valid nonzero current PCS epoch (signing-time evidence).
     pub pcs_epoch: u64,
     /// Signing-time PCS state digest.
     pub pcs_state_digest: String,
@@ -3165,7 +3516,7 @@ impl ServiceConfirmationPersonConsentProof {
             .map_err(|error| invalid("host_ref", error.to_string()))?;
         validate_hia_id("hia_id", &self.hia_id)?;
         validate_ed25519_did_key("person_authority", &self.person_authority)?;
-        validate_pcs_epoch(self.pcs_epoch)?;
+        validate_current_pcs_epoch(self.pcs_epoch)?;
         validate_digest("pcs_state_digest", &self.pcs_state_digest)?;
         validate_provider_id("provider_id", &self.provider_id)?;
         validate_profile(
@@ -3335,6 +3686,12 @@ impl ServiceConfirmationPersonConsentProof {
             return Err(invalid(
                 "person_consent",
                 "does not equal the Host confirmation statement",
+            ));
+        }
+        if self.host_confirmation_hash != statement.payload_hash()? {
+            return Err(invalid(
+                "host_confirmation_hash",
+                "must equal the Host confirmation statement payload hash",
             ));
         }
         Ok(())
@@ -3598,7 +3955,7 @@ pub struct ServiceConfirmationResponse {
     pub hia_id: String,
     /// Current Person authority A.
     pub person_authority: String,
-    /// PCS epoch; exactly 1.
+    /// Valid nonzero current PCS epoch (signing-time evidence).
     pub pcs_epoch: u64,
     /// Signing-time PCS state digest.
     pub pcs_state_digest: String,
@@ -3991,6 +4348,39 @@ impl ServiceConfirmationResponse {
                         "must equal credential.email-binding-vc/v1",
                     ));
                 }
+                if email_binding_vc.issuer != gateway_service_id {
+                    return Err(invalid(
+                        "email_binding_vc.issuer",
+                        "must equal gateway_service_id",
+                    ));
+                }
+                let email_subject =
+                    email_binding_vc
+                        .credential_subject
+                        .as_object()
+                        .ok_or_else(|| {
+                            invalid("email_binding_vc.credentialSubject", "must be an object")
+                        })?;
+                if email_subject.get("email").and_then(Value::as_str) != Some(address) {
+                    return Err(invalid(
+                        "email_binding_vc.credentialSubject.email",
+                        "must equal the response address",
+                    ));
+                }
+                if email_subject.get("subject_host").and_then(Value::as_str)
+                    != Some(self.host_ref.host_id.as_str())
+                {
+                    return Err(invalid(
+                        "email_binding_vc.credentialSubject.subject_host",
+                        "must equal the response host_ref.host_id",
+                    ));
+                }
+                if email_binding_vc.anchor_id.as_deref() != Some(email_anchor_id) {
+                    return Err(invalid(
+                        "email_binding_vc.anchor_id",
+                        "must equal email_binding_anchor_id",
+                    ));
+                }
                 verify_email_binding_vc_host_evidence(email_binding_vc)
                     .map_err(|error| invalid("email_binding_vc", error.to_string()))?;
                 if prefixed_vc_hash(email_binding_vc)? != email_vc_hash {
@@ -4227,7 +4617,7 @@ pub struct ServiceConfirmationReceipt {
     pub hia_id: String,
     /// Person authority A.
     pub person_authority: String,
-    /// PCS epoch; exactly 1.
+    /// Valid nonzero current PCS epoch (signing-time evidence).
     pub pcs_epoch: u64,
     /// Signing-time PCS state digest.
     pub pcs_state_digest: String,
@@ -4330,7 +4720,7 @@ impl ServiceConfirmationReceipt {
         validate_digest("host_key_binding_hash", &self.host_key_binding_hash)?;
         validate_hia_id("hia_id", &self.hia_id)?;
         validate_ed25519_did_key("person_authority", &self.person_authority)?;
-        validate_pcs_epoch(self.pcs_epoch)?;
+        validate_current_pcs_epoch(self.pcs_epoch)?;
         validate_digest("pcs_state_digest", &self.pcs_state_digest)?;
         validate_provider_id("provider_id", &self.provider_id)?;
         validate_profile(
@@ -4468,6 +4858,12 @@ impl ServiceConfirmationReceipt {
                 "does not match the exact signed ServiceConfirmation request",
             ));
         }
+        if self.verification_method != request.verification_method {
+            return Err(invalid(
+                "verification_method",
+                "must equal the ServiceConfirmation request verification_method",
+            ));
+        }
         let expected_valid_until = self
             .confirmed_at
             .checked_add(request.relationship_validity_secs)
@@ -4526,7 +4922,7 @@ pub struct PersonServiceRelationshipV2Claims {
     pub host_key_binding_hash: String,
     /// HIA ID.
     pub hia_id: String,
-    /// PCS epoch; exactly 1.
+    /// Valid nonzero current PCS epoch (signing-time evidence).
     pub pcs_epoch: u64,
     /// Signing-time PCS state digest.
     pub pcs_state_digest: String,
@@ -4631,7 +5027,7 @@ impl PersonServiceRelationshipV2Claims {
         validate_ed25519_did_key("host_id", &self.host_id)?;
         validate_digest("host_key_binding_hash", &self.host_key_binding_hash)?;
         validate_hia_id("hia_id", &self.hia_id)?;
-        validate_pcs_epoch(self.pcs_epoch)?;
+        validate_current_pcs_epoch(self.pcs_epoch)?;
         validate_digest("pcs_state_digest", &self.pcs_state_digest)?;
         validate_digest("person_consent_hash", &self.person_consent_hash)?;
         if self.confirmed_at == 0 {
@@ -5250,6 +5646,12 @@ impl ServiceRelationshipRecoveryIdInput {
             "previous_relationship_issuer",
             &self.previous_relationship_issuer,
         )?;
+        if self.previous_relationship_issuer != self.service_id {
+            return Err(invalid(
+                "previous_relationship_issuer",
+                "must equal service_id",
+            ));
+        }
         validate_digest(
             "previous_relationship_vc_hash",
             &self.previous_relationship_vc_hash,
@@ -5877,6 +6279,21 @@ impl GatewayAddressEvidence {
                 "must equal the Gateway evidence signer",
             ));
         }
+        if self.signer == self.owner_host_id {
+            return Err(invalid("signer", "must differ from owner_host_id"));
+        }
+        if self.signer == self.address_host_binding_claims.issuer_host.host_id {
+            return Err(invalid(
+                "signer",
+                "must differ from the Gateway issuer Host",
+            ));
+        }
+        if self.owner_host_id == self.address_host_binding_claims.issuer_host.host_id {
+            return Err(invalid(
+                "owner_host_id",
+                "must differ from the Gateway issuer Host",
+            ));
+        }
         if self.address_host_binding_claims.subject_kind != "address"
             || self.address_host_binding_claims.subject_id != self.address
             || self.address_host_binding_claims.host_id != self.owner_host_id
@@ -6048,7 +6465,7 @@ mod tests {
         ReservationKind,
     };
     use crate::issuance_policy::IssuanceReason;
-    use crate::issuance_v2::{IssuanceAnchorRef, IssuedCredentialRef};
+    use crate::issuance_v2::{IssuanceAnchorRef, IssuedCredentialRef, PredecessorCredentialRef};
     use crate::person_control::{InitialRegistrationBody, PersonActiveHost, PersonControlState};
     use crate::types::Proof;
     use serde_json::json;
@@ -6061,6 +6478,7 @@ mod tests {
     const GATEWAY: u8 = 0x26;
     const CHAIN: u8 = 0x27;
     const OTHER: u8 = 0x28;
+    const GATEWAY_HOST: u8 = 0x29;
     const PROVIDER_ID: &str = "test-provider";
     const PROVIDER_SERVICE_ID: &str = "did:web:provider.example";
     const PROVIDER_METHOD: &str = "did:web:provider.example#person-issuer";
@@ -6100,10 +6518,10 @@ mod tests {
         crate::crypto::ed25519::public_key_from_seed(&s(tag))
     }
 
-    fn host_binding(issued_at: u64, valid_until: Option<u64>) -> HostKeyBinding {
+    fn host_binding_for(seed_tag: u8, issued_at: u64, valid_until: Option<u64>) -> HostKeyBinding {
         let mut binding = HostKeyBinding {
             profile: HOST_KEY_BINDING_PROFILE.to_string(),
-            host_id: d(HOST),
+            host_id: d(seed_tag),
             issued_at,
             valid_from: Some(issued_at),
             valid_until,
@@ -6111,12 +6529,17 @@ mod tests {
             host_fingerprint_provider: "test.provider".to_string(),
             signature: Vec::new(),
         };
-        binding.signature = sign_host_key_binding(&binding, &s(HOST));
+        binding.signature = sign_host_key_binding(&binding, &s(seed_tag));
         binding
     }
 
-    fn host_execution_proof(
+    fn host_binding(issued_at: u64, valid_until: Option<u64>) -> HostKeyBinding {
+        host_binding_for(HOST, issued_at, valid_until)
+    }
+
+    fn host_execution_proof_signed(
         binding: &HostKeyBinding,
+        host_key_seed: &[u8; 32],
         purpose: &str,
         payload: &[u8],
         issued_at: u64,
@@ -6132,8 +6555,18 @@ mod tests {
             nonce,
             signature: vec![0u8; 64],
         };
-        proof.signature = ed25519::sign_with_seed(&s(HOST), &proof.signing_input());
+        proof.signature = ed25519::sign_with_seed(host_key_seed, &proof.signing_input());
         proof
+    }
+
+    fn host_execution_proof(
+        binding: &HostKeyBinding,
+        purpose: &str,
+        payload: &[u8],
+        issued_at: u64,
+        nonce: String,
+    ) -> HostExecutionProof {
+        host_execution_proof_signed(binding, &s(HOST), purpose, payload, issued_at, nonce)
     }
 
     fn sign_vc(vc: &mut VerifiableCredential, seed: &[u8; 32], method: &str, created: u64) {
@@ -6180,13 +6613,18 @@ mod tests {
         receipt: IssuanceReceipt,
         issuance_id: String,
         host_binding: HostKeyBinding,
+        pcs_epoch: u64,
     }
 
     fn provider_credential_fixture() -> ProviderCredentialFixture {
+        provider_credential_fixture_with_epoch(1)
+    }
+
+    fn provider_credential_fixture_with_epoch(pcs_epoch: u64) -> ProviderCredentialFixture {
         let binding = host_binding(100, None);
         let pcs = ProviderPcsIdentity {
             person_id: PERSON_ID.to_string(),
-            pcs_epoch: 1,
+            pcs_epoch,
             host_id: d(HOST),
             host_key_binding_hash: binding.binding_hash(),
             hia_id: HIA_ID.to_string(),
@@ -6256,6 +6694,7 @@ mod tests {
             receipt,
             issuance_id,
             host_binding: binding,
+            pcs_epoch,
         }
     }
 
@@ -6275,7 +6714,7 @@ mod tests {
             host_key_binding_hash: fixture.host_binding.binding_hash(),
             hia_id: HIA_ID.to_string(),
             person_authority: d(PERSON_A),
-            pcs_epoch: 1,
+            pcs_epoch: fixture.pcs_epoch,
             pcs_state_digest: digest(0x33),
             acceptance_nonce: nonce(0x44),
             issued_at: 1000,
@@ -6339,17 +6778,21 @@ mod tests {
     }
 
     fn enrollment_fixture() -> EnrollmentFixture {
-        let host_binding = host_binding(100, None);
+        enrollment_fixture_for(HOST, 0x11)
+    }
+
+    fn enrollment_fixture_for(host_tag: u8, nonce_tag: u8) -> EnrollmentFixture {
+        let host_binding = host_binding_for(host_tag, 100, None);
         let authorization = ProviderReservationAuthorization {
             profile: PROVIDER_RESERVATION_AUTHORIZATION_PROFILE.to_string(),
             provider_id: PROVIDER_ID.to_string(),
             provider_service_id: PROVIDER_SERVICE_ID.to_string(),
             verification_method: PROVIDER_METHOD.to_string(),
-            reservation_nonce: nonce(0x11),
+            reservation_nonce: nonce(nonce_tag),
             person_id: PERSON_ID.to_string(),
             person_authority: d(PERSON_A),
             recovery_authority: d(PERSON_R),
-            host_id: d(HOST),
+            host_id: d(host_tag),
             host_key_binding_hash: host_binding.binding_hash(),
             issued_at: 1000,
             expires_at: 1600,
@@ -6360,12 +6803,12 @@ mod tests {
         let body = HostReservationBody {
             profile: HOST_RESERVATION_PROFILE.to_string(),
             kind: ReservationKind::Enrollment,
-            host_id: d(HOST),
+            host_id: d(host_tag),
             host_key_binding_hash: host_binding.binding_hash(),
             person_id: PERSON_ID.to_string(),
             person_authority: d(PERSON_A),
             recovery_authority: d(PERSON_R),
-            reservation_nonce: nonce(0x11),
+            reservation_nonce: nonce(nonce_tag),
             provider_id: Some(PROVIDER_ID.to_string()),
             provider_authorization: Some(authorization.clone()),
             provider_authorization_digest: Some(
@@ -6379,7 +6822,7 @@ mod tests {
             host_binding.clone(),
             &s(PERSON_A),
             &s(PERSON_R),
-            &s(HOST),
+            &s(host_tag),
         )
         .unwrap();
         let binding = reservation.build_bootstrap_binding(200, &s(CHAIN)).unwrap();
@@ -6389,23 +6832,24 @@ mod tests {
             d(PERSON_A),
             d(PERSON_R),
             210,
-            &s(HOST),
+            &s(host_tag),
         )
         .unwrap();
-        let hia = HostIdentityAnchorV3::for_acceptance(&acceptance, &binding, &s(HOST)).unwrap();
+        let hia =
+            HostIdentityAnchorV3::for_acceptance(&acceptance, &binding, &s(host_tag)).unwrap();
         let initial_body = InitialRegistrationBody {
             provider_id: PROVIDER_ID.to_string(),
             person_id: PERSON_ID.to_string(),
             canonical_nickname: "alice".to_string(),
             active_host: PersonActiveHost {
-                host_id: d(HOST),
+                host_id: d(host_tag),
                 host_key_binding_hash: host_binding.binding_hash(),
                 hia_id: binding.reserved_hia_id.clone(),
                 person_authority: d(PERSON_A),
             },
             recovery_authority: d(PERSON_R),
         };
-        let host_acceptance = initial_body.sign_host_acceptance(&s(HOST)).unwrap();
+        let host_acceptance = initial_body.sign_host_acceptance(&s(host_tag)).unwrap();
         let initial_registration = HostInitialRegistration {
             body: initial_body.clone(),
             host_key_acceptance_signature: host_acceptance,
@@ -6433,7 +6877,7 @@ mod tests {
     fn active_claim(fixture: &EnrollmentFixture) -> HostClaim {
         HostClaim {
             profile: HOST_LIFECYCLE_STATUS_PROFILE.to_string(),
-            host_id: d(HOST),
+            host_id: fixture.host_binding.host_id.clone(),
             host_key_binding_hash: fixture.host_binding.binding_hash(),
             person_id: PERSON_ID.to_string(),
             reservation_kind: ReservationKind::Enrollment,
@@ -6484,7 +6928,7 @@ mod tests {
     ) -> HostProof {
         let host_lifecycle = HostLifecycleStatus {
             profile: HOST_LIFECYCLE_STATUS_PROFILE.to_string(),
-            host_id: d(HOST),
+            host_id: fixture.host_binding.host_id.clone(),
             host_key_binding_hash: fixture.host_binding.binding_hash(),
             hia_id: fixture.binding.reserved_hia_id.clone(),
             host_claim_state: HostClaimState::Active,
@@ -6513,6 +6957,32 @@ mod tests {
             &s(CHAIN),
         )
         .unwrap()
+    }
+
+    fn terminal_currentness_evidence(
+        fixture: &EnrollmentFixture,
+        state: HiaState,
+        nonce_tag: u8,
+    ) -> ActivationEvidence {
+        let proof = currentness_bundle_proof(fixture, 300, 400);
+        let mut bundle: HostCurrentnessBundle = proof.decode_payload().unwrap();
+        bundle.host_lifecycle.hia_state = Some(state);
+        bundle.validate_lifecycle().unwrap();
+        let proof = HostProof::sign(
+            serde_json::to_value(bundle).unwrap(),
+            PERSON_HOST_CURRENTNESS_PROOF_DOMAIN,
+            &nonce(nonce_tag),
+            300,
+            &s(CHAIN),
+        )
+        .unwrap();
+        ActivationEvidence {
+            kind: ActivationEvidenceKind::HostCurrentnessBundle,
+            digest: activation_evidence_digest(&proof).unwrap(),
+            state_version: 300,
+            audit_id: 400,
+            host_currentness_bundle: proof,
+        }
     }
 
     fn signed_provider_activation(fixture: &EnrollmentFixture) -> ProviderHostActivation {
@@ -6693,8 +7163,12 @@ mod tests {
         let mut changed = pcs.clone();
         changed.recovery_authority = d(OTHER);
         assert_ne!(first, pcs_identity_digest(&changed).unwrap());
+        let mut epoch_two = pcs.clone();
+        epoch_two.pcs_epoch = 2;
+        let epoch_two_digest = pcs_identity_digest(&epoch_two).unwrap();
+        assert_ne!(first, epoch_two_digest);
         let mut wrong_epoch = pcs.clone();
-        wrong_epoch.pcs_epoch = 2;
+        wrong_epoch.pcs_epoch = 0;
         assert!(pcs_identity_digest(&wrong_epoch).is_err());
 
         let input = CredentialIssuanceIdInput {
@@ -6773,6 +7247,333 @@ mod tests {
             issuance_receipt_digest(&fixture.receipt).unwrap(),
             issuance_receipt_digest(&fixture.receipt).unwrap()
         );
+    }
+
+    #[test]
+    fn terminal_hia_fallback_rejects_credential_members_but_active_hia_allows_them() {
+        let fixture = enrollment_fixture();
+        let expected_digest = fixture
+            .authorization
+            .provider_authorization_digest()
+            .unwrap();
+        let activation = signed_provider_activation(&fixture);
+        let provider = provider_credential_fixture();
+
+        let revoked_evidence = terminal_currentness_evidence(&fixture, HiaState::Revoked, 0x63);
+        let terminal_revoked = EnrollmentActivationResponse {
+            reservation_id: fixture.binding.reservation_id.clone(),
+            reserved_hia_id: fixture.binding.reserved_hia_id.clone(),
+            activation_state: ActivationState::ChainActive,
+            activation_attempt: 1,
+            provider_host_activation: Some(activation.clone()),
+            activation_receipt: None,
+            activation_evidence: Some(revoked_evidence),
+            credential_status: None,
+            credential_issuance_id: None,
+            credential: None,
+            issuance_receipt: None,
+        };
+        terminal_revoked.validate().unwrap();
+        terminal_revoked
+            .verify_activation_evidence(&trusted_chain(), &expected_digest)
+            .unwrap();
+
+        let mut revoked_with_job = terminal_revoked.clone();
+        revoked_with_job.credential_status = Some(CredentialStatus::Pending);
+        revoked_with_job.credential_issuance_id = Some(provider.issuance_id.clone());
+        assert!(revoked_with_job.validate().is_err());
+        let mut revoked_with_id_only = terminal_revoked.clone();
+        revoked_with_id_only.credential_issuance_id = Some(provider.issuance_id.clone());
+        assert!(revoked_with_id_only.validate().is_err());
+        let mut revoked_with_delivery = terminal_revoked.clone();
+        revoked_with_delivery.credential_status = Some(CredentialStatus::CredentialReady);
+        revoked_with_delivery.credential_issuance_id = Some(provider.issuance_id.clone());
+        revoked_with_delivery.credential = Some(provider.credential.clone());
+        revoked_with_delivery.issuance_receipt = Some(provider.receipt.clone());
+        assert!(revoked_with_delivery.validate().is_err());
+
+        let expired_evidence = terminal_currentness_evidence(&fixture, HiaState::Expired, 0x64);
+        let terminal_expired = EnrollmentActivationResponse {
+            activation_evidence: Some(expired_evidence),
+            ..terminal_revoked.clone()
+        };
+        terminal_expired.validate().unwrap();
+        let mut expired_with_job = terminal_expired.clone();
+        expired_with_job.credential_status = Some(CredentialStatus::Pending);
+        expired_with_job.credential_issuance_id = Some(provider.issuance_id.clone());
+        assert!(expired_with_job.validate().is_err());
+        let mut expired_with_delivery = terminal_expired.clone();
+        expired_with_delivery.credential_status = Some(CredentialStatus::CredentialReady);
+        expired_with_delivery.credential_issuance_id = Some(provider.issuance_id.clone());
+        expired_with_delivery.credential = Some(provider.credential.clone());
+        expired_with_delivery.issuance_receipt = Some(provider.receipt.clone());
+        assert!(expired_with_delivery.validate().is_err());
+
+        // An active-HIA fallback may expose the credential issuance job and delivered credential.
+        let active_proof = currentness_bundle_proof(&fixture, 300, 400);
+        let active_evidence = ActivationEvidence {
+            kind: ActivationEvidenceKind::HostCurrentnessBundle,
+            digest: activation_evidence_digest(&active_proof).unwrap(),
+            state_version: 300,
+            audit_id: 400,
+            host_currentness_bundle: active_proof,
+        };
+        let active_fallback = EnrollmentActivationResponse {
+            reservation_id: fixture.binding.reservation_id.clone(),
+            reserved_hia_id: fixture.binding.reserved_hia_id.clone(),
+            activation_state: ActivationState::ChainActive,
+            activation_attempt: 1,
+            provider_host_activation: Some(activation),
+            activation_receipt: None,
+            activation_evidence: Some(active_evidence),
+            credential_status: Some(CredentialStatus::CredentialReady),
+            credential_issuance_id: Some(provider.issuance_id.clone()),
+            credential: Some(provider.credential.clone()),
+            issuance_receipt: Some(provider.receipt.clone()),
+        };
+        active_fallback.validate().unwrap();
+        active_fallback
+            .verify_activation_evidence(&trusted_chain(), &expected_digest)
+            .unwrap();
+    }
+
+    #[test]
+    fn fallback_activation_evidence_is_strictly_bound_to_expected_activation() {
+        let fixture = enrollment_fixture();
+        let expected_digest = fixture
+            .authorization
+            .provider_authorization_digest()
+            .unwrap();
+        let activation = signed_provider_activation(&fixture);
+        let bundle_proof = currentness_bundle_proof(&fixture, 300, 400);
+        let evidence = ActivationEvidence {
+            kind: ActivationEvidenceKind::HostCurrentnessBundle,
+            digest: activation_evidence_digest(&bundle_proof).unwrap(),
+            state_version: 300,
+            audit_id: 400,
+            host_currentness_bundle: bundle_proof.clone(),
+        };
+        let response = EnrollmentActivationResponse {
+            reservation_id: fixture.binding.reservation_id.clone(),
+            reserved_hia_id: fixture.binding.reserved_hia_id.clone(),
+            activation_state: ActivationState::ChainActive,
+            activation_attempt: 1,
+            provider_host_activation: Some(activation.clone()),
+            activation_receipt: None,
+            activation_evidence: Some(evidence.clone()),
+            credential_status: None,
+            credential_issuance_id: None,
+            credential: None,
+            issuance_receipt: None,
+        };
+        response.validate().unwrap();
+        response
+            .verify_activation_evidence(&trusted_chain(), &expected_digest)
+            .unwrap();
+        assert!(
+            response
+                .verify_activation_evidence(&trusted_chain(), &digest(0x99))
+                .is_err()
+        );
+        evidence
+            .verify_proof_envelope(&trusted_chain(), &activation, &expected_digest)
+            .unwrap();
+        evidence
+            .validate_against_activation(&activation, &expected_digest)
+            .unwrap();
+        assert!(
+            evidence
+                .validate_against_activation(&activation, &digest(0x99))
+                .is_err()
+        );
+        assert!(matches!(
+            evidence.verify_proof_envelope(&trusted_chain(), &activation, &digest(0x99)),
+            Err(ServiceV2Error::InvalidField {
+                field: "provider_authorization_digest",
+                ..
+            })
+        ));
+
+        // A different Host/reservation activation is rejected even though both fixtures are
+        // individually valid.
+        let other_fixture = enrollment_fixture_for(0x29, 0x12);
+        let other_activation = signed_provider_activation(&other_fixture);
+        assert!(matches!(
+            evidence.verify_proof_envelope(&trusted_chain(), &other_activation, &expected_digest),
+            Err(ServiceV2Error::InvalidField {
+                field: "host_bootstrap_acceptance",
+                ..
+            })
+        ));
+        assert!(
+            response
+                .verify_activation_evidence_against(
+                    &trusted_chain(),
+                    &other_activation,
+                    &expected_digest
+                )
+                .is_err()
+        );
+
+        // A validly signed activation with a different acceptance/HIA is rejected.
+        let mut mismatched_acceptance = fixture.acceptance.clone();
+        mismatched_acceptance.accepted_at += 1;
+        mismatched_acceptance.signature.clear();
+        let mismatched_acceptance = mismatched_acceptance.sign(&s(HOST)).unwrap();
+        let mut mismatched_hia = fixture.hia.clone();
+        mismatched_hia.host_bootstrap_acceptance_hash = mismatched_acceptance
+            .host_bootstrap_acceptance_hash()
+            .unwrap();
+        mismatched_hia.signature.clear();
+        let mismatched_hia = mismatched_hia.sign(&s(HOST)).unwrap();
+        let mut mismatched_activation = activation.clone();
+        mismatched_activation.host_identity_anchor = mismatched_hia;
+        mismatched_activation.host_bootstrap_acceptance = mismatched_acceptance;
+        mismatched_activation.provider_signature.clear();
+        let mismatched_activation = mismatched_activation.sign(&s(PROVIDER)).unwrap();
+        mismatched_activation.validate().unwrap();
+        assert!(matches!(
+            evidence.verify_proof_envelope(
+                &trusted_chain(),
+                &mismatched_activation,
+                &expected_digest
+            ),
+            Err(ServiceV2Error::InvalidField {
+                field: "host_bootstrap_acceptance",
+                ..
+            })
+        ));
+
+        // A validly signed activation for a different PersonID is rejected.
+        let different_person = format!("person:{}", "dd".repeat(16));
+        let mut different_acceptance = fixture.acceptance.clone();
+        different_acceptance.person_id = different_person.clone();
+        different_acceptance.signature.clear();
+        let different_acceptance = different_acceptance.sign(&s(HOST)).unwrap();
+        let mut different_hia = fixture.hia.clone();
+        different_hia.host_bootstrap_acceptance_hash = different_acceptance
+            .host_bootstrap_acceptance_hash()
+            .unwrap();
+        different_hia.signature.clear();
+        let different_hia = different_hia.sign(&s(HOST)).unwrap();
+        let mut different_body = fixture.initial_body.clone();
+        different_body.person_id = different_person;
+        let different_initial = HostInitialRegistration {
+            host_key_acceptance_signature: different_body.sign_host_acceptance(&s(HOST)).unwrap(),
+            body: different_body,
+        };
+        let mut different_person_activation = activation.clone();
+        different_person_activation.host_identity_anchor = different_hia;
+        different_person_activation.host_bootstrap_acceptance = different_acceptance;
+        different_person_activation.initial_registration = different_initial;
+        different_person_activation.provider_signature.clear();
+        let different_person_activation = different_person_activation.sign(&s(PROVIDER)).unwrap();
+        different_person_activation.validate().unwrap();
+        assert!(matches!(
+            evidence.verify_proof_envelope(
+                &trusted_chain(),
+                &different_person_activation,
+                &expected_digest
+            ),
+            Err(ServiceV2Error::InvalidField {
+                field: "person_id",
+                ..
+            })
+        ));
+
+        // A structurally migration-shaped bundle is never accepted as an enrollment fallback.
+        let original_bundle: HostCurrentnessBundle = bundle_proof.decode_payload().unwrap();
+        let mut migration_bundle = original_bundle.clone();
+        migration_bundle.host_claim.reservation_kind = ReservationKind::Migration;
+        migration_bundle.host_claim.provider_id = None;
+        migration_bundle.host_claim.provider_authorization_digest = None;
+        migration_bundle.host_identity_anchor.reservation_kind = ReservationKind::Migration;
+        migration_bundle
+            .host_identity_anchor
+            .host_bootstrap_binding
+            .reservation_kind = ReservationKind::Migration;
+        migration_bundle.host_bootstrap_acceptance.reservation_kind = ReservationKind::Migration;
+        migration_bundle
+            .host_bootstrap_acceptance
+            .host_bootstrap_binding_hash = migration_bundle
+            .host_identity_anchor
+            .host_bootstrap_binding
+            .host_bootstrap_binding_hash()
+            .unwrap();
+        migration_bundle
+            .host_identity_anchor
+            .host_bootstrap_acceptance_hash = migration_bundle
+            .host_bootstrap_acceptance
+            .host_bootstrap_acceptance_hash()
+            .unwrap();
+        migration_bundle.validate_lifecycle().unwrap();
+        assert!(matches!(
+            validate_activation_evidence_binding(&migration_bundle, &activation, &expected_digest),
+            Err(ServiceV2Error::InvalidField {
+                field: "reservation_kind",
+                ..
+            })
+        ));
+
+        // The enrollment fallback still requires epoch exactly 1, unlike general v2 objects.
+        let mut epoch_two_bundle = original_bundle;
+        let previous_digest = epoch_two_bundle.person_control_state.state_digest.clone();
+        epoch_two_bundle.person_control_state.epoch = 2;
+        epoch_two_bundle.person_control_state.previous_state_digest = Some(previous_digest);
+        epoch_two_bundle.person_control_state.state_digest = epoch_two_bundle
+            .person_control_state
+            .compute_state_digest()
+            .unwrap();
+        epoch_two_bundle.validate_lifecycle().unwrap();
+        assert!(matches!(
+            validate_activation_evidence_binding(&epoch_two_bundle, &activation, &expected_digest),
+            Err(ServiceV2Error::InvalidField {
+                field: "person_control_state.epoch",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn migrated_pcs_epoch_two_is_valid_for_acceptance_and_service_confirmation() {
+        let provider = provider_credential_fixture_with_epoch(2);
+        assert_eq!(provider.pcs_epoch, 2);
+        let acceptance = provider_acceptance(&provider);
+        acceptance.validate().unwrap();
+        acceptance
+            .validate_against_credential(&provider.credential, &provider.receipt)
+            .unwrap();
+        acceptance.validate_at(1000).unwrap();
+
+        let fixture = person_confirmation_with_epoch(2);
+        fixture.response.validate().unwrap();
+        fixture
+            .response
+            .validate_against_request(&fixture.request)
+            .unwrap();
+        fixture
+            .response
+            .validate_first_processing_at(&fixture.request, 1011)
+            .unwrap();
+        assert_eq!(fixture.statement.pcs_epoch, 2);
+        assert_eq!(fixture.consent.pcs_epoch, 2);
+        assert_eq!(fixture.response.pcs_epoch, 2);
+        assert_eq!(fixture.relationship_vc.claims().pcs_epoch, 2);
+        assert_eq!(fixture.result.receipt.pcs_epoch, 2);
+        fixture.result.validate().unwrap();
+        fixture
+            .result
+            .validate_against_request(&fixture.request)
+            .unwrap();
+        fixture
+            .relationship_vc
+            .claims()
+            .validate_against_response(&fixture.response)
+            .unwrap();
+        fixture
+            .result
+            .verify_service_signatures(&public(SERVICE))
+            .unwrap();
     }
 
     #[test]
@@ -6862,6 +7663,28 @@ mod tests {
         assert!(
             wrong_issuance
                 .validate_against_credential(&fixture.credential, &fixture.receipt)
+                .is_err()
+        );
+        let mut wrong_provider_service = acceptance.clone();
+        wrong_provider_service.provider_service_id = "did:web:other.example".to_string();
+        assert!(
+            wrong_provider_service
+                .validate_against_credential(&fixture.credential, &fixture.receipt)
+                .is_err()
+        );
+        let mut wrong_verification_method = acceptance.clone();
+        wrong_verification_method.verification_method = format!("{PROVIDER_SERVICE_ID}#other");
+        assert!(
+            wrong_verification_method
+                .validate_against_credential(&fixture.credential, &fixture.receipt)
+                .is_err()
+        );
+        let mut proof_less_vc = fixture.credential.credential().clone();
+        proof_less_vc.proof = None;
+        let proof_less = PersonIdentityCredential::try_from_credential(proof_less_vc).unwrap();
+        assert!(
+            acceptance
+                .validate_against_credential(&proof_less, &fixture.receipt)
                 .is_err()
         );
 
@@ -7017,6 +7840,26 @@ mod tests {
         v2.host_identity_anchor.profile = "host.identity-anchor/v2".into();
         assert!(v2.validate().is_err());
 
+        // A validly signed acceptance whose accepted_at precedes the binding issued_at is
+        // rejected by the reused ProviderHostActivation host verifier (01 §4.2).
+        let mut early_acceptance = fixture.acceptance.clone();
+        early_acceptance.accepted_at = fixture.binding.issued_at - 1;
+        early_acceptance.signature.clear();
+        let early_acceptance = early_acceptance.sign(&s(HOST)).unwrap();
+        let mut early_hia = fixture.hia.clone();
+        early_hia.host_bootstrap_acceptance_hash =
+            early_acceptance.host_bootstrap_acceptance_hash().unwrap();
+        early_hia.signature.clear();
+        let early_hia = early_hia.sign(&s(HOST)).unwrap();
+        let early_request = EnrollmentActivationRequest {
+            reservation_id: fixture.binding.reservation_id.clone(),
+            host_identity_anchor: early_hia,
+            host_bootstrap_acceptance: early_acceptance,
+            initial_registration: fixture.initial_registration.clone(),
+        };
+        assert!(early_request.validate().is_err());
+        assert!(early_request.verify_host_signatures().is_err());
+
         // Missing/wrong Host signatures are rejected without a Provider signature.
         let mut wrong_hia = request.clone();
         wrong_hia.host_identity_anchor.signature = "00".repeat(64);
@@ -7050,6 +7893,10 @@ mod tests {
     #[test]
     fn enrollment_activation_receipt_and_fallback_evidence_are_verified() {
         let fixture = enrollment_fixture();
+        let expected_digest = fixture
+            .authorization
+            .provider_authorization_digest()
+            .unwrap();
         let activation = signed_provider_activation(&fixture);
         let receipt = activation_receipt(&fixture, 300, 400);
         let response = EnrollmentActivationResponse {
@@ -7071,6 +7918,21 @@ mod tests {
             .unwrap();
         assert_eq!(payload.host_identity_anchor, fixture.hia);
         assert_eq!(payload.host_claim.person_id, PERSON_ID);
+        let stored_payload = response
+            .verify_activation_receipt_stored_replay(&trusted_chain(), &nonce(0x61))
+            .unwrap();
+        assert_eq!(stored_payload, payload);
+        response
+            .verify_activation_receipt_fresh(&trusted_chain(), &nonce(0x61), 300)
+            .unwrap();
+        response
+            .verify_activation_receipt_fresh(&trusted_chain(), &nonce(0x61), 600)
+            .unwrap();
+        assert!(
+            response
+                .verify_activation_receipt_fresh(&trusted_chain(), &nonce(0x61), 601)
+                .is_err()
+        );
         assert!(
             response
                 .verify_activation_receipt(&trusted_chain(), &nonce(0x62))
@@ -7110,11 +7972,15 @@ mod tests {
         };
         fallback.validate().unwrap();
         let bundle = fallback
-            .verify_activation_evidence(&trusted_chain())
+            .verify_activation_evidence(&trusted_chain(), &expected_digest)
             .unwrap();
         assert_eq!(bundle.state_version, 300);
         assert_eq!(bundle.host_claim.host_id, d(HOST));
-        assert!(fallback.verify_activation_evidence(&[d(OTHER)]).is_err());
+        assert!(
+            fallback
+                .verify_activation_evidence(&[d(OTHER)], &expected_digest)
+                .is_err()
+        );
 
         // Revoked/expired HIA bundles are lifecycle-only chain-active evidence; a retired HIA
         // with an Active HostClaim remains invalid.
@@ -7142,7 +8008,7 @@ mod tests {
         terminal.validate().unwrap();
         assert_eq!(
             terminal
-                .verify_activation_evidence(&trusted_chain())
+                .verify_activation_evidence(&trusted_chain(), &expected_digest)
                 .unwrap()
                 .host_lifecycle
                 .hia_state,
@@ -7263,20 +8129,23 @@ mod tests {
         .unwrap()
     }
 
-    fn address_host_binding(host_binding: &HostKeyBinding) -> PrincipalHostBinding {
+    fn address_host_binding(
+        owner_host_binding: &HostKeyBinding,
+        gateway_host_binding: &HostKeyBinding,
+    ) -> PrincipalHostBinding {
         let claims = HostBindingClaims {
             issuer: d(GATEWAY),
             subject_kind: "address".to_string(),
             subject_id: ADDRESS.to_string(),
-            host_id: d(HOST),
+            host_id: owner_host_binding.host_id.clone(),
             role: None,
             scope: None,
             workspace: None,
             valid_from: 1000,
             valid_until: Some(2000),
             binding_state: HostBindingState::Active,
-            initial_host_key_binding_hash: host_binding.binding_hash(),
-            issuer_host: HostRef::from_binding(host_binding),
+            initial_host_key_binding_hash: owner_host_binding.binding_hash(),
+            issuer_host: HostRef::from_binding(gateway_host_binding),
         };
         let input = claims.signing_input().unwrap();
         let authority_signature = ed25519::sign_with_seed(&s(GATEWAY), &input);
@@ -7286,15 +8155,16 @@ mod tests {
                 &d(GATEWAY),
                 &hex::encode(authority_signature),
             ),
-            issuer_host_proof: host_execution_proof(
-                host_binding,
+            issuer_host_proof: host_execution_proof_signed(
+                gateway_host_binding,
+                &s(GATEWAY_HOST),
                 HOST_BINDING_ISSUE_PURPOSE,
                 &input,
                 1000,
                 nonce(0xa2),
             ),
             host_acceptance: host_execution_proof(
-                host_binding,
+                owner_host_binding,
                 HOST_BINDING_ACCEPT_PURPOSE,
                 &input,
                 1000,
@@ -7304,13 +8174,19 @@ mod tests {
         }
     }
 
-    fn email_binding_vc(host_binding: &HostKeyBinding) -> VerifiableCredential {
+    fn email_binding_vc_with(
+        gateway_host_binding: &HostKeyBinding,
+        issuer: &str,
+        email: &str,
+        subject_host: &str,
+        anchor_id: &str,
+    ) -> VerifiableCredential {
         let subject = json!({
             "id": d(OTHER),
-            "email": ADDRESS,
+            "email": email,
             "profile": EMAIL_BINDING_VC_PROFILE,
-            "issuer_host": HostRef::from_binding(host_binding),
-            "subject_host": d(HOST),
+            "issuer_host": HostRef::from_binding(gateway_host_binding),
+            "subject_host": subject_host,
         });
         let mut vc = VerifiableCredential {
             context: vec!["https://www.w3.org/ns/credentials/v2".to_string()],
@@ -7319,13 +8195,13 @@ mod tests {
                 "VerifiableCredential".to_string(),
                 "EmailBindingVC".to_string(),
             ],
-            issuer: GATEWAY_ID.to_string(),
+            issuer: issuer.to_string(),
             issuance_date: "2027-01-02T00:00:00Z".to_string(),
             expiration_date: Some("2030-01-01T00:00:00Z".to_string()),
             credential_subject: subject,
             credential_status: None,
             proof: None,
-            anchor_id: Some(EMAIL_ANCHOR_ID.to_string()),
+            anchor_id: Some(anchor_id.to_string()),
             host_proof: None,
         };
         sign_vc(
@@ -7335,8 +8211,9 @@ mod tests {
             1000,
         );
         let host_signing_input = crate::vc::vc_signing_input(&vc).unwrap();
-        vc.host_proof = Some(host_execution_proof(
-            host_binding,
+        vc.host_proof = Some(host_execution_proof_signed(
+            gateway_host_binding,
+            &s(GATEWAY_HOST),
             EMAIL_BINDING_VC_ISSUE_PURPOSE,
             &host_signing_input,
             1000,
@@ -7346,9 +8223,24 @@ mod tests {
         vc
     }
 
-    fn address_objects(host_binding: &HostKeyBinding, address_nonce: String) -> AddressObjects {
-        let address_host_binding = address_host_binding(host_binding);
-        let email_binding_vc = email_binding_vc(host_binding);
+    fn email_binding_vc(gateway_host_binding: &HostKeyBinding) -> VerifiableCredential {
+        email_binding_vc_with(
+            gateway_host_binding,
+            GATEWAY_ID,
+            ADDRESS,
+            &d(HOST),
+            EMAIL_ANCHOR_ID,
+        )
+    }
+
+    fn address_objects_with_email(
+        owner_host_binding: &HostKeyBinding,
+        gateway_host_binding: &HostKeyBinding,
+        address_nonce: String,
+        email_binding_vc: VerifiableCredential,
+        email_binding_anchor_id: &str,
+    ) -> AddressObjects {
+        let address_host_binding = address_host_binding(owner_host_binding, gateway_host_binding);
         let claims = address_host_binding.claims.clone();
         let evidence = GatewayAddressEvidence {
             profile: GATEWAY_ADDRESS_EVIDENCE_PROFILE.to_string(),
@@ -7356,16 +8248,16 @@ mod tests {
             signer: d(GATEWAY),
             address_kind: GatewayAddressKind::External,
             address: ADDRESS.to_string(),
-            owner_host_id: d(HOST),
+            owner_host_id: owner_host_binding.host_id.clone(),
             address_host_binding_hash: claims.binding_hash().unwrap(),
             address_host_binding_claims: claims,
-            email_binding_anchor_id: EMAIL_ANCHOR_ID.to_string(),
+            email_binding_anchor_id: email_binding_anchor_id.to_string(),
             email_binding_vc_hash: prefixed_vc_hash(&email_binding_vc).unwrap(),
             email_binding_state: GatewayEmailBindingState::Active,
             email_binding_valid_until: 2000,
             host_lifecycle: GatewayHostLifecycleObservation {
-                host_id: d(HOST),
-                host_key_binding_hash: host_binding.binding_hash(),
+                host_id: owner_host_binding.host_id.clone(),
+                host_key_binding_hash: owner_host_binding.binding_hash(),
                 hia_id: HIA_ID.to_string(),
                 host_claim_state: HostClaimState::Active,
                 hia_state: HiaState::Active,
@@ -7386,12 +8278,26 @@ mod tests {
         }
     }
 
+    fn address_objects(host_binding: &HostKeyBinding, address_nonce: String) -> AddressObjects {
+        let gateway_host_binding = host_binding_for(GATEWAY_HOST, 100, None);
+        let email_binding_vc = email_binding_vc(&gateway_host_binding);
+        address_objects_with_email(
+            host_binding,
+            &gateway_host_binding,
+            address_nonce,
+            email_binding_vc,
+            EMAIL_ANCHOR_ID,
+        )
+    }
+
     fn confirmation_fixture(
         request: ServiceConfirmationRequest,
         provider: ProviderCredentialFixture,
         host_binding: HostKeyBinding,
         phb: PersonHostBinding,
         address_objects: Option<AddressObjects>,
+        pcs_epoch: u64,
+        check_valid: bool,
     ) -> ConfirmationFixture {
         let address = address_objects
             .as_ref()
@@ -7454,7 +8360,7 @@ mod tests {
             host_ref: host_ref.clone(),
             hia_id: HIA_ID.to_string(),
             person_authority: d(PERSON_A),
-            pcs_epoch: 1,
+            pcs_epoch,
             pcs_state_digest: pcs_state_digest.clone(),
             provider_id: PROVIDER_ID.to_string(),
             provider_credential_profile: provider_credential_profile.clone(),
@@ -7489,7 +8395,7 @@ mod tests {
             host_ref: host_ref.clone(),
             hia_id: HIA_ID.to_string(),
             person_authority: d(PERSON_A),
-            pcs_epoch: 1,
+            pcs_epoch,
             pcs_state_digest: pcs_state_digest.clone(),
             provider_id: PROVIDER_ID.to_string(),
             provider_credential_profile: provider_credential_profile.clone(),
@@ -7529,7 +8435,7 @@ mod tests {
             host_ref: host_ref.clone(),
             hia_id: HIA_ID.to_string(),
             person_authority: d(PERSON_A),
-            pcs_epoch: 1,
+            pcs_epoch,
             pcs_state_digest: pcs_state_digest.clone(),
             provider_id: PROVIDER_ID.to_string(),
             provider_credential_profile: provider_credential_profile.clone(),
@@ -7563,7 +8469,9 @@ mod tests {
             gateway_address_evidence_hash: gateway_address_evidence_hash.clone(),
             gateway_service_id: gateway_service_id.clone(),
         };
-        response.validate().unwrap();
+        if check_valid {
+            response.validate().unwrap();
+        }
 
         let claims = PersonServiceRelationshipV2Claims {
             profile: PERSON_SERVICE_RELATIONSHIP_V2_PROFILE.to_string(),
@@ -7586,7 +8494,7 @@ mod tests {
             host_id: d(HOST),
             host_key_binding_hash: host_binding.binding_hash(),
             hia_id: HIA_ID.to_string(),
-            pcs_epoch: 1,
+            pcs_epoch,
             pcs_state_digest: pcs_state_digest.clone(),
             person_consent_hash: consent.consent_hash().unwrap(),
             person_consent: consent.clone(),
@@ -7632,7 +8540,7 @@ mod tests {
             host_key_binding_hash: host_binding.binding_hash(),
             hia_id: HIA_ID.to_string(),
             person_authority: d(PERSON_A),
-            pcs_epoch: 1,
+            pcs_epoch,
             pcs_state_digest: pcs_state_digest.clone(),
             provider_id: PROVIDER_ID.to_string(),
             provider_credential_profile: provider_credential_profile.clone(),
@@ -7666,7 +8574,9 @@ mod tests {
             receipt,
             relationship_vc: relationship_vc.clone(),
         };
-        result.validate().unwrap();
+        if check_valid {
+            result.validate().unwrap();
+        }
         ConfirmationFixture {
             request,
             host_binding,
@@ -7680,11 +8590,15 @@ mod tests {
     }
 
     fn person_confirmation() -> ConfirmationFixture {
-        let provider = provider_credential_fixture();
+        person_confirmation_with_epoch(1)
+    }
+
+    fn person_confirmation_with_epoch(pcs_epoch: u64) -> ConfirmationFixture {
+        let provider = provider_credential_fixture_with_epoch(pcs_epoch);
         let host_binding = provider.host_binding.clone();
         let request = person_request(&host_binding);
         let phb = person_host_binding(&host_binding, 900);
-        confirmation_fixture(request, provider, host_binding, phb, None)
+        confirmation_fixture(request, provider, host_binding, phb, None, pcs_epoch, true)
     }
 
     fn address_confirmation() -> ConfirmationFixture {
@@ -7694,7 +8608,35 @@ mod tests {
         let request = address_request(&host_binding, address_nonce.clone());
         let phb = person_host_binding(&host_binding, 900);
         let objects = address_objects(&host_binding, address_nonce);
-        confirmation_fixture(request, provider, host_binding, phb, Some(objects))
+        confirmation_fixture(request, provider, host_binding, phb, Some(objects), 1, true)
+    }
+
+    fn address_confirmation_with_email(
+        email_binding_vc: VerifiableCredential,
+        evidence_anchor_id: &str,
+    ) -> ConfirmationFixture {
+        let provider = provider_credential_fixture();
+        let host_binding = provider.host_binding.clone();
+        let gateway_host_binding = host_binding_for(GATEWAY_HOST, 100, None);
+        let address_nonce = nonce(0x75);
+        let request = address_request(&host_binding, address_nonce.clone());
+        let phb = person_host_binding(&host_binding, 900);
+        let objects = address_objects_with_email(
+            &host_binding,
+            &gateway_host_binding,
+            address_nonce,
+            email_binding_vc,
+            evidence_anchor_id,
+        );
+        confirmation_fixture(
+            request,
+            provider,
+            host_binding,
+            phb,
+            Some(objects),
+            1,
+            false,
+        )
     }
 
     #[test]
@@ -7924,6 +8866,20 @@ mod tests {
         assert!(response_nonce.validate().is_err());
 
         // Confirmation/hash/credential/PHB bindings are all covered.
+        let mut wrong_statement_hash = fixture.consent.clone();
+        wrong_statement_hash.host_confirmation_hash = digest(0x23);
+        wrong_statement_hash.signature = sign_object(
+            SERVICE_CONFIRMATION_PERSON_CONSENT_SIGNING_DOMAIN,
+            &without_signature(&wrong_statement_hash, "signature").unwrap(),
+            &s(PERSON_A),
+        )
+        .unwrap();
+        assert!(
+            wrong_statement_hash
+                .validate_against_host_statement(&fixture.statement)
+                .is_err()
+        );
+
         let mut wrong_hash = response.clone();
         wrong_hash.confirmation_hash = digest(0x12);
         assert!(wrong_hash.validate().is_err());
@@ -7945,8 +8901,11 @@ mod tests {
 
         // Person-scope responses must not carry address-scope objects.
         let mut person_with_address_object = response.clone();
-        person_with_address_object.address_host_binding =
-            Some(address_host_binding(&fixture.host_binding));
+        let gateway_host_binding = host_binding_for(GATEWAY_HOST, 100, None);
+        person_with_address_object.address_host_binding = Some(address_host_binding(
+            &fixture.host_binding,
+            &gateway_host_binding,
+        ));
         assert!(person_with_address_object.validate().is_err());
 
         // Unknown fields, removed Person consent and explicit null optionals are rejected.
@@ -8057,6 +9016,14 @@ mod tests {
         let mut wrong_receipt = fixture.result.receipt.clone();
         wrong_receipt.signature = wrong_domain;
         assert!(wrong_receipt.verify_signature(&public(SERVICE)).is_err());
+
+        let mut wrong_request_method = fixture.result.receipt.clone();
+        wrong_request_method.verification_method = format!("{SERVICE_ID}#other");
+        assert!(
+            wrong_request_method
+                .validate_against_request(&fixture.request)
+                .is_err()
+        );
 
         let mut wrong_ref = fixture.result.clone();
         wrong_ref.receipt.relationship_anchor_id = "anchor:other".into();
@@ -8278,6 +9245,14 @@ mod tests {
             })
             .unwrap()
         );
+        let wrong_recovery_id_input = ServiceRelationshipRecoveryIdInput {
+            service_id: SERVICE_ID.to_string(),
+            person_id: PERSON_ID.to_string(),
+            previous_relationship_issuer: "did:web:other.example".to_string(),
+            previous_relationship_vc_hash: fixture.relationship_vc.vc_hash_prefixed().unwrap(),
+            previous_relationship_anchor_id: RELATIONSHIP_ANCHOR_ID.to_string(),
+        };
+        assert!(service_relationship_recovery_id(&wrong_recovery_id_input).is_err());
 
         // The previous relationship must be a relationship of this Service.
         let mut body = request.body();
@@ -8502,6 +9477,19 @@ mod tests {
             ..provider.receipt.clone()
         });
         assert!(wrong_receipt.validate().is_err());
+        let valid_renewal_receipt = IssuanceReceipt {
+            issuance_reason: IssuanceReason::Renewal,
+            predecessor: Some(PredecessorCredentialRef {
+                vc_hash: "aa".repeat(32),
+                anchor_id: "anchor:older-credential".to_string(),
+                issuer: PROVIDER_SERVICE_ID.to_string(),
+            }),
+            authorization_digest: Some(digest(0x73)),
+            ..provider.receipt.clone()
+        };
+        let mut renewal_delivery = delivered.clone();
+        renewal_delivery.issuance_receipt = Some(valid_renewal_receipt);
+        assert!(renewal_delivery.validate().is_err());
 
         let reissue_pending = ProviderCredentialReissueResponse {
             credential_issuance_id: provider.issuance_id.clone(),
@@ -8540,6 +9528,148 @@ mod tests {
         value["credential"] = Value::Null;
         assert!(serde_json::from_value::<ProviderCredentialReissueResponse>(value).is_err());
     }
+    #[test]
+    fn gateway_evidence_rejects_gateway_owner_and_gateway_host_key_conflicts() {
+        let fixture = address_confirmation();
+        let response = &fixture.response;
+        let base = response.gateway_address_evidence.clone().unwrap();
+        let owner_host_binding = &fixture.host_binding;
+
+        // signer == owner_host_id
+        let mut claims = base.address_host_binding_claims.clone();
+        claims.issuer = d(HOST);
+        let binding_hash = claims.binding_hash().unwrap();
+        let mut evidence = base.clone();
+        evidence.signer = d(HOST);
+        evidence.address_host_binding_claims = claims;
+        evidence.address_host_binding_hash = binding_hash;
+        evidence.signature = String::new();
+        evidence.signature = sign_object(
+            GATEWAY_ADDRESS_EVIDENCE_SIGNING_DOMAIN,
+            &without_signature(&evidence, "signature").unwrap(),
+            &s(HOST),
+        )
+        .unwrap();
+        assert!(matches!(
+            evidence.validate(),
+            Err(ServiceV2Error::InvalidField {
+                field: "signer",
+                ..
+            })
+        ));
+
+        // signer == gateway issuer Host
+        let mut claims = base.address_host_binding_claims.clone();
+        claims.issuer = d(GATEWAY_HOST);
+        let binding_hash = claims.binding_hash().unwrap();
+        let mut evidence = base.clone();
+        evidence.signer = d(GATEWAY_HOST);
+        evidence.address_host_binding_claims = claims;
+        evidence.address_host_binding_hash = binding_hash;
+        evidence.signature = String::new();
+        evidence.signature = sign_object(
+            GATEWAY_ADDRESS_EVIDENCE_SIGNING_DOMAIN,
+            &without_signature(&evidence, "signature").unwrap(),
+            &s(GATEWAY_HOST),
+        )
+        .unwrap();
+        assert!(matches!(
+            evidence.validate(),
+            Err(ServiceV2Error::InvalidField {
+                field: "signer",
+                ..
+            })
+        ));
+
+        // owner Host == gateway issuer Host
+        let mut claims = base.address_host_binding_claims.clone();
+        claims.issuer_host = HostRef::from_binding(owner_host_binding);
+        let binding_hash = claims.binding_hash().unwrap();
+        let mut evidence = base.clone();
+        evidence.address_host_binding_claims = claims;
+        evidence.address_host_binding_hash = binding_hash;
+        evidence.signature = String::new();
+        evidence.signature = sign_object(
+            GATEWAY_ADDRESS_EVIDENCE_SIGNING_DOMAIN,
+            &without_signature(&evidence, "signature").unwrap(),
+            &s(GATEWAY),
+        )
+        .unwrap();
+        assert!(matches!(
+            evidence.validate(),
+            Err(ServiceV2Error::InvalidField {
+                field: "owner_host_id",
+                ..
+            })
+        ));
+
+        // The conformant fixture uses distinct Gateway issuer, Gateway Host and owner Host keys.
+        assert_ne!(base.signer, base.owner_host_id);
+        assert_ne!(
+            base.signer,
+            base.address_host_binding_claims.issuer_host.host_id
+        );
+        assert_ne!(
+            base.owner_host_id,
+            base.address_host_binding_claims.issuer_host.host_id
+        );
+        base.validate().unwrap();
+    }
+
+    #[test]
+    fn address_scope_binds_email_binding_vc_internal_fields() {
+        let gateway_host_binding = host_binding_for(GATEWAY_HOST, 100, None);
+        let cases = [
+            (
+                email_binding_vc_with(
+                    &gateway_host_binding,
+                    "did:web:other.example",
+                    ADDRESS,
+                    &d(HOST),
+                    EMAIL_ANCHOR_ID,
+                ),
+                "email_binding_vc.issuer",
+            ),
+            (
+                email_binding_vc_with(
+                    &gateway_host_binding,
+                    GATEWAY_ID,
+                    "bob@example.com",
+                    &d(HOST),
+                    EMAIL_ANCHOR_ID,
+                ),
+                "email_binding_vc.credentialSubject.email",
+            ),
+            (
+                email_binding_vc_with(
+                    &gateway_host_binding,
+                    GATEWAY_ID,
+                    ADDRESS,
+                    &d(OTHER),
+                    EMAIL_ANCHOR_ID,
+                ),
+                "email_binding_vc.credentialSubject.subject_host",
+            ),
+            (
+                email_binding_vc_with(
+                    &gateway_host_binding,
+                    GATEWAY_ID,
+                    ADDRESS,
+                    &d(HOST),
+                    "anchor:other",
+                ),
+                "email_binding_vc.anchor_id",
+            ),
+        ];
+        for (email_binding_vc, expected_field) in cases {
+            let fixture = address_confirmation_with_email(email_binding_vc, EMAIL_ANCHOR_ID);
+            assert!(matches!(
+                fixture.response.validate(),
+                Err(ServiceV2Error::InvalidField { field, .. }) if field == expected_field
+            ));
+        }
+    }
+
     #[test]
     fn provider_ops_error_envelope_is_closed_and_detail_is_bounded() {
         let envelope = ProviderOpsErrorEnvelope {
