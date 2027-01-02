@@ -1396,7 +1396,13 @@ pub fn validate_activation_evidence_binding(
     Ok(())
 }
 
-/// Credential delivery status reported by activation and reissue responses.
+/// Credential delivery status reported by enrollment activation responses.
+///
+/// A terminal failed Provider credential issuance job that has no deliverable final credential is
+/// reported as [`CredentialStatus::Failed`] on the successful chain-active activation response.
+/// Reissue success bodies use [`ProviderCredentialReissueStatus`], which has no `failed` value; an
+/// existing terminal failed reissue job returns the standard `409 provider_credential_failed`
+/// error envelope represented by [`ProviderOpsErrorEnvelope`] instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CredentialStatus {
@@ -1410,6 +1416,15 @@ pub enum CredentialStatus {
     Superseded,
     /// Credential is historical and is not current.
     Historical,
+    /// Existing issuance job is terminal and produced no deliverable final credential.
+    ///
+    /// On a chain-active activation response this status is accompanied by
+    /// `credential_issuance_id` but no `credential` or `issuance_receipt`; it carries no
+    /// acceptance, credential currentness, readiness or Profile-Active claim. The job is never
+    /// an issued credential or predecessor, must not be revived or signed later, and must not be
+    /// replaced by an automatic second issuance. Reissue maps this terminal job to the standard
+    /// `409 provider_credential_failed` error envelope rather than a `200`/`202` success body.
+    Failed,
 }
 
 /// Closed success body of the Provider-ops enrollment activation route (`03` §3.5).
@@ -1577,6 +1592,20 @@ impl EnrollmentActivationResponse {
                             return Err(invalid(
                                 "credential",
                                 "is required for credential_ready or accepted status",
+                            ));
+                        }
+                    }
+                    CredentialStatus::Failed => {
+                        if !chain_active {
+                            return Err(invalid(
+                                "credential_status",
+                                "failed is only valid on a chain_active activation response",
+                            ));
+                        }
+                        if self.credential.is_some() || self.issuance_receipt.is_some() {
+                            return Err(invalid(
+                                "credential",
+                                "credential and issuance_receipt must be absent while credential_status is failed",
                             ));
                         }
                     }
@@ -2493,6 +2522,10 @@ impl ProviderCredentialReissueRequest {
 }
 
 /// Credential delivery status of a Provider credential reissue success body.
+///
+/// This success enum is closed to `pending`, `credential_ready` and `accepted`. A terminal failed
+/// reissue job never returns a `200`/`202` success body and is never represented here; the route
+/// returns exactly `409 provider_credential_failed` using [`ProviderOpsErrorEnvelope`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderCredentialReissueStatus {
@@ -2505,6 +2538,10 @@ pub enum ProviderCredentialReissueStatus {
 }
 
 /// Closed success body of the Provider-ops credential-reissue route (`03` §4.5).
+///
+/// Terminally failed jobs are not a success-body status: they return the standard
+/// `409 provider_credential_failed` error envelope with no credential, receipt, readiness or
+/// currentness fields and no `200`/`202` path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderCredentialReissueResponse {
@@ -6129,7 +6166,9 @@ impl ServiceRelationshipRecoverySuccessorReport {
 /// Generic Provider-ops error envelope (`03` §12.2).
 ///
 /// The anchored-successor conflict uses the closed
-/// [`ServiceRelationshipRecoverySuccessorReport`] instead of this generic shape.
+/// [`ServiceRelationshipRecoverySuccessorReport`] instead of this generic shape. A terminal failed
+/// Provider credential reissue job uses this envelope with
+/// `error = "provider_credential_failed"` and no extra fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderOpsErrorEnvelope {
@@ -7293,6 +7332,10 @@ mod tests {
         revoked_with_delivery.credential = Some(provider.credential.clone());
         revoked_with_delivery.issuance_receipt = Some(provider.receipt.clone());
         assert!(revoked_with_delivery.validate().is_err());
+        let mut revoked_with_failed = terminal_revoked.clone();
+        revoked_with_failed.credential_status = Some(CredentialStatus::Failed);
+        revoked_with_failed.credential_issuance_id = Some(provider.issuance_id.clone());
+        assert!(revoked_with_failed.validate().is_err());
 
         let expired_evidence = terminal_currentness_evidence(&fixture, HiaState::Expired, 0x64);
         let terminal_expired = EnrollmentActivationResponse {
@@ -7334,6 +7377,11 @@ mod tests {
             issuance_receipt: Some(provider.receipt.clone()),
         };
         active_fallback.validate().unwrap();
+        let mut active_fallback_failed = active_fallback.clone();
+        active_fallback_failed.credential_status = Some(CredentialStatus::Failed);
+        active_fallback_failed.credential = None;
+        active_fallback_failed.issuance_receipt = None;
+        active_fallback_failed.validate().unwrap();
         active_fallback
             .verify_activation_evidence(&trusted_chain(), &expected_digest)
             .unwrap();
@@ -9449,6 +9497,43 @@ mod tests {
     }
 
     #[test]
+    fn credential_status_variants_and_reissue_success_status_are_closed() {
+        for (status, wire) in [
+            (CredentialStatus::Pending, "pending"),
+            (CredentialStatus::CredentialReady, "credential_ready"),
+            (CredentialStatus::Accepted, "accepted"),
+            (CredentialStatus::Superseded, "superseded"),
+            (CredentialStatus::Historical, "historical"),
+            (CredentialStatus::Failed, "failed"),
+        ] {
+            assert_eq!(serde_json::to_value(status).unwrap(), json!(wire));
+            assert_eq!(
+                serde_json::from_value::<CredentialStatus>(json!(wire)).unwrap(),
+                status
+            );
+        }
+        assert!(serde_json::from_value::<CredentialStatus>(json!("failed_reissue")).is_err());
+
+        for (status, wire) in [
+            (ProviderCredentialReissueStatus::Pending, "pending"),
+            (
+                ProviderCredentialReissueStatus::CredentialReady,
+                "credential_ready",
+            ),
+            (ProviderCredentialReissueStatus::Accepted, "accepted"),
+        ] {
+            assert_eq!(serde_json::to_value(status).unwrap(), json!(wire));
+            assert_eq!(
+                serde_json::from_value::<ProviderCredentialReissueStatus>(json!(wire)).unwrap(),
+                status
+            );
+        }
+        assert!(
+            serde_json::from_value::<ProviderCredentialReissueStatus>(json!("failed")).is_err()
+        );
+    }
+
+    #[test]
     fn activation_and_reissue_responses_enforce_credential_delivery_rules() {
         let enrollment = enrollment_fixture();
         let activation = signed_provider_activation(&enrollment);
@@ -9468,6 +9553,11 @@ mod tests {
             issuance_receipt: Some(provider.receipt.clone()),
         };
         delivered.validate().unwrap();
+        let accepted = EnrollmentActivationResponse {
+            credential_status: Some(CredentialStatus::Accepted),
+            ..delivered.clone()
+        };
+        accepted.validate().unwrap();
         let pending = EnrollmentActivationResponse {
             credential_status: Some(CredentialStatus::Pending),
             credential_issuance_id: Some(provider.issuance_id.clone()),
@@ -9480,6 +9570,54 @@ mod tests {
         pending_with_credential.credential = Some(provider.credential.clone());
         pending_with_credential.issuance_receipt = Some(provider.receipt.clone());
         assert!(pending_with_credential.validate().is_err());
+        for status in [CredentialStatus::Superseded, CredentialStatus::Historical] {
+            let terminal_without_delivery = EnrollmentActivationResponse {
+                credential_status: Some(status),
+                credential_issuance_id: Some(provider.issuance_id.clone()),
+                credential: None,
+                issuance_receipt: None,
+                ..delivered.clone()
+            };
+            terminal_without_delivery.validate().unwrap();
+        }
+        let failed = EnrollmentActivationResponse {
+            credential_status: Some(CredentialStatus::Failed),
+            credential_issuance_id: Some(provider.issuance_id.clone()),
+            credential: None,
+            issuance_receipt: None,
+            ..delivered.clone()
+        };
+        failed.validate().unwrap();
+        let failed_value = serde_json::to_value(&failed).unwrap();
+        assert_eq!(failed_value["credential_status"], json!("failed"));
+        for forbidden in [
+            "credential",
+            "issuance_receipt",
+            "acceptance",
+            "credential_ready",
+            "currentness",
+            "readiness",
+        ] {
+            assert!(!failed_value.as_object().unwrap().contains_key(forbidden));
+        }
+        let deserialized: EnrollmentActivationResponse =
+            serde_json::from_value(failed_value).unwrap();
+        assert_eq!(
+            deserialized.credential_status,
+            Some(CredentialStatus::Failed)
+        );
+        deserialized.validate().unwrap();
+        let mut failed_with_delivery = failed.clone();
+        failed_with_delivery.credential = Some(provider.credential.clone());
+        failed_with_delivery.issuance_receipt = Some(provider.receipt.clone());
+        assert!(failed_with_delivery.validate().is_err());
+        let mut failed_without_id = failed.clone();
+        failed_without_id.credential_issuance_id = None;
+        assert!(failed_without_id.validate().is_err());
+        let mut failed_not_chain_active = failed.clone();
+        failed_not_chain_active.activation_state = ActivationState::ActivationPending;
+        failed_not_chain_active.activation_receipt = None;
+        assert!(failed_not_chain_active.validate().is_err());
         let mut status_without_id = delivered.clone();
         status_without_id.credential_issuance_id = None;
         assert!(status_without_id.validate().is_err());
@@ -9524,6 +9662,12 @@ mod tests {
             issuance_receipt: None,
         };
         reissue_pending.validate().unwrap();
+        let mut failed_reissue_success = serde_json::to_value(&reissue_pending).unwrap();
+        failed_reissue_success["credential_status"] = json!("failed");
+        assert!(
+            serde_json::from_value::<ProviderCredentialReissueResponse>(failed_reissue_success)
+                .is_err()
+        );
         let reissue_delivered = ProviderCredentialReissueResponse {
             credential_issuance_id: provider.issuance_id.clone(),
             provider_id: PROVIDER_ID.to_string(),
@@ -9697,6 +9841,18 @@ mod tests {
             detail: "request body is not closed".to_string(),
         };
         envelope.validate().unwrap();
+        let provider_credential_failed = ProviderOpsErrorEnvelope {
+            error: "provider_credential_failed".to_string(),
+            detail: "terminal failed issuance".to_string(),
+        };
+        provider_credential_failed.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&provider_credential_failed).unwrap(),
+            json!({
+                "error": "provider_credential_failed",
+                "detail": "terminal failed issuance"
+            })
+        );
         let empty_detail = ProviderOpsErrorEnvelope {
             error: "service_not_allowed".to_string(),
             detail: String::new(),
