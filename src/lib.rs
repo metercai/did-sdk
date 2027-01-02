@@ -26,6 +26,7 @@ pub mod provider;
 pub mod recovery_factor;
 pub mod sd;
 pub mod server_request;
+pub mod service_v2;
 pub mod store;
 pub mod types;
 
