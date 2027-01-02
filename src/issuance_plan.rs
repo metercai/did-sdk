@@ -13,6 +13,14 @@
 //! test 43: a ServiceRole::Issuer rotation/retirement after binding makes the confirmation
 //! superseded rather than permitting a signature under a fresh key.
 //!
+//! Provider credential plans additionally require an actual issuance-v2 policy authorization: an
+//! [`AuthorizedIssuance`] produced by the installed
+//! [`crate::issuance_v2::ProfileReissueDispatcher`] and the active `IssuancePolicyRegistry` at
+//! both prepare and finalize. The plan does not accept a caller-supplied policy id/version; it
+//! records the resolved policy reference and applies the policy validity cap. Fresh, Recovery,
+//! and Renewal origin rules are enforced by the authorized request plus the Provider issuance
+//! kind and predecessor checks.
+//!
 //! Anchor creation, HTTP, ledgers, authority/currentness checks and state transitions remain
 //! Provider-ops/Service responsibilities. The caller must persist:
 //! - the canonical plan JSON ([`ProviderIdentityIssuancePlan::canonical_plan_json`] or
@@ -24,13 +32,14 @@
 //! The caller must commit the first finalized VC exactly once and must not re-sign or replace
 //! any field after `signed` is committed; a later Provider key change requires a new issuance.
 //!
-//! Each plan also embeds a `plan_integrity_digest` over every other plan field. It makes
-//! validation fail closed when non-VC plan metadata (for example the fixed relationship proof
-//! method/key, policy, predecessor or anchor request fields) is modified. This local integrity
-//! check does not replace Provider-ops's durable immutability or currentness/signature checks.
-//! The canonical plan digest is a separate domain-separated BLAKE2b digest of the complete
-//! canonical plan JSON for optional storage/integrity checks. Neither is a new wire profile or
-//! protocol signature domain.
+//! Each plan also embeds an unkeyed `plan_checksum` over every other plan field. It is a
+//! non-security internal checksum that detects accidental corruption of non-VC plan metadata
+//! (for example the fixed relationship proof method/key, policy, predecessor or anchor request
+//! fields). It is not an authentication/security control: an adversary who can rewrite the plan
+//! can recompute it. Provider-ops MUST enforce durable immutability and currentness/signature
+//! checks independently. The canonical plan digest is another unkeyed BLAKE2b hash of the
+//! complete canonical plan JSON for optional storage checks. Neither introduces a new wire
+//! profile or protocol signature/digest domain.
 
 #![allow(missing_docs)]
 
@@ -45,18 +54,22 @@ use crate::AnchorSubject;
 use crate::AnchorType;
 use crate::DidSdkError;
 use crate::host::{HostExecutionProof, HostRef};
-use crate::issuance_policy::{IssuanceReason, requested_valid_until_from_rfc3339};
-use crate::issuance_v2::{
-    IssuanceAnchorRef, IssuanceReceipt, IssuanceV2Error, IssuedCredentialRef,
-    PredecessorCredentialRef,
+use crate::issuance_policy::{
+    IssuancePolicyError, IssuancePolicyRef, IssuancePolicyRegistry, IssuanceReason,
+    effective_valid_until, requested_valid_until_from_rfc3339,
 };
+use crate::issuance_v2::{
+    AuthorizedIssuance, IssuanceAnchorMode, IssuanceAnchorRef, IssuanceOrigin, IssuanceReceipt,
+    IssuanceRequest, IssuanceV2Error, IssuedCredentialRef, PredecessorCredentialRef,
+    ReissueAuthorization,
+};
+use crate::keyvault_core::crypto::blake2::blake2b256;
 use crate::keyvault_core::crypto::{base58, decode_did_key_pubkey, ed25519};
 use crate::keyvault_core::sd::canonical_json;
 use crate::person::{
-    PERSON_IDENTITY_CREDENTIAL_TYPE, PersonIdentityCredential, PersonIdentityCredentialClaims,
-    PersonIdentityCredentialError, validate_text_claim,
+    PERSON_IDENTITY_CREDENTIAL_TYPE, PersonAssurance, PersonId, PersonIdentityCredential,
+    PersonIdentityCredentialClaims, PersonIdentityCredentialError, validate_text_claim,
 };
-use crate::person_control::{PersonControlError, content_digest};
 use crate::profile::PERSON_IDENTITY_CREDENTIAL_PROFILE;
 use crate::service_v2::{
     CredentialIssuanceIdInput, CredentialIssuanceKind, PersonServiceRelationshipV2,
@@ -78,14 +91,6 @@ pub const ISSUED_VC_CONTEXT: &str = "https://www.w3.org/ns/credentials/v2";
 /// Maximum Provider credential validity relative to planned issuance: ten 365-day years,
 /// matching the existing Phase 1 issuance-v2 policy cap.
 pub const PROVIDER_CREDENTIAL_MAX_VALIDITY_SECS: u64 = 10 * 365 * 24 * 60 * 60;
-/// Domain used only for the optional canonical plan digest helper. It is not a wire profile or
-/// credential signature domain.
-pub const ISSUANCE_PLAN_CANONICAL_DIGEST_DOMAIN: &str = "aimail.did-sdk.issuance-plan/v1";
-/// Domain used only for the embedded plan integrity digest. The digest covers every other plan
-/// field (including non-VC metadata), with the integrity field itself blanked. It is not a wire
-/// signature and does not replace database immutability.
-pub const ISSUANCE_PLAN_INTEGRITY_DIGEST_DOMAIN: &str = "aimail.did-sdk.issuance-plan.integrity/v1";
-
 const RELATIONSHIP_V2_TYPES: [&str; 2] = [
     "VerifiableCredential",
     crate::person::PERSON_SERVICE_RELATIONSHIP_VC_TYPE,
@@ -121,9 +126,9 @@ pub enum IssuancePlanError {
     /// Existing issuance-v2 validation failed.
     #[error(transparent)]
     IssuanceV2(#[from] IssuanceV2Error),
-    /// Existing canonical digest handling failed.
+    /// Existing issuer-policy resolution/active-reference validation failed.
     #[error(transparent)]
-    PersonControl(#[from] PersonControlError),
+    IssuancePolicy(#[from] IssuancePolicyError),
     /// Existing did-sdk validation or hashing failed.
     #[error(transparent)]
     DidSdk(#[from] DidSdkError),
@@ -138,6 +143,15 @@ fn invalid(field: &'static str, reason: impl Into<String>) -> IssuancePlanError 
 
 fn serialization(error: impl ToString) -> IssuancePlanError {
     IssuancePlanError::Serialization(error.to_string())
+}
+
+fn unkeyed_plan_hash<T: Serialize>(value: &T) -> Result<String, IssuancePlanError> {
+    let value = serde_json::to_value(value).map_err(serialization)?;
+    let canonical = canonical_json(&value);
+    Ok(format!(
+        "blake2b:{}",
+        hex::encode(blake2b256(canonical.as_bytes()))
+    ))
 }
 
 fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -161,6 +175,44 @@ where
     Ok(Some(value))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanProviderIdentityClaims {
+    person_id: PersonId,
+    person_authority: String,
+    host_id: String,
+    assurance: PersonAssurance,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    display_name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    recovery_authority: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    recovery_transition_digest: Option<String>,
+}
+
+impl From<PlanProviderIdentityClaims> for PersonIdentityCredentialClaims {
+    fn from(claims: PlanProviderIdentityClaims) -> Self {
+        Self {
+            person_id: claims.person_id,
+            person_authority: claims.person_authority,
+            host_id: claims.host_id,
+            assurance: claims.assurance,
+            display_name: claims.display_name,
+            recovery_authority: claims.recovery_authority,
+            recovery_transition_digest: claims.recovery_transition_digest,
+        }
+    }
+}
+
+fn deserialize_provider_identity_plan_claims<'de, D>(
+    deserializer: D,
+) -> Result<PersonIdentityCredentialClaims, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    PlanProviderIdentityClaims::deserialize(deserializer).map(Into::into)
+}
+
 fn validate_text(
     field: &'static str,
     value: &str,
@@ -181,6 +233,42 @@ fn validate_verification_method(field: &'static str, value: &str) -> Result<(), 
         return Err(invalid(field, "must be a DID URL with a fragment"));
     }
     validate_did(field, did)
+}
+
+fn validate_issuer_controlled_method_and_key(
+    issuer: &str,
+    method_field: &'static str,
+    verification_method: &str,
+    key_field: &'static str,
+    signing_key_did: &str,
+) -> Result<(), IssuancePlanError> {
+    validate_verification_method(method_field, verification_method)?;
+    let method_did = verification_method
+        .split_once('#')
+        .map(|(did, _)| did)
+        .ok_or_else(|| invalid(method_field, "must be a DID URL with a fragment"))?;
+    if method_did != issuer {
+        return Err(invalid(
+            method_field,
+            "verification method controller DID must equal the credential issuer",
+        ));
+    }
+    let signing_key = decode_signing_key(key_field, signing_key_did)?;
+    if method_did.starts_with("did:key:") {
+        let method_key = decode_did_key_pubkey(method_did).map_err(|_| {
+            invalid(
+                method_field,
+                "self-certifying verification method must be an Ed25519 did:key",
+            )
+        })?;
+        if method_key != signing_key {
+            return Err(invalid(
+                key_field,
+                "self-certifying did:key method must equal signing_key_did",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn decode_signing_key(field: &'static str, value: &str) -> Result<[u8; 32], IssuancePlanError> {
@@ -467,10 +555,148 @@ fn expected_provider_authorization_digest(
     }
 }
 
+struct ProviderPlanCore {
+    issuance_identity: CredentialIssuanceIdInput,
+    credential_issuance_id: String,
+    planned_vc_id: String,
+    issuance_reason: IssuanceReason,
+    authorization_digest: Option<String>,
+    anchor_idempotency_key: String,
+}
+
+fn provider_plan_core(
+    input: &ProviderIdentityIssuancePlanInput,
+) -> Result<ProviderPlanCore, IssuancePlanError> {
+    if let Some(predecessor) = &input.predecessor {
+        predecessor.validate()?;
+    }
+    let pcs_digest = pcs_identity_digest(&input.pcs_identity)?;
+    let previous_credential_vc_hash = input
+        .predecessor
+        .as_ref()
+        .map(|predecessor| format!("blake2b:{}", predecessor.vc_hash));
+    let issuance_identity = CredentialIssuanceIdInput {
+        provider_id: input.provider_id.clone(),
+        issuance_kind: input.issuance_kind,
+        reservation_id: input.reservation_id.clone(),
+        reserved_hia_id: input.reserved_hia_id.clone(),
+        pcs_identity_digest: pcs_digest,
+        previous_credential_vc_hash,
+        credential_profile: PERSON_IDENTITY_CREDENTIAL_PROFILE.to_string(),
+    };
+    let credential_issuance_id = credential_issuance_id(&issuance_identity)?;
+    let planned_vc_id = provider_credential_vc_id(&credential_issuance_id)?;
+    let issuance_reason = reason_for_kind(input.issuance_kind);
+    let authorization_digest = expected_provider_authorization_digest(
+        &issuance_identity,
+        input.claims.person_id.as_str(),
+        issuance_reason,
+    )?;
+    let anchor_idempotency_key =
+        provider_credential_anchor_idempotency_key(&credential_issuance_id)?;
+    Ok(ProviderPlanCore {
+        issuance_identity,
+        credential_issuance_id,
+        planned_vc_id,
+        issuance_reason,
+        authorization_digest,
+        anchor_idempotency_key,
+    })
+}
+
+fn build_provider_issuance_request(
+    issuer: &str,
+    claims: Value,
+    requested_valid_until: Option<u64>,
+    credential_status: Option<&Value>,
+    issuance_reason: IssuanceReason,
+    predecessor: Option<&PredecessorCredentialRef>,
+    authorization_digest: Option<&str>,
+) -> Result<IssuanceRequest, IssuancePlanError> {
+    let origin = match issuance_reason {
+        IssuanceReason::Fresh => IssuanceOrigin::Fresh,
+        IssuanceReason::Renewal => {
+            let predecessor = predecessor
+                .ok_or_else(|| invalid("predecessor", "is required for Provider renewal"))?;
+            let authorization_digest = authorization_digest.ok_or_else(|| {
+                invalid("authorization_digest", "is required for Provider renewal")
+            })?;
+            IssuanceOrigin::reissue(ReissueAuthorization {
+                reason: IssuanceReason::Renewal,
+                predecessor: predecessor.clone(),
+                authorization_digest: authorization_digest.to_string(),
+            })?
+        }
+        IssuanceReason::Ordinary => {
+            return Err(invalid(
+                "issuance_reason",
+                "Provider plans never use ordinary issuance",
+            ));
+        }
+    };
+    let request = IssuanceRequest {
+        issuer: issuer.to_string(),
+        profile: PERSON_IDENTITY_CREDENTIAL_PROFILE.to_string(),
+        credential_type: PERSON_IDENTITY_CREDENTIAL_TYPE.to_string(),
+        claims,
+        requested_valid_until,
+        origin,
+        anchor_mode: IssuanceAnchorMode::NewAnchor,
+        disclosable: Vec::new(),
+        credential_status: credential_status.map(crate::vc::canonicalize_json_object_keys),
+    };
+    request.validate()?;
+    Ok(request)
+}
+
+fn verify_provider_finalization_authorization(
+    plan: &ProviderIdentityIssuancePlan,
+    authorized: &AuthorizedIssuance,
+) -> Result<(), IssuancePlanError> {
+    let mut expected = plan.issuance_request()?;
+    let authorized_request = authorized.request();
+    expected.requested_valid_until = authorized_request.requested_valid_until;
+    if &expected != authorized_request {
+        return Err(invalid(
+            "authorized_issuance",
+            "request is not the exact policy-authorized Provider issuance for this plan",
+        ));
+    }
+    if authorized.policy_ref().policy_id != plan.policy_id
+        || authorized.policy_ref().version != plan.policy_version
+    {
+        return Err(invalid(
+            "authorized_issuance",
+            "policy id/version differs from the plan's authorized policy",
+        ));
+    }
+    let plan_expiration = requested_valid_until_from_rfc3339(&plan.planned_expiration_date)?;
+    let effective = effective_valid_until(
+        authorized_request.requested_valid_until,
+        authorized.max_valid_until(),
+    )
+    .ok_or_else(|| {
+        invalid(
+            "authorized_issuance",
+            "could not resolve the policy-capped expiration",
+        )
+    })?;
+    if effective != plan_expiration {
+        return Err(invalid(
+            "authorized_issuance",
+            "policy-capped expiration does not equal the planned expiration",
+        ));
+    }
+    Ok(())
+}
+
 /// Inputs for a Provider identity credential pre-anchor plan (`03` §4.1/§4.2).
 ///
 /// The plan constructor derives the deterministic PCS/issuance IDs, planned VC ID, dates,
 /// issuance reason, receipt authorization digest, anchor idempotency key and anchor payload hash.
+/// The resolved policy id/version and validity cap come only from the real
+/// [`AuthorizedIssuance`] required by [`ProviderIdentityIssuancePlan::prepare`]; there is no
+/// caller-supplied policy id/version input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderIdentityIssuancePlanInput {
@@ -496,7 +722,9 @@ pub struct ProviderIdentityIssuancePlanInput {
     pub pcs_identity: ProviderPcsIdentity,
     /// Provider service DID embedded as the VC issuer and owner of the signing key.
     pub issuer: String,
-    /// Exact PersonIdentityCredential claims (including required recovery authority).
+    /// Exact PersonIdentityCredential claims (including required recovery authority). Optional
+    /// claim members must be omitted when absent; explicit JSON null is rejected.
+    #[serde(deserialize_with = "deserialize_provider_identity_plan_claims")]
     pub claims: PersonIdentityCredentialClaims,
     /// Fixed proof creation/planned issuance time in Unix seconds.
     pub proof_created: u64,
@@ -509,10 +737,6 @@ pub struct ProviderIdentityIssuancePlanInput {
         skip_serializing_if = "Option::is_none"
     )]
     pub credential_status: Option<Value>,
-    /// Exact versioned issuance policy id.
-    pub policy_id: String,
-    /// Exact positive issuance policy version.
-    pub policy_version: u64,
     /// Exact predecessor credential for migration/provider-currentness renewal.
     #[serde(
         default,
@@ -522,6 +746,31 @@ pub struct ProviderIdentityIssuancePlanInput {
     pub predecessor: Option<PredecessorCredentialRef>,
     /// Exact create-anchor fingerprint fields, except the computed payload hash and idempotency key.
     pub anchor: IssuedVcAnchorFields,
+}
+
+impl ProviderIdentityIssuancePlanInput {
+    /// Builds the exact issuance-v2 request that must be authorized by a
+    /// [`crate::issuance_v2::ProfileReissueDispatcher`] before [`ProviderIdentityIssuancePlan::prepare`].
+    ///
+    /// Fresh kinds produce `IssuanceOrigin::Fresh`; migration/provider reissues produce a
+    /// `Renewal` reissue with the exact predecessor and authorization digest. The returned
+    /// request requires a new top-level anchor and no selective disclosure.
+    pub fn issuance_request(&self) -> Result<IssuanceRequest, IssuancePlanError> {
+        self.claims.validate()?;
+        validate_optional_credential_status(&self.credential_status)?;
+        let core = provider_plan_core(self)?;
+        let requested_valid_until =
+            Some(requested_valid_until_from_rfc3339(&self.expiration_date)?);
+        build_provider_issuance_request(
+            &self.issuer,
+            provider_credential_subject(&self.claims),
+            requested_valid_until,
+            self.credential_status.as_ref(),
+            core.issuance_reason,
+            self.predecessor.as_ref(),
+            core.authorization_digest.as_deref(),
+        )
+    }
 }
 
 /// Immutable pre-anchor plan for one Provider `PersonIdentityCredential`.
@@ -542,7 +791,9 @@ pub struct ProviderIdentityIssuancePlan {
     pub pcs_identity: ProviderPcsIdentity,
     /// Provider service DID embedded as the VC issuer.
     pub issuer: String,
-    /// Exact typed claims.
+    /// Exact typed claims. Optional claim members must be omitted when absent; explicit JSON null
+    /// is rejected by the plan-facing deserializer.
+    #[serde(deserialize_with = "deserialize_provider_identity_plan_claims")]
     pub claims: PersonIdentityCredentialClaims,
     /// Stable planned VC id.
     pub planned_vc_id: String,
@@ -587,70 +838,79 @@ pub struct ProviderIdentityIssuancePlan {
     pub anchor_idempotency_key: String,
     /// Proof-independent payload hash covered by the anchor (`blake2b:<64 hex>`).
     pub vc_anchor_payload_hash: String,
-    /// Internal integrity digest of every other plan field, including non-VC metadata that the
+    /// Unkeyed internal checksum of every other plan field, including non-VC metadata that the
     /// anchor payload hash cannot cover (proof identity, policy, predecessor and anchor request).
-    pub plan_integrity_digest: String,
+    /// This is a non-security corruption check, not an authentication control.
+    pub plan_checksum: String,
 }
 
 impl ProviderIdentityIssuancePlan {
-    /// Validates inputs and creates the immutable Provider credential pre-anchor plan.
+    /// Validates inputs and an actual issuance-v2 policy authorization, then creates the
+    /// immutable Provider credential pre-anchor plan.
     ///
-    /// No wall-clock value or RNG is consulted. Every derived field comes from the supplied
-    /// stable identity, claims, timestamps and anchor fingerprint.
-    pub fn prepare(input: ProviderIdentityIssuancePlanInput) -> Result<Self, IssuancePlanError> {
-        if let Some(predecessor) = &input.predecessor {
-            predecessor.validate()?;
+    /// `authorized` MUST come from the installed
+    /// [`crate::issuance_v2::ProfileReissueDispatcher`] over `policy_registry`; the plan borrows
+    /// it only to validate the exact request, resolved policy id/version and validity cap, and
+    /// requires that policy reference to still be active and registered. Fresh kinds require a
+    /// Fresh authorization and migration/provider reissues require a Renewal authorization
+    /// carrying the exact predecessor/authorization digest. The effective expiration is
+    /// `min(requested expiration, authorized.max_valid_until)` exactly as existing issuance-v2.
+    /// No wall-clock value or RNG is consulted here.
+    pub fn prepare(
+        input: ProviderIdentityIssuancePlanInput,
+        authorized: &AuthorizedIssuance,
+        policy_registry: &IssuancePolicyRegistry,
+    ) -> Result<Self, IssuancePlanError> {
+        let expected_request = input.issuance_request()?;
+        if authorized.request() != &expected_request {
+            return Err(invalid(
+                "authorized_issuance",
+                "request is not the exact policy-authorized Provider issuance request",
+            ));
         }
-        let pcs_digest = pcs_identity_digest(&input.pcs_identity)?;
-        let previous_credential_vc_hash = input
-            .predecessor
-            .as_ref()
-            .map(|predecessor| format!("blake2b:{}", predecessor.vc_hash));
-        let issuance_identity = CredentialIssuanceIdInput {
-            provider_id: input.provider_id.clone(),
-            issuance_kind: input.issuance_kind,
-            reservation_id: input.reservation_id.clone(),
-            reserved_hia_id: input.reserved_hia_id.clone(),
-            pcs_identity_digest: pcs_digest,
-            previous_credential_vc_hash,
-            credential_profile: PERSON_IDENTITY_CREDENTIAL_PROFILE.to_string(),
-        };
-        let credential_issuance_id = credential_issuance_id(&issuance_identity)?;
-        let planned_vc_id = provider_credential_vc_id(&credential_issuance_id)?;
-        let issuance_reason = reason_for_kind(input.issuance_kind);
-        let authorization_digest = expected_provider_authorization_digest(
-            &issuance_identity,
-            input.claims.person_id.as_str(),
-            issuance_reason,
-        )?;
-        let anchor_idempotency_key =
-            provider_credential_anchor_idempotency_key(&credential_issuance_id)?;
+        let requested_valid_until = expected_request.requested_valid_until.ok_or_else(|| {
+            invalid(
+                "expiration_date",
+                "Provider issuance requires a requested expiration",
+            )
+        })?;
+        let effective_expiration =
+            effective_valid_until(Some(requested_valid_until), authorized.max_valid_until())
+                .ok_or_else(|| {
+                    invalid(
+                        "expiration_date",
+                        "could not resolve the policy-capped expiration",
+                    )
+                })?;
+        let core = provider_plan_core(&input)?;
+        let policy_ref = authorized.policy_ref();
+        policy_registry.verify_active_ref(PERSON_IDENTITY_CREDENTIAL_PROFILE, policy_ref)?;
         let mut plan = Self {
             credential_profile: PERSON_IDENTITY_CREDENTIAL_PROFILE.to_string(),
-            credential_issuance_id,
-            issuance_identity,
+            credential_issuance_id: core.credential_issuance_id,
+            issuance_identity: core.issuance_identity,
             pcs_identity: input.pcs_identity,
             issuer: input.issuer,
             claims: input.claims,
-            planned_vc_id,
+            planned_vc_id: core.planned_vc_id,
             planned_issuance_date: crate::vc::rfc3339_utc(input.proof_created),
-            planned_expiration_date: input.expiration_date,
+            planned_expiration_date: crate::vc::rfc3339_utc(effective_expiration),
             credential_status: input.credential_status,
             proof_type: ISSUED_VC_PROOF_TYPE.to_string(),
             proof_created: input.proof_created,
-            policy_id: input.policy_id,
-            policy_version: input.policy_version,
-            issuance_reason,
+            policy_id: policy_ref.policy_id.clone(),
+            policy_version: policy_ref.version,
+            issuance_reason: core.issuance_reason,
             predecessor: input.predecessor,
-            authorization_digest,
+            authorization_digest: core.authorization_digest,
             anchor: input.anchor,
-            anchor_idempotency_key,
+            anchor_idempotency_key: core.anchor_idempotency_key,
             vc_anchor_payload_hash: String::new(),
-            plan_integrity_digest: String::new(),
+            plan_checksum: String::new(),
         };
         let planned = plan.build_planned_credential()?;
         plan.vc_anchor_payload_hash = anchor_payload_hash(&planned)?;
-        plan.plan_integrity_digest = plan.compute_plan_integrity_digest()?;
+        plan.plan_checksum = plan.compute_plan_checksum()?;
         plan.validate()?;
         Ok(plan)
     }
@@ -674,20 +934,45 @@ impl ProviderIdentityIssuancePlan {
         Ok(canonical_json(&value))
     }
 
-    /// Returns a domain-separated BLAKE2b digest of the canonical plan JSON for optional
-    /// storage/integrity checks.
+    /// Returns an unkeyed BLAKE2b hash of the complete canonical plan JSON for optional storage
+    /// checks. This is not a signature or security control.
     pub fn canonical_plan_digest(&self) -> Result<String, IssuancePlanError> {
         self.validate()?;
-        Ok(content_digest(ISSUANCE_PLAN_CANONICAL_DIGEST_DOMAIN, self)?)
+        unkeyed_plan_hash(self)
     }
 
-    fn compute_plan_integrity_digest(&self) -> Result<String, IssuancePlanError> {
-        let mut without_digest = self.clone();
-        without_digest.plan_integrity_digest.clear();
-        Ok(content_digest(
-            ISSUANCE_PLAN_INTEGRITY_DIGEST_DOMAIN,
-            &without_digest,
-        )?)
+    fn compute_plan_checksum(&self) -> Result<String, IssuancePlanError> {
+        let mut without_checksum = self.clone();
+        without_checksum.plan_checksum.clear();
+        unkeyed_plan_hash(&without_checksum)
+    }
+
+    /// Resolved issuer-policy reference recorded by the authorizing token.
+    #[must_use]
+    pub fn policy_ref(&self) -> IssuancePolicyRef {
+        IssuancePolicyRef::new(self.policy_id.clone(), self.policy_version)
+    }
+
+    /// Builds the exact issuance-v2 request corresponding to this plan's final VC content.
+    ///
+    /// Provider-ops can pass this request to the same installed policy dispatcher to obtain a
+    /// fresh [`AuthorizedIssuance`] for finalization after a restart. A Renewal plan still needs
+    /// the profile's [`crate::issuance_v2::ReissueValidator`] and its evidence during that
+    /// authorization call.
+    pub fn issuance_request(&self) -> Result<IssuanceRequest, IssuancePlanError> {
+        self.validate()?;
+        let planned = self.build_planned_credential()?;
+        let requested_valid_until =
+            requested_valid_until_from_rfc3339(&self.planned_expiration_date)?;
+        build_provider_issuance_request(
+            &self.issuer,
+            planned.credential_subject,
+            Some(requested_valid_until),
+            self.credential_status.as_ref(),
+            self.issuance_reason,
+            self.predecessor.as_ref(),
+            self.authorization_digest.as_deref(),
+        )
     }
 
     /// Returns the proof-independent planned VC with `proof` and `anchor_id` absent.
@@ -936,36 +1221,54 @@ impl ProviderIdentityIssuancePlan {
                 "vc_anchor_payload_hash does not match the planned VC".into(),
             ));
         }
-        let expected_integrity_digest = self.compute_plan_integrity_digest()?;
-        if self.plan_integrity_digest != expected_integrity_digest {
+        let expected_checksum = self.compute_plan_checksum()?;
+        if self.plan_checksum != expected_checksum {
             return Err(IssuancePlanError::HashMismatch(
-                "plan_integrity_digest does not match the complete plan".into(),
+                "plan_checksum does not match the complete plan".into(),
             ));
         }
         Ok(())
     }
 
-    /// Finalizes the Provider credential from the fixed plan, recovered non-null anchor id and
-    /// the caller-supplied active `provider_issuer` signer.
+    /// Finalizes the Provider credential from the fixed plan, recovered non-null anchor id, a
+    /// real policy-authorized issuance and the caller-supplied active `provider_issuer` signer.
     ///
     /// The signer's declared verification method and Ed25519 key are recorded in the returned
     /// result; they are not fixed by the plan, so a caller may retry finalization with a
     /// refreshed active Provider key before committing `signed`. No time or randomness is
     /// generated here; the signature is deterministic Ed25519 over the fixed `IssuedVc-v1`
-    /// signing input. The caller must commit only one finalized result; after `signed` is
-    /// durable, no re-signing or proof-key change is permitted through this helper.
+    /// signing input. `authorized` is consumed and MUST be an actual
+    /// [`AuthorizedIssuance`] for this plan's exact request from the installed
+    /// `ProfileReissueDispatcher`; it is checked for the fixed policy id/version, origin,
+    /// claims/predecessor/authorization digest and policy validity cap before signing. It can be
+    /// the same borrowed token used by `prepare`, a token re-authorized from
+    /// [`ProviderIdentityIssuancePlan::issuance_request`], or a policy-capped token whose
+    /// effective expiration equals the plan. `policy_registry` must be the same installed
+    /// registry used to authorize the token; the plan's policy id/version is required to still
+    /// be active and registered before signing. The caller must commit only one finalized
+    /// result; after `signed` is durable, no re-signing or proof-key change is permitted through
+    /// this helper.
     pub async fn finalize(
         &self,
         anchor_id: &str,
         signer: &dyn IssuanceProofSigner,
+        authorized: AuthorizedIssuance,
+        policy_registry: &IssuancePolicyRegistry,
     ) -> Result<FinalizedIssuance, IssuancePlanError> {
         self.validate()?;
+        policy_registry.verify_active_ref(&self.credential_profile, &self.policy_ref())?;
+        verify_provider_finalization_authorization(self, &authorized)?;
         validate_anchor_id(anchor_id)?;
         let planned = self.build_planned_credential()?;
         let verification_method = signer.verification_method();
         let signing_key_did = signer.signing_key_did().to_string();
-        validate_verification_method("signer.verification_method", &verification_method)?;
-        decode_signing_key("signer.signing_key_did", &signing_key_did)?;
+        validate_issuer_controlled_method_and_key(
+            &self.issuer,
+            "signer.verification_method",
+            &verification_method,
+            "signer.signing_key_did",
+            &signing_key_did,
+        )?;
         let finalized = finalize_with_signer(
             planned,
             &self.vc_anchor_payload_hash,
@@ -1160,9 +1463,10 @@ pub struct ServiceRelationshipV2IssuancePlan {
     pub anchor_idempotency_key: String,
     /// Proof-independent payload hash covered by the anchor (`blake2b:<64 hex>`).
     pub vc_anchor_payload_hash: String,
-    /// Internal integrity digest of every other plan field, including non-VC metadata that the
-    /// anchor payload hash cannot cover (fixed proof identity and anchor request).
-    pub plan_integrity_digest: String,
+    /// Unkeyed internal checksum of every other plan field, including non-VC metadata that the
+    /// anchor payload hash cannot cover (fixed proof identity and anchor request). This is a
+    /// non-security corruption check, not an authentication control.
+    pub plan_checksum: String,
 }
 
 impl ServiceRelationshipV2IssuancePlan {
@@ -1197,11 +1501,11 @@ impl ServiceRelationshipV2IssuancePlan {
             anchor: input.anchor,
             anchor_idempotency_key,
             vc_anchor_payload_hash: String::new(),
-            plan_integrity_digest: String::new(),
+            plan_checksum: String::new(),
         };
         let planned = plan.build_planned_credential()?;
         plan.vc_anchor_payload_hash = anchor_payload_hash(&planned)?;
-        plan.plan_integrity_digest = plan.compute_plan_integrity_digest()?;
+        plan.plan_checksum = plan.compute_plan_checksum()?;
         plan.validate()?;
         Ok(plan)
     }
@@ -1225,20 +1529,17 @@ impl ServiceRelationshipV2IssuancePlan {
         Ok(canonical_json(&value))
     }
 
-    /// Returns a domain-separated BLAKE2b digest of the canonical plan JSON for optional
-    /// storage/integrity checks.
+    /// Returns an unkeyed BLAKE2b hash of the complete canonical plan JSON for optional storage
+    /// checks. This is not a signature or security control.
     pub fn canonical_plan_digest(&self) -> Result<String, IssuancePlanError> {
         self.validate()?;
-        Ok(content_digest(ISSUANCE_PLAN_CANONICAL_DIGEST_DOMAIN, self)?)
+        unkeyed_plan_hash(self)
     }
 
-    fn compute_plan_integrity_digest(&self) -> Result<String, IssuancePlanError> {
-        let mut without_digest = self.clone();
-        without_digest.plan_integrity_digest.clear();
-        Ok(content_digest(
-            ISSUANCE_PLAN_INTEGRITY_DIGEST_DOMAIN,
-            &without_digest,
-        )?)
+    fn compute_plan_checksum(&self) -> Result<String, IssuancePlanError> {
+        let mut without_checksum = self.clone();
+        without_checksum.plan_checksum.clear();
+        unkeyed_plan_hash(&without_checksum)
     }
 
     /// Returns the proof-independent planned VC with `proof` and `anchor_id` absent.
@@ -1341,8 +1642,13 @@ impl ServiceRelationshipV2IssuancePlan {
         if self.proof_created != self.claims.confirmed_at {
             return Err(invalid("proof_created", "must equal confirmed_at"));
         }
-        validate_verification_method("proof_verification_method", &self.proof_verification_method)?;
-        decode_signing_key("proof_signing_key_did", &self.proof_signing_key_did)?;
+        validate_issuer_controlled_method_and_key(
+            &self.issuer,
+            "proof_verification_method",
+            &self.proof_verification_method,
+            "proof_signing_key_did",
+            &self.proof_signing_key_did,
+        )?;
         validate_optional_credential_status(&self.credential_status)?;
         self.anchor.validate()?;
         let expected_anchor_key =
@@ -1360,10 +1666,10 @@ impl ServiceRelationshipV2IssuancePlan {
                 "vc_anchor_payload_hash does not match the planned VC".into(),
             ));
         }
-        let expected_integrity_digest = self.compute_plan_integrity_digest()?;
-        if self.plan_integrity_digest != expected_integrity_digest {
+        let expected_checksum = self.compute_plan_checksum()?;
+        if self.plan_checksum != expected_checksum {
             return Err(IssuancePlanError::HashMismatch(
-                "plan_integrity_digest does not match the complete plan".into(),
+                "plan_checksum does not match the complete plan".into(),
             ));
         }
         Ok(())
@@ -1541,7 +1847,13 @@ async fn finalize_with_signer(
     signer: &dyn IssuanceProofSigner,
 ) -> Result<FinalizedIssuance, IssuancePlanError> {
     validate_anchor_id(anchor_id)?;
-    validate_verification_method("signer.verification_method", &verification_method)?;
+    validate_issuer_controlled_method_and_key(
+        &credential.issuer,
+        "signer.verification_method",
+        &verification_method,
+        "signer.signing_key_did",
+        &signing_key_did,
+    )?;
     let signing_public_key = decode_signing_key("signer.signing_key_did", &signing_key_did)?;
     if proof_created == 0 {
         return Err(invalid("proof_created", "must be non-zero"));
@@ -1600,9 +1912,12 @@ fn validate_finalized_envelope(
     fixed_signing_key_did: Option<&str>,
 ) -> Result<(), IssuancePlanError> {
     validate_anchor_id(&finalized.anchor_id)?;
-    validate_verification_method(
+    validate_issuer_controlled_method_and_key(
+        &planned.issuer,
         "finalized.proof_verification_method",
         &finalized.proof_verification_method,
+        "finalized.signing_key_did",
+        &finalized.signing_key_did,
     )?;
     let signing_public_key =
         decode_signing_key("finalized.signing_key_did", &finalized.signing_key_did)?;
@@ -1703,6 +2018,10 @@ mod tests {
 
     use super::*;
     use crate::host::{HOST_EXECUTION_PROOF_PROFILE, HostRef};
+    use crate::issuance_policy::{
+        IssuancePolicy, IssuancePolicyContext, IssuancePolicyDecision, IssuancePolicyRegistry,
+    };
+    use crate::issuance_v2::{ProfileReissueDispatcher, ReissueSuccessor, ReissueValidator};
     use crate::keyvault_core::crypto::ed25519::sign_with_seed;
     use crate::person::{PersonAssurance, PersonId, PersonRelationshipScope};
     use crate::service_v2::{
@@ -1730,7 +2049,7 @@ mod tests {
     const RELATIONSHIP_ANCHOR_ID: &str = "anchor:service:relationship";
 
     const PROVIDER_PLAN_DIGEST: &str =
-        "blake2b:acbd686d09d77698f65423ad59652b5089ccbd123f526e85744f20a5d0375dad";
+        "blake2b:212f838865bcd5c9267d8dc28c59e2697e534e66ab5dfcd3a3735504cac12186";
     const PROVIDER_PAYLOAD_HASH: &str =
         "blake2b:73daeb86efd36f66e004679e123c333f3e7033e1524f064bc7b09e1edb1ef879";
     const PROVIDER_FRESH_VC_HASH: &str =
@@ -1767,7 +2086,7 @@ mod tests {
         "\"effective_valid_until\":1893456000}"
     );
     const RELATIONSHIP_PLAN_DIGEST: &str =
-        "blake2b:f3edf5b86f49bd16aa495a3863c8aa46344511990ccd2f1f73b6b4bd41e058f3";
+        "blake2b:fa85e8fd275adb8072669bfcc69eedbf2e1bf8ab1a5d5e369ec316f0967573eb";
     const RELATIONSHIP_PAYLOAD_HASH: &str =
         "blake2b:49320112b2ff078e01de165fa5eb1ca5bc7d0c37b1da6efb0ecb616a88ef0574";
     const RELATIONSHIP_VC_HASH: &str =
@@ -1779,6 +2098,71 @@ mod tests {
     const PERSON_A_SEED: [u8; 32] = [0x21; 32];
     const RECOVERY_SEED: [u8; 32] = [0x22; 32];
     const HOST_SEED: [u8; 32] = [0x23; 32];
+    const TEST_POLICY_ID: &str = "aimail.phase1.issuance-policy";
+    const TEST_POLICY_VERSION: u64 = 1;
+
+    struct Phase1TestPolicy {
+        max_valid_until: Option<u64>,
+    }
+
+    impl IssuancePolicy for Phase1TestPolicy {
+        fn policy_id(&self) -> &str {
+            TEST_POLICY_ID
+        }
+
+        fn version(&self) -> u64 {
+            TEST_POLICY_VERSION
+        }
+
+        fn evaluate(&self, _context: &IssuancePolicyContext) -> IssuancePolicyDecision {
+            match self.max_valid_until {
+                Some(max_valid_until) => IssuancePolicyDecision::allow_until(max_valid_until),
+                None => IssuancePolicyDecision::allow(),
+            }
+        }
+    }
+
+    struct DenyTestPolicy;
+
+    impl IssuancePolicy for DenyTestPolicy {
+        fn policy_id(&self) -> &str {
+            TEST_POLICY_ID
+        }
+
+        fn version(&self) -> u64 {
+            TEST_POLICY_VERSION
+        }
+
+        fn evaluate(&self, _context: &IssuancePolicyContext) -> IssuancePolicyDecision {
+            IssuancePolicyDecision::deny("issuer policy denied test issuance")
+        }
+    }
+
+    struct ProviderTestReissueValidator;
+
+    #[async_trait]
+    impl ReissueValidator for ProviderTestReissueValidator {
+        type Evidence = ();
+
+        fn profile(&self) -> &str {
+            PERSON_IDENTITY_CREDENTIAL_PROFILE
+        }
+
+        async fn validate(
+            &self,
+            request: &IssuanceRequest,
+            _authorization: &ReissueAuthorization,
+            _evidence: &(),
+        ) -> Result<ReissueSuccessor, IssuanceV2Error> {
+            Ok(ReissueSuccessor {
+                credential_type: request.credential_type.clone(),
+                claims: request.claims.clone(),
+                requested_valid_until: request.requested_valid_until,
+                disclosable: request.disclosable.clone(),
+                credential_status: request.credential_status.clone(),
+            })
+        }
+    }
 
     struct SeedSigner {
         seed: [u8; 32],
@@ -1847,6 +2231,75 @@ mod tests {
         crate::host::host_id_from_key_seed(seed)
     }
 
+    fn registry_with_policy(policy: Arc<dyn IssuancePolicy>) -> Arc<IssuancePolicyRegistry> {
+        let mut registry = IssuancePolicyRegistry::new();
+        registry.register(policy).unwrap();
+        registry.activate(
+            PERSON_IDENTITY_CREDENTIAL_PROFILE,
+            crate::issuance_policy::IssuancePolicyRef::new(TEST_POLICY_ID, TEST_POLICY_VERSION),
+        );
+        registry.require(PERSON_IDENTITY_CREDENTIAL_PROFILE);
+        Arc::new(registry)
+    }
+
+    fn test_registry(max_valid_until: Option<u64>) -> Arc<IssuancePolicyRegistry> {
+        registry_with_policy(Arc::new(Phase1TestPolicy { max_valid_until }))
+    }
+
+    fn test_dispatcher(max_valid_until: Option<u64>) -> ProfileReissueDispatcher {
+        ProfileReissueDispatcher::new(test_registry(max_valid_until))
+    }
+
+    fn deny_dispatcher() -> ProfileReissueDispatcher {
+        ProfileReissueDispatcher::new(registry_with_policy(Arc::new(DenyTestPolicy)))
+    }
+
+    fn authorize_fresh_input(
+        input: &ProviderIdentityIssuancePlanInput,
+        max_valid_until: Option<u64>,
+    ) -> (AuthorizedIssuance, Arc<IssuancePolicyRegistry>) {
+        let registry = test_registry(max_valid_until);
+        let authorized = ProfileReissueDispatcher::new(Arc::clone(&registry))
+            .authorize_fresh(input.issuance_request().unwrap())
+            .unwrap();
+        (authorized, registry)
+    }
+
+    fn fresh_authorization(
+        plan: &ProviderIdentityIssuancePlan,
+    ) -> (AuthorizedIssuance, Arc<IssuancePolicyRegistry>) {
+        let registry = test_registry(None);
+        let authorized = ProfileReissueDispatcher::new(Arc::clone(&registry))
+            .authorize_fresh(plan.issuance_request().unwrap())
+            .unwrap();
+        (authorized, registry)
+    }
+
+    async fn renewal_authorization(
+        plan: &ProviderIdentityIssuancePlan,
+    ) -> (AuthorizedIssuance, Arc<IssuancePolicyRegistry>) {
+        let registry = test_registry(None);
+        let authorized = ProfileReissueDispatcher::new(Arc::clone(&registry))
+            .authorize_reissue(
+                plan.issuance_request().unwrap(),
+                &ProviderTestReissueValidator,
+                &(),
+            )
+            .await
+            .unwrap();
+        (authorized, registry)
+    }
+
+    async fn finalize_fresh_plan(
+        plan: &ProviderIdentityIssuancePlan,
+        anchor_id: &str,
+        signer: &dyn IssuanceProofSigner,
+    ) -> Result<FinalizedIssuance, IssuancePlanError> {
+        let (authorized, registry) = fresh_authorization(plan);
+        plan.finalize(anchor_id, signer, authorized, registry.as_ref())
+            .await
+    }
+
     fn pcs() -> ProviderPcsIdentity {
         ProviderPcsIdentity {
             person_id: PERSON_ID.to_string(),
@@ -1885,26 +2338,37 @@ mod tests {
             proof_created: PROOF_CREATED,
             expiration_date: EXPIRATION.into(),
             credential_status: None,
-            policy_id: "aimail.phase1.issuance-policy".into(),
-            policy_version: 1,
             predecessor: None,
             anchor: IssuedVcAnchorFields::issued_vc(0),
         }
     }
 
     fn provider_plan() -> ProviderIdentityIssuancePlan {
-        ProviderIdentityIssuancePlan::prepare(provider_input(CredentialIssuanceKind::Enrollment))
-            .unwrap()
+        let input = provider_input(CredentialIssuanceKind::Enrollment);
+        let (authorized, registry) = authorize_fresh_input(&input, None);
+        ProviderIdentityIssuancePlan::prepare(input, &authorized, registry.as_ref()).unwrap()
     }
 
-    fn renewal_plan() -> ProviderIdentityIssuancePlan {
+    fn renewal_input() -> ProviderIdentityIssuancePlanInput {
         let mut input = provider_input(CredentialIssuanceKind::ProviderReissue);
         input.predecessor = Some(PredecessorCredentialRef {
             vc_hash: "ab".repeat(32),
             anchor_id: "anchor:provider:previous".into(),
             issuer: PROVIDER_SERVICE_ID.into(),
         });
-        ProviderIdentityIssuancePlan::prepare(input).unwrap()
+        input
+    }
+
+    async fn renewal_plan() -> ProviderIdentityIssuancePlan {
+        let input = renewal_input();
+        let request = input.issuance_request().unwrap();
+        let dispatcher = test_dispatcher(None);
+        let registry = dispatcher.registry().clone();
+        let authorized = dispatcher
+            .authorize_reissue(request, &ProviderTestReissueValidator, &())
+            .await
+            .unwrap();
+        ProviderIdentityIssuancePlan::prepare(input, &authorized, registry.as_ref()).unwrap()
     }
 
     fn provider_signer() -> SeedSigner {
@@ -1996,15 +2460,18 @@ mod tests {
         }
     }
 
-    fn relationship_plan() -> ServiceRelationshipV2IssuancePlan {
-        ServiceRelationshipV2IssuancePlan::prepare(ServiceRelationshipV2IssuancePlanInput {
+    fn relationship_input() -> ServiceRelationshipV2IssuancePlanInput {
+        ServiceRelationshipV2IssuancePlanInput {
             claims: relationship_claims(),
             proof_verification_method: SERVICE_METHOD.to_string(),
             proof_signing_key_did: key(&SERVICE_SIGN_SEED),
             credential_status: None,
             anchor: IssuedVcAnchorFields::issued_vc(0),
-        })
-        .unwrap()
+        }
+    }
+
+    fn relationship_plan() -> ServiceRelationshipV2IssuancePlan {
+        ServiceRelationshipV2IssuancePlan::prepare(relationship_input()).unwrap()
     }
 
     fn relationship_signer() -> SeedSigner {
@@ -2152,7 +2619,9 @@ mod tests {
             issuer_host_proof: Some(host_proof),
             subject_host: Some(host_id),
         };
-        let plan = ProviderIdentityIssuancePlan::prepare(input).unwrap();
+        let (authorized, registry) = authorize_fresh_input(&input, None);
+        let plan =
+            ProviderIdentityIssuancePlan::prepare(input, &authorized, registry.as_ref()).unwrap();
         let request = plan.anchor_create_request().unwrap();
         assert_eq!(request.valid_until, 1_900_000_000);
         assert_eq!(request.subject, Some(AnchorSubject::Host(key(&HOST_SEED))));
@@ -2203,14 +2672,311 @@ mod tests {
         assert!(
             ProviderIdentityIssuancePlan::from_plan_json(&bad_anchor_type.to_string()).is_err()
         );
+        for field in [
+            "display_name",
+            "recovery_authority",
+            "recovery_transition_digest",
+        ] {
+            let mut with_null_claim = serde_json::to_value(&plan).unwrap();
+            with_null_claim["claims"][field] = Value::Null;
+            assert!(
+                ProviderIdentityIssuancePlan::from_plan_json(&with_null_claim.to_string()).is_err(),
+                "plan claims.{field} must reject explicit null"
+            );
+        }
+        let input =
+            serde_json::to_value(provider_input(CredentialIssuanceKind::Enrollment)).unwrap();
+        for field in [
+            "display_name",
+            "recovery_authority",
+            "recovery_transition_digest",
+        ] {
+            let mut with_null_claim = input.clone();
+            with_null_claim["claims"][field] = Value::Null;
+            assert!(
+                serde_json::from_value::<ProviderIdentityIssuancePlanInput>(with_null_claim)
+                    .is_err(),
+                "plan input claims.{field} must reject explicit null"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_plan_requires_real_policy_authorization_and_applies_validity_cap() {
+        let input = provider_input(CredentialIssuanceKind::Enrollment);
+        let request = input.issuance_request().unwrap();
+        assert!(deny_dispatcher().authorize_fresh(request).is_err());
+
+        let mut other_input = provider_input(CredentialIssuanceKind::Enrollment);
+        other_input.issuer = "did:web:other-provider.example".into();
+        let (other_authorization, other_registry) = authorize_fresh_input(&other_input, None);
+        assert!(
+            ProviderIdentityIssuancePlan::prepare(
+                input.clone(),
+                &other_authorization,
+                other_registry.as_ref(),
+            )
+            .is_err()
+        );
+
+        let fresh_input = provider_input(CredentialIssuanceKind::Enrollment);
+        let (fresh_token, fresh_registry) = authorize_fresh_input(&fresh_input, None);
+        assert!(
+            ProviderIdentityIssuancePlan::prepare(
+                renewal_input(),
+                &fresh_token,
+                fresh_registry.as_ref(),
+            )
+            .is_err()
+        );
+
+        let cap = PROOF_CREATED + 1_000;
+        let capped_input = provider_input(CredentialIssuanceKind::Enrollment);
+        let (capped_authorization, capped_registry) =
+            authorize_fresh_input(&capped_input, Some(cap));
+        let capped_plan = ProviderIdentityIssuancePlan::prepare(
+            capped_input,
+            &capped_authorization,
+            capped_registry.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(
+            capped_plan.planned_expiration_date,
+            crate::vc::rfc3339_utc(cap)
+        );
+        assert_eq!(capped_plan.policy_id, TEST_POLICY_ID);
+        assert_eq!(capped_plan.policy_version, TEST_POLICY_VERSION);
+        assert_eq!(
+            capped_plan
+                .issuance_request()
+                .unwrap()
+                .requested_valid_until,
+            Some(cap)
+        );
+        let capped_finalized = capped_plan
+            .finalize(
+                FRESH_ANCHOR_ID,
+                &provider_signer(),
+                capped_authorization,
+                capped_registry.as_ref(),
+            )
+            .await
+            .unwrap();
+        let capped_receipt = capped_plan
+            .build_issuance_receipt(&capped_finalized)
+            .unwrap();
+        assert_eq!(capped_receipt.effective_valid_until, Some(cap));
+
+        let cap_plan_input = provider_input(CredentialIssuanceKind::Enrollment);
+        let (cap_plan_authorization, cap_plan_registry) =
+            authorize_fresh_input(&cap_plan_input, Some(PROOF_CREATED + 2_000));
+        let cap_plan = ProviderIdentityIssuancePlan::prepare(
+            cap_plan_input,
+            &cap_plan_authorization,
+            cap_plan_registry.as_ref(),
+        )
+        .unwrap();
+        let lower_cap_request = cap_plan.issuance_request().unwrap();
+        let lower_cap_registry = test_registry(Some(PROOF_CREATED + 1_000));
+        let lower_cap_authorization =
+            ProfileReissueDispatcher::new(Arc::clone(&lower_cap_registry))
+                .authorize_fresh(lower_cap_request)
+                .unwrap();
+        assert!(matches!(
+            cap_plan
+                .finalize(
+                    FRESH_ANCHOR_ID,
+                    &provider_signer(),
+                    lower_cap_authorization,
+                    lower_cap_registry.as_ref(),
+                )
+                .await,
+            Err(IssuancePlanError::InvalidField {
+                field: "authorized_issuance",
+                ..
+            })
+        ));
+
+        let (wrong_registry_authorization, _) = fresh_authorization(&cap_plan);
+        let empty_registry = IssuancePolicyRegistry::new();
+        assert!(matches!(
+            cap_plan
+                .finalize(
+                    FRESH_ANCHOR_ID,
+                    &provider_signer(),
+                    wrong_registry_authorization,
+                    &empty_registry,
+                )
+                .await,
+            Err(IssuancePlanError::IssuancePolicy(_))
+        ));
+
+        let (prepare_authorization, _) =
+            authorize_fresh_input(&provider_input(CredentialIssuanceKind::Enrollment), None);
+        assert!(matches!(
+            ProviderIdentityIssuancePlan::prepare(
+                provider_input(CredentialIssuanceKind::Enrollment),
+                &prepare_authorization,
+                &empty_registry,
+            ),
+            Err(IssuancePlanError::IssuancePolicy(_))
+        ));
+
+        let recovery_input = provider_input(CredentialIssuanceKind::RecoveryInitial);
+        let (recovery_authorization, recovery_registry) =
+            authorize_fresh_input(&recovery_input, None);
+        assert!(
+            ProviderIdentityIssuancePlan::prepare(
+                recovery_input,
+                &recovery_authorization,
+                recovery_registry.as_ref(),
+            )
+            .is_ok()
+        );
+
+        let target_plan = provider_plan();
+        let mut other_finalize_input = provider_input(CredentialIssuanceKind::Enrollment);
+        other_finalize_input.issuer = "did:web:other-provider.example".into();
+        let (other_finalize_authorization, other_finalize_registry) =
+            authorize_fresh_input(&other_finalize_input, None);
+        assert!(matches!(
+            target_plan
+                .finalize(
+                    FRESH_ANCHOR_ID,
+                    &provider_signer(),
+                    other_finalize_authorization,
+                    other_finalize_registry.as_ref(),
+                )
+                .await,
+            Err(IssuancePlanError::InvalidField {
+                field: "authorized_issuance",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn issuer_controller_binding_rejects_unrelated_methods_and_self_certifying_keys() {
+        let issuer = key(&PROVIDER_SIGN_SEED);
+        let other_key = key(&PROVIDER_SIGN_SEED_2);
+        assert!(
+            validate_issuer_controlled_method_and_key(
+                &issuer,
+                "method",
+                &format!("{issuer}#key-1"),
+                "key",
+                &issuer,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_issuer_controlled_method_and_key(
+                &issuer,
+                "method",
+                &format!("{issuer}#key-1"),
+                "key",
+                &other_key,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_issuer_controlled_method_and_key(
+                PROVIDER_SERVICE_ID,
+                "method",
+                &format!("{issuer}#key-1"),
+                "key",
+                &issuer,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_issuer_controlled_method_and_key(
+                PROVIDER_SERVICE_ID,
+                "method",
+                &format!("{PROVIDER_SERVICE_ID}#issuer"),
+                "key",
+                &issuer,
+            )
+            .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_finalization_and_parse_reject_unrelated_signing_methods() {
+        let plan = provider_plan();
+        let unrelated_signer = SeedSigner::new(
+            PROVIDER_SIGN_SEED,
+            "did:web:other-provider.example#provider-issuer",
+        );
+        assert!(matches!(
+            finalize_fresh_plan(&plan, FRESH_ANCHOR_ID, &unrelated_signer,).await,
+            Err(IssuancePlanError::InvalidField {
+                field: "signer.verification_method",
+                ..
+            })
+        ));
+
+        let finalized = finalize_fresh_plan(&plan, FRESH_ANCHOR_ID, &provider_signer())
+            .await
+            .unwrap();
+        let attacker_key = key(&PROVIDER_SIGN_SEED_2);
+        let attacker_signer =
+            SeedSigner::new(PROVIDER_SIGN_SEED_2, format!("{attacker_key}#key-1"));
+        let signing_input = crate::vc::vc_signing_input(&finalized.credential).unwrap();
+        let attacker_signature = attacker_signer
+            .sign_issuance_input(&signing_input)
+            .await
+            .unwrap();
+        let proof_created = finalized.credential.proof.as_ref().unwrap().created;
+        let mut self_certifying = finalized;
+        self_certifying.credential.proof = Some(crate::vc::proof_for_method(
+            &self_certifying.credential.issuer,
+            &attacker_signer.verification_method(),
+            proof_created,
+            &attacker_signature.0,
+        ));
+        self_certifying.proof_verification_method = attacker_signer.verification_method();
+        self_certifying.signing_key_did = attacker_signer.signing_key_did().to_string();
+        assert!(matches!(
+            plan.parse_finalized(&self_certifying),
+            Err(IssuancePlanError::InvalidField {
+                field: "finalized.proof_verification_method",
+                ..
+            })
+        ));
+
+        let mut did_key_input = provider_input(CredentialIssuanceKind::Enrollment);
+        did_key_input.issuer = key(&PROVIDER_SIGN_SEED);
+        let (did_key_authorization, did_key_registry) = authorize_fresh_input(&did_key_input, None);
+        let did_key_plan = ProviderIdentityIssuancePlan::prepare(
+            did_key_input,
+            &did_key_authorization,
+            did_key_registry.as_ref(),
+        )
+        .unwrap();
+        let mismatch_signer = SeedSigner::new(
+            PROVIDER_SIGN_SEED_2,
+            format!("{}#key-1", did_key_plan.issuer),
+        );
+        assert!(matches!(
+            finalize_fresh_plan(&did_key_plan, FRESH_ANCHOR_ID, &mismatch_signer).await,
+            Err(IssuancePlanError::InvalidField {
+                field: "signer.signing_key_did",
+                ..
+            })
+        ));
     }
 
     #[tokio::test]
     async fn provider_finalization_is_byte_deterministic_and_uses_plan_times() {
         let plan = provider_plan();
         let signer = provider_signer();
-        let first = plan.finalize(FRESH_ANCHOR_ID, &signer).await.unwrap();
-        let second = plan.finalize(FRESH_ANCHOR_ID, &signer).await.unwrap();
+        let first = finalize_fresh_plan(&plan, FRESH_ANCHOR_ID, &signer)
+            .await
+            .unwrap();
+        let second = finalize_fresh_plan(&plan, FRESH_ANCHOR_ID, &signer)
+            .await
+            .unwrap();
         assert_eq!(first, second);
         assert_eq!(
             first.exact_credential_json().unwrap(),
@@ -2269,10 +3035,17 @@ mod tests {
         let mut input = provider_input(CredentialIssuanceKind::RecoveryInitial);
         input.proof_created = 1_700_000_000;
         input.expiration_date = "2024-01-01T00:00:00Z".into();
-        let plan = ProviderIdentityIssuancePlan::prepare(input).unwrap();
+        let (authorized, registry) = authorize_fresh_input(&input, None);
+        let plan =
+            ProviderIdentityIssuancePlan::prepare(input, &authorized, registry.as_ref()).unwrap();
         let signer = provider_signer();
         let finalized = plan
-            .finalize("anchor:provider:past", &signer)
+            .finalize(
+                "anchor:provider:past",
+                &signer,
+                authorized,
+                registry.as_ref(),
+            )
             .await
             .unwrap();
         assert_eq!(finalized.credential.issuance_date, "2023-11-14T22:13:20Z");
@@ -2298,9 +3071,10 @@ mod tests {
             PROVIDER_SIGN_SEED_2,
             format!("{PROVIDER_SERVICE_ID}#provider-issuer-2"),
         );
-        let first = plan.finalize(FRESH_ANCHOR_ID, &first_signer).await.unwrap();
-        let second = plan
-            .finalize(FRESH_ANCHOR_ID, &second_signer)
+        let first = finalize_fresh_plan(&plan, FRESH_ANCHOR_ID, &first_signer)
+            .await
+            .unwrap();
+        let second = finalize_fresh_plan(&plan, FRESH_ANCHOR_ID, &second_signer)
             .await
             .unwrap();
         assert_eq!(first.vc_anchor_payload_hash, plan.vc_anchor_payload_hash);
@@ -2344,36 +3118,84 @@ mod tests {
             changed_metadata.validate(),
             Err(IssuancePlanError::HashMismatch(_))
         ));
+        let (claims_authorization, claims_registry) = fresh_authorization(&plan);
+        let (hash_authorization, hash_registry) = fresh_authorization(&plan);
+        let (metadata_authorization, metadata_registry) = fresh_authorization(&plan);
         assert!(
             changed_claims
-                .finalize(FRESH_ANCHOR_ID, &signer)
+                .finalize(
+                    FRESH_ANCHOR_ID,
+                    &signer,
+                    claims_authorization,
+                    claims_registry.as_ref(),
+                )
                 .await
                 .is_err()
         );
         assert!(
             changed_hash
-                .finalize(FRESH_ANCHOR_ID, &signer)
+                .finalize(
+                    FRESH_ANCHOR_ID,
+                    &signer,
+                    hash_authorization,
+                    hash_registry.as_ref(),
+                )
                 .await
                 .is_err()
         );
         assert!(
             changed_metadata
-                .finalize(FRESH_ANCHOR_ID, &signer)
+                .finalize(
+                    FRESH_ANCHOR_ID,
+                    &signer,
+                    metadata_authorization,
+                    metadata_registry.as_ref(),
+                )
                 .await
                 .is_err()
         );
+        let (valid_authorized, valid_registry) =
+            authorize_fresh_input(&provider_input(CredentialIssuanceKind::Enrollment), None);
         let mut missing_recovery = provider_input(CredentialIssuanceKind::Enrollment);
         missing_recovery.claims.recovery_authority = None;
-        assert!(ProviderIdentityIssuancePlan::prepare(missing_recovery).is_err());
+        assert!(
+            ProviderIdentityIssuancePlan::prepare(
+                missing_recovery,
+                &valid_authorized,
+                valid_registry.as_ref(),
+            )
+            .is_err()
+        );
         let mut transition = provider_input(CredentialIssuanceKind::Enrollment);
         transition.claims.recovery_transition_digest = Some(digest(0x77));
-        assert!(ProviderIdentityIssuancePlan::prepare(transition).is_err());
+        assert!(
+            ProviderIdentityIssuancePlan::prepare(
+                transition,
+                &valid_authorized,
+                valid_registry.as_ref(),
+            )
+            .is_err()
+        );
         let mut too_long = provider_input(CredentialIssuanceKind::Enrollment);
         too_long.expiration_date = "2040-01-01T00:00:00Z".into();
-        assert!(ProviderIdentityIssuancePlan::prepare(too_long).is_err());
+        assert!(
+            ProviderIdentityIssuancePlan::prepare(
+                too_long,
+                &valid_authorized,
+                valid_registry.as_ref(),
+            )
+            .is_err()
+        );
         let mut zero_created = provider_input(CredentialIssuanceKind::Enrollment);
         zero_created.proof_created = 0;
-        assert!(ProviderIdentityIssuancePlan::prepare(zero_created).is_err());
+        assert!(
+            ProviderIdentityIssuancePlan::prepare(
+                zero_created,
+                &valid_authorized,
+                valid_registry.as_ref(),
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -2382,14 +3204,16 @@ mod tests {
         let signer = provider_signer();
         for anchor_id in ["", " ", "anchor with space", &"x".repeat(513)] {
             assert!(matches!(
-                plan.finalize(anchor_id, &signer).await,
+                finalize_fresh_plan(&plan, anchor_id, &signer).await,
                 Err(IssuancePlanError::InvalidField {
                     field: "anchor_id",
                     ..
                 })
             ));
         }
-        let finalized = plan.finalize(FRESH_ANCHOR_ID, &signer).await.unwrap();
+        let finalized = finalize_fresh_plan(&plan, FRESH_ANCHOR_ID, &signer)
+            .await
+            .unwrap();
         let mut missing_anchor = finalized.clone();
         missing_anchor.credential.anchor_id = None;
         assert!(plan.parse_finalized(&missing_anchor).is_err());
@@ -2402,8 +3226,7 @@ mod tests {
     async fn provider_receipt_fresh_and_renewal_preserve_the_exact_nine_field_wire() {
         let fresh_plan = provider_plan();
         let fresh_signer = provider_signer();
-        let fresh = fresh_plan
-            .finalize(FRESH_ANCHOR_ID, &fresh_signer)
+        let fresh = finalize_fresh_plan(&fresh_plan, FRESH_ANCHOR_ID, &fresh_signer)
             .await
             .unwrap();
         let fresh_receipt = fresh_plan.build_issuance_receipt(&fresh).unwrap();
@@ -2470,10 +3293,16 @@ mod tests {
             PROVIDER_FRESH_RECEIPT_JSON
         );
 
-        let renewal_plan = renewal_plan();
+        let renewal_plan = renewal_plan().await;
+        let (renewal_authorized, renewal_registry) = renewal_authorization(&renewal_plan).await;
         let renewal_signer = provider_signer();
         let renewal = renewal_plan
-            .finalize(RENEWAL_ANCHOR_ID, &renewal_signer)
+            .finalize(
+                RENEWAL_ANCHOR_ID,
+                &renewal_signer,
+                renewal_authorized,
+                renewal_registry.as_ref(),
+            )
             .await
             .unwrap();
         let renewal_receipt = renewal_plan.build_issuance_receipt(&renewal).unwrap();
@@ -2549,7 +3378,9 @@ mod tests {
             signer_key.clone(),
         )
         .unwrap();
-        let finalized = plan.finalize(FRESH_ANCHOR_ID, &adapter).await.unwrap();
+        let finalized = finalize_fresh_plan(&plan, FRESH_ANCHOR_ID, &adapter)
+            .await
+            .unwrap();
         assert_eq!(finalized.signing_key_did, signer_key);
         assert_eq!(
             finalized.proof_verification_method,
@@ -2718,6 +3549,26 @@ mod tests {
     #[tokio::test]
     async fn relationship_finalization_rejects_rotated_method_or_key() {
         let plan = relationship_plan();
+        let attacker = key(&[0x51; 32]);
+        let mut unrelated = relationship_input();
+        unrelated.proof_verification_method = format!("{attacker}#key-1");
+        unrelated.proof_signing_key_did = attacker.clone();
+        assert!(ServiceRelationshipV2IssuancePlan::prepare(unrelated).is_err());
+        let mut tampered_plan = plan.clone();
+        tampered_plan.proof_verification_method = format!("{attacker}#key-1");
+        tampered_plan.proof_signing_key_did = attacker;
+        tampered_plan.plan_checksum = tampered_plan.compute_plan_checksum().unwrap();
+        assert!(tampered_plan.validate().is_err());
+        assert!(
+            ServiceRelationshipV2IssuancePlan::from_plan_json(
+                &serde_json::to_string(&tampered_plan).unwrap()
+            )
+            .is_err()
+        );
+        let mut unrelated_controller = relationship_input();
+        unrelated_controller.proof_verification_method =
+            "did:web:other-service.example#issuer".into();
+        assert!(ServiceRelationshipV2IssuancePlan::prepare(unrelated_controller).is_err());
         let wrong_method =
             SeedSigner::new(SERVICE_SIGN_SEED, "did:web:service.example#rotated-issuer");
         assert!(matches!(

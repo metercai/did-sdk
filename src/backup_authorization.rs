@@ -1263,7 +1263,9 @@ pub fn backup_request_body_digest<T: Serialize>(
 }
 
 fn derive_writer_seed(root_key: &[u8; 32], handle: &[u8; 32]) -> Zeroizing<[u8; 32]> {
-    let mut input = Vec::with_capacity(PERSON_BACKUP_WRITER_AUTHORITY_DOMAIN.len() + 1 + 64);
+    let mut input = Zeroizing::new(Vec::with_capacity(
+        PERSON_BACKUP_WRITER_AUTHORITY_DOMAIN.len() + 1 + 64,
+    ));
     input.extend_from_slice(PERSON_BACKUP_WRITER_AUTHORITY_DOMAIN.as_bytes());
     input.push(0);
     input.extend_from_slice(root_key);

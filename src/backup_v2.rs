@@ -7,6 +7,12 @@
 //! All collection key material comes from [`CollectionKeyMaterial`]: the catalog stores the
 //! material's backup-set id and access authority, and object encryption uses its root key. There is
 //! no passphrase-only entry point and no self-reported KDF parameters.
+//!
+//! The legacy `aimail.person-backup.identity-snapshot` profile remains readable through
+//! [`IdentitySnapshot::open`] for pre-Profile archives. Its writer [`IdentitySnapshot::seal`]
+//! is legacy-only and refuses catalogs owned by the collection writer authority. New bound
+//! identity payloads must use [`IdentityPayloadV2`] with
+//! [`IdentitySnapshot::seal_v2_with_binding`] / [`IdentitySnapshot::open_v2_with_binding`].
 
 #![allow(missing_docs)]
 
@@ -23,6 +29,7 @@ use zeroize::Zeroizing;
 
 use crate::PersonId;
 use crate::backup::BackupStoreSnapshot;
+use crate::backup_authorization::{BackupAuthorization, BackupAuthorizationOperation};
 use crate::keyvault_core::crypto::blake2::blake2b256;
 use crate::keyvault_core::crypto::decode_did_key_pubkey;
 use crate::keyvault_core::crypto::ed25519;
@@ -97,6 +104,9 @@ pub enum BackupV2Error {
     /// Serialization failed.
     #[error("backup v2 serialization error: {0}")]
     Serialization(String),
+    /// The legacy store-snapshot identity profile is read-only for bound collections.
+    #[error("legacy identity snapshot profile is not allowed for bound collection writes: {0}")]
+    LegacyIdentityProfile(String),
 }
 
 /// Catalog entry for one immutable identity snapshot.
@@ -388,6 +398,89 @@ fn object_aad(context: &[u8]) -> Vec<u8> {
     aad.extend_from_slice(BACKUP_OBJECT_AAD_DOMAIN);
     aad.extend_from_slice(context);
     aad
+}
+
+fn validate_binding_for_collection(
+    catalog: &BackupCatalog,
+    material: &CollectionKeyMaterial,
+    binding: &BackupAuthorization,
+) -> Result<(), BackupV2Error> {
+    binding.validate().map_err(|error| {
+        BackupV2Error::InvalidPayload(format!("collection binding is invalid: {error}"))
+    })?;
+    if binding.operation != BackupAuthorizationOperation::CollectionBinding {
+        return Err(BackupV2Error::InvalidPayload(
+            "bound identity snapshots require a collection_binding authorization".into(),
+        ));
+    }
+    let writer_authority = material.writer_authority();
+    if binding.backup_set_id != catalog.backup_set_id
+        || binding.backup_set_id != material.backup_set_id()
+    {
+        return Err(BackupV2Error::InvalidPayload(
+            "collection binding backup_set_id does not match the collection".into(),
+        ));
+    }
+    if binding.person_id.as_ref() != Some(&catalog.person_id) {
+        return Err(BackupV2Error::InvalidPayload(
+            "collection binding person_id does not match the catalog".into(),
+        ));
+    }
+    if binding.owner_authority.as_deref() != Some(catalog.owner_authority.as_str())
+        || binding.owner_authority.as_deref() != Some(writer_authority.as_str())
+    {
+        return Err(BackupV2Error::InvalidPayload(
+            "collection binding owner_authority is not the catalog collection writer authority"
+                .into(),
+        ));
+    }
+    if binding.backup_access_authority.as_deref() != Some(catalog.backup_access_authority.as_str())
+    {
+        return Err(BackupV2Error::InvalidPayload(
+            "collection binding backup_access_authority does not match the catalog".into(),
+        ));
+    }
+    if binding.recovery_authority.as_deref() != Some(catalog.recovery_authority.as_str()) {
+        return Err(BackupV2Error::InvalidPayload(
+            "collection binding recovery_authority does not match the catalog".into(),
+        ));
+    }
+    if binding.catalog_salt.as_deref() != Some(catalog.catalog_salt.as_str()) {
+        return Err(BackupV2Error::InvalidPayload(
+            "collection binding catalog_salt does not match the catalog".into(),
+        ));
+    }
+    if binding.catalog_created_at.as_deref() != Some(catalog.created_at.as_str()) {
+        return Err(BackupV2Error::InvalidPayload(
+            "collection binding catalog_created_at does not match the catalog".into(),
+        ));
+    }
+    let salt_text = binding.catalog_salt.as_deref().ok_or_else(|| {
+        BackupV2Error::InvalidPayload("collection binding catalog_salt is missing".into())
+    })?;
+    let salt_bytes = canonical_base64url_decode(salt_text).map_err(|_| {
+        BackupV2Error::InvalidPayload("collection binding catalog_salt is not canonical".into())
+    })?;
+    let salt = <[u8; CATALOG_SALT_BYTES]>::try_from(salt_bytes.as_slice()).map_err(|_| {
+        BackupV2Error::InvalidPayload(
+            "collection binding catalog_salt must decode to 16 bytes".into(),
+        )
+    })?;
+    let initial = BackupCatalog::build(
+        material,
+        salt,
+        catalog.person_id.clone(),
+        catalog.owner_authority.clone(),
+        catalog.recovery_authority.clone(),
+        catalog.created_at.clone(),
+    )?;
+    let initial_digest = initial.catalog_digest()?;
+    if binding.initial_catalog_digest.as_deref() != Some(initial_digest.as_str()) {
+        return Err(BackupV2Error::InvalidPayload(
+            "collection binding initial_catalog_digest does not match the initial catalog".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn derive_object_key(
@@ -970,7 +1063,10 @@ impl BackupCatalog {
         Ok(next)
     }
 
-    /// Seals a new identity snapshot at `catalog_revision + 1` for this catalog.
+    /// Seals a legacy store-snapshot identity at `catalog_revision + 1` for a legacy catalog.
+    ///
+    /// Refused for writer-bound collections; new bound flows must use
+    /// [`BackupCatalog::seal_identity_payload_v2_with_binding`].
     pub fn seal_identity_snapshot(
         &self,
         material: &CollectionKeyMaterial,
@@ -999,6 +1095,17 @@ impl BackupCatalog {
         payload: &IdentityPayloadV2,
     ) -> Result<IdentitySnapshot, BackupV2Error> {
         IdentitySnapshot::seal_v2(self, material, payload)
+    }
+
+    /// Seals a v2 identity payload after validating the signed collection binding authority
+    /// generation. New bound Profile/backup flows MUST use this binding-aware method.
+    pub fn seal_identity_payload_v2_with_binding(
+        &self,
+        material: &CollectionKeyMaterial,
+        binding: &BackupAuthorization,
+        payload: &IdentityPayloadV2,
+    ) -> Result<IdentitySnapshot, BackupV2Error> {
+        IdentitySnapshot::seal_v2_with_binding(self, material, binding, payload)
     }
 
     /// Seals a new private data block at `catalog_revision + 1` for this catalog.
@@ -1134,7 +1241,8 @@ impl Serialize for RecoveryAuthoritySeed {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&base64url_encode(&self.0[..]))
+        let encoded = Zeroizing::new(base64url_encode(&self.0[..]));
+        serializer.serialize_str(encoded.as_str())
     }
 }
 
@@ -1143,16 +1251,18 @@ impl<'de> Deserialize<'de> for RecoveryAuthoritySeed {
     where
         D: Deserializer<'de>,
     {
-        let value = String::deserialize(deserializer)?;
-        let bytes = canonical_base64url_decode(&value).map_err(serde::de::Error::custom)?;
+        let value = Zeroizing::new(String::deserialize(deserializer)?);
+        let bytes = Zeroizing::new(
+            canonical_base64url_decode(value.as_str()).map_err(serde::de::Error::custom)?,
+        );
         if bytes.len() != 32 {
             return Err(serde::de::Error::custom(
                 "recovery_authority_seed must decode to exactly 32 bytes",
             ));
         }
-        let mut seed = [0u8; 32];
+        let mut seed = Zeroizing::new([0u8; 32]);
         seed.copy_from_slice(&bytes);
-        Ok(Self(Zeroizing::new(seed)))
+        Ok(Self(seed))
     }
 }
 
@@ -1188,6 +1298,57 @@ pub struct IdentityPayloadV2 {
     pub person_control_state: PersonControlState,
     /// Current recovery authority Ed25519 seed.
     pub recovery_authority_seed: RecoveryAuthoritySeed,
+}
+
+fn canonical_identity_payload_v2_plaintext(
+    payload: &IdentityPayloadV2,
+) -> Result<Zeroizing<Vec<u8>>, BackupV2Error> {
+    // Build canonical JSON in exact lexicographic key order without ever materialising the
+    // recovery seed in a non-zeroizing `serde_json::Value` or `String`.
+    let pcs = canonical_json(
+        &serde_json::to_value(&payload.person_control_state)
+            .map_err(|error| BackupV2Error::Serialization(error.to_string()))?,
+    );
+    let mut json = Zeroizing::new(String::new());
+    json.push_str("{\"backup_set_id\":");
+    json.push_str(
+        &serde_json::to_string(&payload.backup_set_id)
+            .map_err(|error| BackupV2Error::Serialization(error.to_string()))?,
+    );
+    json.push_str(",\"created_at\":");
+    json.push_str(
+        &serde_json::to_string(&payload.created_at)
+            .map_err(|error| BackupV2Error::Serialization(error.to_string()))?,
+    );
+    json.push_str(",\"host_id\":");
+    json.push_str(
+        &serde_json::to_string(&payload.host_id)
+            .map_err(|error| BackupV2Error::Serialization(error.to_string()))?,
+    );
+    json.push_str(",\"identity_version\":");
+    json.push_str(&payload.identity_version.to_string());
+    if let Some(parent_version) = payload.parent_version {
+        json.push_str(",\"parent_version\":");
+        json.push_str(&parent_version.to_string());
+    }
+    json.push_str(",\"person_control_state\":");
+    json.push_str(&pcs);
+    json.push_str(",\"person_id\":");
+    json.push_str(
+        &serde_json::to_string(payload.person_id.as_str())
+            .map_err(|error| BackupV2Error::Serialization(error.to_string()))?,
+    );
+    json.push_str(",\"profile\":");
+    json.push_str(
+        &serde_json::to_string(&payload.profile)
+            .map_err(|error| BackupV2Error::Serialization(error.to_string()))?,
+    );
+    json.push_str(",\"recovery_authority_seed\":\"");
+    let seed = Zeroizing::new(base64url_encode(&payload.recovery_authority_seed.0[..]));
+    json.push_str(seed.as_str());
+    json.push_str("\"}");
+    let bytes = std::mem::take(&mut *json).into_bytes();
+    Ok(Zeroizing::new(bytes))
 }
 
 impl IdentityPayloadV2 {
@@ -1248,6 +1409,105 @@ impl IdentityPayloadV2 {
         {
             return Err(BackupV2Error::InvalidPayload(
                 "recovery_authority_seed does not derive the PCS recovery_authority".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates this payload against one signed immutable `collection_binding` authorization.
+    ///
+    /// The binding signatures are verified and its Person/Host/HIA/Person-authority, PCS epoch
+    /// and state digest, recovery authority and collection handle must equal this payload and
+    /// its embedded PersonControlState. This is the authority-generation check required before
+    /// exporting or using an identity payload under a bound collection. Chain-currentness of the
+    /// binding and its authorities remain the Backup Service/App responsibility.
+    pub fn validate_against_binding(
+        &self,
+        binding: &BackupAuthorization,
+    ) -> Result<(), BackupV2Error> {
+        self.validate()?;
+        binding.validate().map_err(|error| {
+            BackupV2Error::InvalidPayload(format!("collection binding is invalid: {error}"))
+        })?;
+        if binding.operation != BackupAuthorizationOperation::CollectionBinding {
+            return Err(BackupV2Error::InvalidPayload(
+                "identity payload must be validated against a collection_binding authorization"
+                    .into(),
+            ));
+        }
+        if binding.backup_set_id != self.backup_set_id {
+            return Err(BackupV2Error::InvalidPayload(
+                "identity payload backup_set_id does not match its collection binding".into(),
+            ));
+        }
+        if binding.person_id.as_ref() != Some(&self.person_id) {
+            return Err(BackupV2Error::InvalidPayload(
+                "identity payload person_id does not match its collection binding".into(),
+            ));
+        }
+        if binding.host_id.as_deref() != Some(self.host_id.as_str()) {
+            return Err(BackupV2Error::InvalidPayload(
+                "identity payload host_id does not match its collection binding".into(),
+            ));
+        }
+        if binding.person_authority.as_deref()
+            != Some(
+                self.person_control_state
+                    .active_host
+                    .person_authority
+                    .as_str(),
+            )
+        {
+            return Err(BackupV2Error::InvalidPayload(
+                "identity payload PCS person_authority does not match its collection binding"
+                    .into(),
+            ));
+        }
+        if binding.recovery_authority.as_deref()
+            != Some(self.person_control_state.recovery_authority.as_str())
+        {
+            return Err(BackupV2Error::InvalidPayload(
+                "identity payload PCS recovery_authority does not match its collection binding"
+                    .into(),
+            ));
+        }
+        if binding.host_key_binding_hash.as_deref()
+            != Some(
+                self.person_control_state
+                    .active_host
+                    .host_key_binding_hash
+                    .as_str(),
+            )
+        {
+            return Err(BackupV2Error::InvalidPayload(
+                "identity payload PCS host_key_binding_hash does not match its collection binding"
+                    .into(),
+            ));
+        }
+        if binding.hia_id.as_deref() != Some(self.person_control_state.active_host.hia_id.as_str())
+        {
+            return Err(BackupV2Error::InvalidPayload(
+                "identity payload PCS hia_id does not match its collection binding".into(),
+            ));
+        }
+        if binding.pcs_epoch != Some(self.person_control_state.epoch) {
+            return Err(BackupV2Error::InvalidPayload(
+                "identity payload PCS epoch does not match its collection binding".into(),
+            ));
+        }
+        if binding.pcs_state_digest.as_deref()
+            != Some(self.person_control_state.state_digest.as_str())
+        {
+            return Err(BackupV2Error::InvalidPayload(
+                "identity payload PCS state_digest does not match its collection binding".into(),
+            ));
+        }
+        if let Some(active_backup_set_id) = &self.person_control_state.active_backup_set_id
+            && active_backup_set_id != &binding.backup_set_id
+        {
+            return Err(BackupV2Error::InvalidPayload(
+                "identity payload PCS active_backup_set_id does not match its collection binding"
+                    .into(),
             ));
         }
         Ok(())
@@ -1331,7 +1591,12 @@ impl IdentitySnapshot {
         Ok(())
     }
 
-    /// Seals a complete did-sdk store snapshot at the catalog's next revision.
+    /// Seals a legacy complete did-sdk store snapshot at the catalog's next revision.
+    ///
+    /// This is the legacy archive writer retained for pre-Profile data. It is deliberately
+    /// refused for bound collections whose catalog owner is the collection writer authority;
+    /// those collections must write [`IdentitySnapshot::seal_v2_with_binding`]. Existing old
+    /// archives remain readable through [`IdentitySnapshot::open`].
     #[allow(clippy::too_many_arguments)]
     pub fn seal(
         catalog: &BackupCatalog,
@@ -1344,6 +1609,12 @@ impl IdentitySnapshot {
     ) -> Result<Self, BackupV2Error> {
         catalog.validate_structure()?;
         catalog.verify_material_identity(material)?;
+        if catalog.owner_authority == material.writer_authority() {
+            return Err(BackupV2Error::LegacyIdentityProfile(
+                "legacy identity-snapshot writes are forbidden on writer-bound collections; use seal_v2_with_binding"
+                    .into(),
+            ));
+        }
         let host_id = host_id.into();
         let created_at = created_at.into();
         let catalog_revision = catalog.next_catalog_revision()?;
@@ -1358,12 +1629,14 @@ impl IdentitySnapshot {
             snapshot,
         };
         payload.validate()?;
-        let plaintext = canonical_json(
-            &serde_json::to_value(&payload)
-                .map_err(|error| BackupV2Error::Serialization(error.to_string()))?,
-        )
-        .into_bytes();
-        let digest = content_digest(&plaintext);
+        let plaintext = Zeroizing::new(
+            canonical_json(
+                &serde_json::to_value(&payload)
+                    .map_err(|error| BackupV2Error::Serialization(error.to_string()))?,
+            )
+            .into_bytes(),
+        );
+        let digest = content_digest(&plaintext[..]);
         let size = plaintext.len() as u64;
         let mut nonce_bytes = [0u8; BACKUP_V2_NONCE_LEN];
         getrandom::fill(&mut nonce_bytes)
@@ -1386,7 +1659,7 @@ impl IdentitySnapshot {
         );
         let aad = object_aad(&context);
         let key = derive_object_key(material.root_key(), &context)?;
-        let ciphertext = encrypt_aead(&key, &nonce_bytes, &plaintext, &aad)?;
+        let ciphertext = encrypt_aead(&key, &nonce_bytes, &plaintext[..], &aad)?;
         let snapshot = Self {
             profile: PERSON_BACKUP_OBJECT_PROFILE.into(),
             backup_set_id: catalog.backup_set_id.clone(),
@@ -1405,11 +1678,14 @@ impl IdentitySnapshot {
         Ok(snapshot)
     }
 
-    /// Opens and authenticates this snapshot against `catalog` and the collection key material.
+    /// Opens and authenticates a legacy identity snapshot against `catalog` and the collection
+    /// key material.
     ///
     /// Requires a valid signed catalog, material whose backup-set id and access authority match the
     /// catalog, and an exact matching catalog reference (same host, version, digest, size,
-    /// created_at, parent_version and catalog_revision).
+    /// created_at, parent_version and catalog_revision). This method is the legacy archive read
+    /// path: it accepts only `aimail.person-backup.identity-snapshot` plaintexts and remains
+    /// available for old data. New bound flows must use [`IdentitySnapshot::open_v2_with_binding`].
     pub fn open(
         &self,
         material: &CollectionKeyMaterial,
@@ -1447,11 +1723,11 @@ impl IdentitySnapshot {
         let key = derive_object_key(material.root_key(), &context)?;
         let nonce = decode_nonce(&self.nonce, invalid_snapshot)?;
         let ciphertext = decode_ciphertext(&self.ciphertext, invalid_snapshot)?;
-        let plaintext = decrypt_aead(&key, &nonce, &ciphertext, &aad)?;
-        if content_digest(&plaintext) != self.digest || plaintext.len() as u64 != self.size {
+        let plaintext = Zeroizing::new(decrypt_aead(&key, &nonce, &ciphertext, &aad)?);
+        if content_digest(&plaintext[..]) != self.digest || plaintext.len() as u64 != self.size {
             return Err(BackupV2Error::DigestMismatch);
         }
-        let payload: IdentitySnapshotPayload = serde_json::from_slice(&plaintext)
+        let payload: IdentitySnapshotPayload = serde_json::from_slice(&plaintext[..])
             .map_err(|error| BackupV2Error::InvalidPayload(error.to_string()))?;
         payload.validate()?;
         if payload.backup_set_id != self.backup_set_id
@@ -1471,10 +1747,10 @@ impl IdentitySnapshot {
     /// Seals an allowlisted v2 identity payload using the existing identity envelope, object
     /// key derivation and AAD schedule.
     ///
-    /// This is the bound-collection path: the current catalog must be owner-signed by the
-    /// collection writer authority derived from `material` and must carry that writer as its
-    /// `owner_authority`. The payload must belong to the catalog's collection/Person and its PCS
-    /// recovery authority must equal the catalog's bound recovery authority.
+    /// This lower-level compatibility method checks the catalog/material writer binding but does
+    /// not validate a signed `collection_binding` authorization. New bound App/backup flows MUST
+    /// use [`IdentitySnapshot::seal_v2_with_binding`], which also enforces the payload's exact
+    /// Person/Host/HIA/A/PCS/recovery authority generation.
     pub fn seal_v2(
         catalog: &BackupCatalog,
         material: &CollectionKeyMaterial,
@@ -1502,12 +1778,8 @@ impl IdentitySnapshot {
             ));
         }
         let catalog_revision = catalog.next_catalog_revision()?;
-        let plaintext = canonical_json(
-            &serde_json::to_value(payload)
-                .map_err(|error| BackupV2Error::Serialization(error.to_string()))?,
-        )
-        .into_bytes();
-        let digest = content_digest(&plaintext);
+        let plaintext = canonical_identity_payload_v2_plaintext(payload)?;
+        let digest = content_digest(&plaintext[..]);
         let size = plaintext.len() as u64;
         let mut nonce_bytes = [0u8; BACKUP_V2_NONCE_LEN];
         getrandom::fill(&mut nonce_bytes)
@@ -1530,7 +1802,7 @@ impl IdentitySnapshot {
         );
         let aad = object_aad(&context);
         let key = derive_object_key(material.root_key(), &context)?;
-        let ciphertext = encrypt_aead(&key, &nonce_bytes, &plaintext, &aad)?;
+        let ciphertext = encrypt_aead(&key, &nonce_bytes, &plaintext[..], &aad)?;
         let snapshot = Self {
             profile: PERSON_BACKUP_OBJECT_PROFILE.into(),
             backup_set_id: catalog.backup_set_id.clone(),
@@ -1549,12 +1821,35 @@ impl IdentitySnapshot {
         Ok(snapshot)
     }
 
+    /// Seals a v2 identity payload after validating the signed immutable collection binding
+    /// against the payload, catalog and collection material.
+    ///
+    /// This is the binding-aware Profile/write path. The binding must be an authentic
+    /// `collection_binding` signed by the PCS Person authority and HostKey, and must match the
+    /// payload's Person/Host/HIA/Person-authority/PCS epoch+state-digest/recovery authority and
+    /// collection handle, plus the catalog's writer/access/recovery authorities, salt, creation
+    /// time and initial catalog digest.
+    pub fn seal_v2_with_binding(
+        catalog: &BackupCatalog,
+        material: &CollectionKeyMaterial,
+        binding: &BackupAuthorization,
+        payload: &IdentityPayloadV2,
+    ) -> Result<Self, BackupV2Error> {
+        validate_binding_for_collection(catalog, material, binding)?;
+        payload.validate_against_binding(binding)?;
+        Self::seal_v2(catalog, material, payload)
+    }
+
     /// Opens and authenticates a v2 identity snapshot against a bound collection's signed
     /// catalog and collection material.
     ///
     /// The current catalog must be owner-signed by the collection writer authority, and the
     /// decrypted plaintext MUST be exactly [`IdentityPayloadV2`]. A legacy
     /// `aimail.person-backup.identity-snapshot` payload is rejected by this new path.
+    ///
+    /// This lower-level compatibility method does not validate a signed
+    /// `collection_binding`; new bound read/import flows MUST use
+    /// [`IdentitySnapshot::open_v2_with_binding`].
     pub fn open_v2(
         &self,
         material: &CollectionKeyMaterial,
@@ -1597,11 +1892,11 @@ impl IdentitySnapshot {
         let key = derive_object_key(material.root_key(), &context)?;
         let nonce = decode_nonce(&self.nonce, invalid_snapshot)?;
         let ciphertext = decode_ciphertext(&self.ciphertext, invalid_snapshot)?;
-        let plaintext = decrypt_aead(&key, &nonce, &ciphertext, &aad)?;
-        if content_digest(&plaintext) != self.digest || plaintext.len() as u64 != self.size {
+        let plaintext = Zeroizing::new(decrypt_aead(&key, &nonce, &ciphertext, &aad)?);
+        if content_digest(&plaintext[..]) != self.digest || plaintext.len() as u64 != self.size {
             return Err(BackupV2Error::DigestMismatch);
         }
-        let payload: IdentityPayloadV2 = serde_json::from_slice(&plaintext)
+        let payload: IdentityPayloadV2 = serde_json::from_slice(&plaintext[..])
             .map_err(|error| BackupV2Error::InvalidPayload(error.to_string()))?;
         payload.validate()?;
         if payload.backup_set_id != self.backup_set_id
@@ -1621,6 +1916,23 @@ impl IdentitySnapshot {
                     .into(),
             ));
         }
+        Ok(payload)
+    }
+
+    /// Opens a v2 identity snapshot after validating the signed immutable collection binding
+    /// against the payload, catalog and collection material.
+    ///
+    /// This is the binding-aware Profile/read path. The payload and binding must describe the
+    /// exact same collection/Person/Host/HIA/Person-authority/PCS/recovery authority generation.
+    pub fn open_v2_with_binding(
+        &self,
+        material: &CollectionKeyMaterial,
+        catalog: &BackupCatalog,
+        binding: &BackupAuthorization,
+    ) -> Result<IdentityPayloadV2, BackupV2Error> {
+        validate_binding_for_collection(catalog, material, binding)?;
+        let payload = self.open_v2(material, catalog)?;
+        payload.validate_against_binding(binding)?;
         Ok(payload)
     }
 
@@ -1794,7 +2106,7 @@ impl PrivateDataBlock {
                 .map_err(|error| BackupV2Error::Serialization(error.to_string()))?,
         )
         .into_bytes();
-        let digest = content_digest(&plaintext);
+        let digest = content_digest(&plaintext[..]);
         let size = plaintext.len() as u64;
         let mut nonce_bytes = [0u8; BACKUP_V2_NONCE_LEN];
         getrandom::fill(&mut nonce_bytes)
@@ -1817,7 +2129,7 @@ impl PrivateDataBlock {
         );
         let aad = object_aad(&context);
         let key = derive_object_key(material.root_key(), &context)?;
-        let ciphertext = encrypt_aead(&key, &nonce_bytes, &plaintext, &aad)?;
+        let ciphertext = encrypt_aead(&key, &nonce_bytes, &plaintext[..], &aad)?;
         let block = Self {
             profile: PERSON_BACKUP_OBJECT_PROFILE.into(),
             backup_set_id: catalog.backup_set_id.clone(),
@@ -1876,10 +2188,10 @@ impl PrivateDataBlock {
         let nonce = decode_nonce(&self.nonce, invalid_block)?;
         let ciphertext = decode_ciphertext(&self.ciphertext, invalid_block)?;
         let plaintext = decrypt_aead(&key, &nonce, &ciphertext, &aad)?;
-        if content_digest(&plaintext) != self.digest || plaintext.len() as u64 != self.size {
+        if content_digest(&plaintext[..]) != self.digest || plaintext.len() as u64 != self.size {
             return Err(BackupV2Error::DigestMismatch);
         }
-        let payload: PrivateDataBlockPayload = serde_json::from_slice(&plaintext)
+        let payload: PrivateDataBlockPayload = serde_json::from_slice(&plaintext[..])
             .map_err(|error| BackupV2Error::InvalidPayload(error.to_string()))?;
         payload.validate()?;
         if payload.backup_set_id != self.backup_set_id
@@ -1987,6 +2299,9 @@ mod tests {
     use std::sync::OnceLock;
 
     use crate::backup::PERSON_BACKUP_STORE_SNAPSHOT_PROFILE;
+    use crate::backup_authorization::{
+        BackupAuthorization, BackupAuthorizationOperation, PERSON_BACKUP_AUTHORIZATION_PROFILE,
+    };
     use crate::host::host_id_from_key_seed;
     use crate::person_control::PersonActiveHost;
     use crate::recovery_factor::KUnlock;
@@ -2095,6 +2410,91 @@ mod tests {
             did_records: Vec::new(),
             active_identity: None,
         }
+    }
+
+    fn legacy_catalog() -> BackupCatalog {
+        let material = material();
+        let owner_seed = [0x71; 32];
+        let owner = did(&owner_seed);
+        let mut catalog = BackupCatalog::build(
+            material,
+            CATALOG_SALT,
+            person_id(),
+            owner.clone(),
+            did(&R_SEED),
+            CREATED_AT,
+        )
+        .unwrap();
+        let input = catalog.owner_signing_input().unwrap();
+        catalog
+            .seal(&owner, &sign_with_seed_bytes(&owner_seed, &input))
+            .unwrap();
+        catalog
+    }
+
+    fn collection_binding_for(catalog: &BackupCatalog) -> BackupAuthorization {
+        let material = material();
+        let pcs = person_control_state();
+        let initial = BackupCatalog::build(
+            material,
+            CATALOG_SALT,
+            person_id(),
+            material.writer_authority(),
+            did(&R_SEED),
+            catalog.created_at.clone(),
+        )
+        .unwrap();
+        let binding = BackupAuthorization {
+            profile: PERSON_BACKUP_AUTHORIZATION_PROFILE.to_string(),
+            operation: BackupAuthorizationOperation::CollectionBinding,
+            backup_set_id: material.backup_set_id().to_string(),
+            nonce: "11".repeat(32),
+            issued_at: 1_000_000,
+            person_id: Some(person_id()),
+            person_authority: Some(pcs.active_host.person_authority.clone()),
+            recovery_authority: Some(pcs.recovery_authority.clone()),
+            host_id: Some(pcs.active_host.host_id.clone()),
+            host_key_binding_hash: Some(pcs.active_host.host_key_binding_hash.clone()),
+            hia_id: Some(pcs.active_host.hia_id.clone()),
+            pcs_epoch: Some(pcs.epoch),
+            pcs_state_digest: Some(pcs.state_digest.clone()),
+            owner_authority: Some(material.writer_authority()),
+            backup_access_authority: Some(material.access_authority().to_string()),
+            catalog_salt: Some(base64url_encode(&CATALOG_SALT)),
+            catalog_created_at: Some(catalog.created_at.clone()),
+            initial_catalog_digest: Some(initial.catalog_digest().unwrap()),
+            collection_binding_digest: None,
+            capability: None,
+            method: None,
+            target: None,
+            body_digest: None,
+            payload_class: None,
+            object_ref: None,
+            person_authority_signature: None,
+            host_key_signature: None,
+            capability_signature: None,
+        };
+        binding
+            .sign_person_authority(&A_SEED)
+            .unwrap()
+            .sign_host_key(&HOST_SEED)
+            .unwrap()
+    }
+
+    fn resign_binding(mut binding: BackupAuthorization) -> BackupAuthorization {
+        binding.person_authority_signature = None;
+        binding.host_key_signature = None;
+        binding.capability_signature = None;
+        binding
+            .sign_person_authority(&A_SEED)
+            .unwrap()
+            .sign_host_key(&HOST_SEED)
+            .unwrap()
+    }
+
+    fn rehash_payload(payload: &mut IdentityPayloadV2) {
+        payload.person_control_state.state_digest =
+            payload.person_control_state.compute_state_digest().unwrap();
     }
 
     fn collect_keys(value: &Value, keys: &mut BTreeSet<String>) {
@@ -2257,6 +2657,99 @@ mod tests {
     }
 
     #[test]
+    fn identity_payload_v2_canonical_plaintext_and_binding_authority_generation() {
+        for test_payload in [payload(1, None), payload(2, Some(1))] {
+            let expected =
+                canonical_json(&serde_json::to_value(&test_payload).unwrap()).into_bytes();
+            let actual = canonical_identity_payload_v2_plaintext(&test_payload).unwrap();
+            assert_eq!(&actual[..], expected.as_slice());
+        }
+
+        let catalog = bound_catalog();
+        let binding = collection_binding_for(&catalog);
+        binding.validate().unwrap();
+        let original = payload(1, None);
+        original.validate_against_binding(&binding).unwrap();
+
+        let mut stale_authority = original.clone();
+        stale_authority
+            .person_control_state
+            .active_host
+            .person_authority = did(&[0x71; 32]);
+        rehash_payload(&mut stale_authority);
+        assert!(stale_authority.validate().is_ok());
+        assert!(stale_authority.validate_against_binding(&binding).is_err());
+
+        let mut stale_host = original.clone();
+        let new_host = did(&[0x72; 32]);
+        stale_host.host_id = new_host.clone();
+        stale_host.person_control_state.active_host.host_id = new_host;
+        rehash_payload(&mut stale_host);
+        assert!(stale_host.validate().is_ok());
+        assert!(stale_host.validate_against_binding(&binding).is_err());
+
+        let mut stale_hia = original.clone();
+        stale_hia.person_control_state.active_host.hia_id = format!("0x{}", "99".repeat(32));
+        rehash_payload(&mut stale_hia);
+        assert!(stale_hia.validate().is_ok());
+        assert!(stale_hia.validate_against_binding(&binding).is_err());
+
+        let mut stale_host_key_binding = original.clone();
+        stale_host_key_binding
+            .person_control_state
+            .active_host
+            .host_key_binding_hash = format!("blake2b:{}", "66".repeat(32));
+        rehash_payload(&mut stale_host_key_binding);
+        assert!(stale_host_key_binding.validate().is_ok());
+        assert!(
+            stale_host_key_binding
+                .validate_against_binding(&binding)
+                .is_err()
+        );
+
+        let mut stale_epoch = original.clone();
+        stale_epoch.person_control_state.epoch = 2;
+        stale_epoch.person_control_state.previous_state_digest =
+            Some(format!("blake2b:{}", "88".repeat(32)));
+        rehash_payload(&mut stale_epoch);
+        assert!(stale_epoch.validate().is_ok());
+        assert!(stale_epoch.validate_against_binding(&binding).is_err());
+
+        let mut stale_recovery = original.clone();
+        let new_recovery_seed = [0x74; 32];
+        stale_recovery.recovery_authority_seed =
+            RecoveryAuthoritySeed::from_seed_bytes(new_recovery_seed);
+        stale_recovery.person_control_state.recovery_authority = did(&new_recovery_seed);
+        rehash_payload(&mut stale_recovery);
+        assert!(stale_recovery.validate().is_ok());
+        assert!(stale_recovery.validate_against_binding(&binding).is_err());
+
+        let mut stale_state_binding = binding.clone();
+        stale_state_binding.pcs_state_digest = Some(format!("blake2b:{}", "77".repeat(32)));
+        let stale_state_binding = resign_binding(stale_state_binding);
+        stale_state_binding.validate().unwrap();
+        assert!(
+            original
+                .validate_against_binding(&stale_state_binding)
+                .is_err()
+        );
+
+        let mut other_collection = binding.clone();
+        other_collection.backup_set_id = base64url_encode(&[0x99; 32]);
+        let other_collection = resign_binding(other_collection);
+        other_collection.validate().unwrap();
+        assert!(
+            original
+                .validate_against_binding(&other_collection)
+                .is_err()
+        );
+
+        let mut unsigned_drift = binding;
+        unsigned_drift.pcs_state_digest = Some(format!("blake2b:{}", "55".repeat(32)));
+        assert!(original.validate_against_binding(&unsigned_drift).is_err());
+    }
+
+    #[test]
     fn identity_payload_v2_seal_open_roundtrip_and_legacy_refusal() {
         let material = material();
         let catalog = bound_catalog();
@@ -2265,26 +2758,73 @@ mod tests {
             material.writer_authority(),
             "bound catalog owner must be the collection writer authority"
         );
+        let binding = collection_binding_for(&catalog);
+        binding.validate().unwrap();
         let payload = payload(1, None);
-        let snapshot = IdentitySnapshot::seal_v2(&catalog, material, &payload).unwrap();
+        payload.validate_against_binding(&binding).unwrap();
+        let snapshot = catalog
+            .seal_identity_payload_v2_with_binding(material, &binding, &payload)
+            .unwrap();
         assert_eq!(snapshot.profile, PERSON_BACKUP_OBJECT_PROFILE);
         assert_eq!(snapshot.catalog_revision, 2);
         assert_eq!(snapshot.parent_version, None);
 
         let mut catalog_with_snapshot = catalog.append_identity_snapshot(&snapshot).unwrap();
         sign_catalog_with_writer(&mut catalog_with_snapshot);
-        let opened = snapshot.open_v2(material, &catalog_with_snapshot).unwrap();
+        let opened = snapshot
+            .open_v2_with_binding(material, &catalog_with_snapshot, &binding)
+            .unwrap();
         assert_eq!(opened, payload);
         assert_eq!(
             opened.recovery_authority_seed.recovery_authority_did_key(),
             opened.person_control_state.recovery_authority
         );
 
+        let mut stale_authority = payload.clone();
+        stale_authority
+            .person_control_state
+            .active_host
+            .person_authority = did(&[0x71; 32]);
+        rehash_payload(&mut stale_authority);
+        assert!(
+            catalog
+                .seal_identity_payload_v2_with_binding(material, &binding, &stale_authority)
+                .is_err()
+        );
+
+        let mut wrong_binding_owner = binding.clone();
+        wrong_binding_owner.owner_authority = Some(did(&[0x75; 32]));
+        let wrong_binding_owner = resign_binding(wrong_binding_owner);
+        assert!(
+            catalog
+                .seal_identity_payload_v2_with_binding(material, &wrong_binding_owner, &payload)
+                .is_err()
+        );
+
+        let mut wrong_initial_catalog = binding.clone();
+        wrong_initial_catalog.initial_catalog_digest = Some(format!("blake2b:{}", "33".repeat(32)));
+        let wrong_initial_catalog = resign_binding(wrong_initial_catalog);
+        assert!(
+            catalog
+                .seal_identity_payload_v2_with_binding(material, &wrong_initial_catalog, &payload)
+                .is_err()
+        );
+
+        let mut stale_open_binding = binding.clone();
+        stale_open_binding.pcs_state_digest = Some(format!("blake2b:{}", "44".repeat(32)));
+        let stale_open_binding = resign_binding(stale_open_binding);
+        assert!(
+            snapshot
+                .open_v2_with_binding(material, &catalog_with_snapshot, &stale_open_binding)
+                .is_err()
+        );
+
         // The legacy reader must not accept a v2 payload either.
         assert!(snapshot.open(material, &catalog_with_snapshot).is_err());
 
-        // A legacy-profile snapshot cannot be opened through the new v2 path.
-        let legacy_catalog = bound_catalog();
+        // The legacy profile remains writable only for legacy (non-writer-bound) catalogs and
+        // readable through the legacy archive reader.
+        let legacy_catalog = legacy_catalog();
         let legacy = IdentitySnapshot::seal(
             &legacy_catalog,
             material,
@@ -2295,10 +2835,47 @@ mod tests {
             legacy_snapshot(),
         )
         .unwrap();
+        let legacy_owner = did(&[0x71; 32]);
         let mut legacy_catalog = legacy_catalog.append_identity_snapshot(&legacy).unwrap();
-        sign_catalog_with_writer(&mut legacy_catalog);
+        let legacy_input = legacy_catalog.owner_signing_input().unwrap();
+        legacy_catalog
+            .seal(
+                &legacy_owner,
+                &sign_with_seed_bytes(&[0x71; 32], &legacy_input),
+            )
+            .unwrap();
+        assert!(legacy.open(material, &legacy_catalog).is_ok());
+
+        // Old profiles can never be written through a writer-bound catalog.
         assert!(matches!(
-            legacy.open_v2(material, &legacy_catalog),
+            IdentitySnapshot::seal(
+                &catalog,
+                material,
+                did(&HOST_SEED),
+                1,
+                None,
+                CREATED_AT,
+                legacy_snapshot(),
+            ),
+            Err(BackupV2Error::LegacyIdentityProfile(_))
+        ));
+        assert!(matches!(
+            catalog.seal_identity_snapshot(
+                material,
+                did(&HOST_SEED),
+                1,
+                None,
+                CREATED_AT,
+                legacy_snapshot(),
+            ),
+            Err(BackupV2Error::LegacyIdentityProfile(_))
+        ));
+
+        // A legacy-profile snapshot cannot be opened through the binding-aware v2 path.
+        let mut bound_with_legacy = catalog.append_identity_snapshot(&legacy).unwrap();
+        sign_catalog_with_writer(&mut bound_with_legacy);
+        assert!(matches!(
+            legacy.open_v2_with_binding(material, &bound_with_legacy, &binding),
             Err(BackupV2Error::InvalidPayload(_))
         ));
 
@@ -2310,7 +2887,11 @@ mod tests {
         recovery_catalog
             .seal(&did(&R_SEED), &recovery_signature)
             .unwrap();
-        assert!(snapshot.open_v2(material, &recovery_catalog).is_err());
+        assert!(
+            snapshot
+                .open_v2_with_binding(material, &recovery_catalog, &binding)
+                .is_err()
+        );
 
         // A valid owner signature by a non-writer authority is not accepted by the new
         // writer-only path.

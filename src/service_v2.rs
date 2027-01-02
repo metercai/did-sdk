@@ -6903,13 +6903,15 @@ mod tests {
 
     fn activation_receipt(
         fixture: &EnrollmentFixture,
-        _state_version: u64,
-        _audit_id: u64,
+        state_version: u64,
+        audit_id: u64,
     ) -> HostProof {
         let payload = HostEnrollmentActivationReceiptPayload {
             person_control_state: PersonControlState::initial(&fixture.initial_body).unwrap(),
             host_claim: active_claim(fixture),
             host_identity_anchor: fixture.hia.clone(),
+            state_version,
+            audit_id,
         };
         HostProof::sign(
             serde_json::to_value(payload).unwrap(),
@@ -7918,10 +7920,28 @@ mod tests {
             .unwrap();
         assert_eq!(payload.host_identity_anchor, fixture.hia);
         assert_eq!(payload.host_claim.person_id, PERSON_ID);
+        assert_eq!(payload.state_version, 300);
+        assert_eq!(payload.audit_id, 400);
         let stored_payload = response
             .verify_activation_receipt_stored_replay(&trusted_chain(), &nonce(0x61))
             .unwrap();
         assert_eq!(stored_payload, payload);
+        let replayed_proof = HostProof::sign(
+            serde_json::to_value(&payload).unwrap(),
+            HOST_ENROLLMENT_ACTIVATION_RECEIPT_PROOF_DOMAIN,
+            &nonce(0x61),
+            350,
+            &s(CHAIN),
+        )
+        .unwrap();
+        let mut replay_response = response.clone();
+        replay_response.activation_receipt = Some(replayed_proof);
+        let replayed = replay_response
+            .verify_activation_receipt_stored_replay(&trusted_chain(), &nonce(0x61))
+            .unwrap();
+        assert_eq!(replayed, payload);
+        assert_eq!(replayed.state_version, 300);
+        assert_eq!(replayed.audit_id, 400);
         response
             .verify_activation_receipt_fresh(&trusted_chain(), &nonce(0x61), 300)
             .unwrap();

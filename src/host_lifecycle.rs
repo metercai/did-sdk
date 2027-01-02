@@ -4549,11 +4549,27 @@ pub struct HostEnrollmentActivationReceiptPayload {
     pub host_claim: HostClaim,
     /// Complete signed HIA v3 created at the reserved ID.
     pub host_identity_anchor: HostIdentityAnchorV3,
+    /// Committed state version of the original activation transaction (`1..=2^63-1`).
+    pub state_version: u64,
+    /// Committed successful audit ID of the original activation transaction (`1..=2^63-1`).
+    pub audit_id: u64,
 }
 
 impl HostEnrollmentActivationReceiptPayload {
     /// Validate the closed payload and cross-check the epoch-1 active PCS, claim and HIA.
     pub fn validate(&self) -> Result<(), HostLifecycleError> {
+        if self.state_version == 0 || self.state_version > i64::MAX as u64 {
+            return Err(invalid(
+                "state_version",
+                "must be in the positive signed-64-bit range 1..=2^63-1",
+            ));
+        }
+        if self.audit_id == 0 || self.audit_id > i64::MAX as u64 {
+            return Err(invalid(
+                "audit_id",
+                "must be in the positive signed-64-bit range 1..=2^63-1",
+            ));
+        }
         self.person_control_state.validate()?;
         self.host_claim.validate()?;
         self.host_identity_anchor.validate()?;
@@ -6369,6 +6385,8 @@ mod tests {
                 .unwrap(),
             host_claim: active_claim(&f),
             host_identity_anchor: f.hia.clone(),
+            state_version: 300,
+            audit_id: 400,
         };
         activation_payload.validate().unwrap();
         let activation_proof = sign_chain_proof(
@@ -6384,6 +6402,85 @@ mod tests {
         )
         .unwrap();
         assert_eq!(got, activation_payload);
+        assert_eq!(got.state_version, 300);
+        assert_eq!(got.audit_id, 400);
+
+        // A re-signed proof for the same original payload (new attested_at) retains the
+        // original activation state version/audit ID; those fields are covered by the proof.
+        let replayed_proof = sign_chain_proof(
+            serde_json::to_value(&activation_payload).unwrap(),
+            HOST_ENROLLMENT_ACTIVATION_RECEIPT_PROOF_DOMAIN,
+            &nonce(0x11),
+            2200,
+        );
+        let replayed = HostEnrollmentActivationReceiptPayload::verify_proof(
+            &replayed_proof,
+            &trusted,
+            &nonce(0x11),
+        )
+        .unwrap();
+        assert_eq!(replayed, activation_payload);
+        assert_eq!(replayed.state_version, 300);
+        assert_eq!(replayed.audit_id, 400);
+
+        let mut tampered_proof = activation_proof.clone();
+        tampered_proof.payload["state_version"] = json!(301);
+        assert!(
+            HostEnrollmentActivationReceiptPayload::verify_proof(
+                &tampered_proof,
+                &trusted,
+                &nonce(0x11)
+            )
+            .is_err()
+        );
+        let mut zero_state = activation_payload.clone();
+        zero_state.state_version = 0;
+        assert!(zero_state.validate().is_err());
+        let mut zero_audit = activation_payload.clone();
+        zero_audit.audit_id = 0;
+        assert!(zero_audit.validate().is_err());
+        let mut max_metadata = activation_payload.clone();
+        max_metadata.state_version = i64::MAX as u64;
+        max_metadata.audit_id = i64::MAX as u64;
+        max_metadata.validate().unwrap();
+        let mut too_large_state = activation_payload.clone();
+        too_large_state.state_version = i64::MAX as u64 + 1;
+        assert!(too_large_state.validate().is_err());
+        let mut too_large_audit = activation_payload.clone();
+        too_large_audit.audit_id = i64::MAX as u64 + 1;
+        assert!(too_large_audit.validate().is_err());
+        let mut missing_state = serde_json::to_value(&activation_payload).unwrap();
+        missing_state
+            .as_object_mut()
+            .unwrap()
+            .remove("state_version");
+        assert!(
+            serde_json::from_value::<HostEnrollmentActivationReceiptPayload>(missing_state)
+                .is_err()
+        );
+        let mut null_audit = serde_json::to_value(&activation_payload).unwrap();
+        null_audit["audit_id"] = Value::Null;
+        assert!(
+            serde_json::from_value::<HostEnrollmentActivationReceiptPayload>(null_audit).is_err()
+        );
+        let mut above_bound = serde_json::to_value(&activation_payload).unwrap();
+        above_bound["state_version"] = json!(i64::MAX as u64 + 1);
+        assert!(
+            serde_json::from_value::<HostEnrollmentActivationReceiptPayload>(above_bound)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+        let mut negative = serde_json::to_value(&activation_payload).unwrap();
+        negative["audit_id"] = json!(-1);
+        assert!(
+            serde_json::from_value::<HostEnrollmentActivationReceiptPayload>(negative).is_err()
+        );
+        let mut non_integer = serde_json::to_value(&activation_payload).unwrap();
+        non_integer["audit_id"] = json!(1.5);
+        assert!(
+            serde_json::from_value::<HostEnrollmentActivationReceiptPayload>(non_integer).is_err()
+        );
 
         let m = migration_fixture();
         let source_claim = HostClaim {
