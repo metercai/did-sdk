@@ -13,6 +13,7 @@ pub mod config;
 pub mod email_binding_vc;
 pub mod error;
 pub mod host;
+pub mod host_lifecycle;
 pub mod issuance_policy;
 pub mod issuance_v2;
 pub mod keyvault_core;
