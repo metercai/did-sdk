@@ -18,6 +18,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+#[cfg(test)]
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
@@ -25,7 +29,7 @@ use hkdf::Hkdf;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::Sha256;
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::PersonId;
 use crate::backup::BackupStoreSnapshot;
@@ -1190,46 +1194,108 @@ where
 
 /// 32-byte Ed25519 seed of the current Person recovery authority carried by identity payload v2.
 ///
-/// The seed is held in zeroizing memory and rendered as a canonical unpadded base64url string
-/// only when the allowlisted identity payload itself is serialized. `Debug` is redacted and the
-/// bytes are never exposed directly; restoration obtains a zeroizing copy explicitly with
-/// [`RecoveryAuthoritySeed::copy_for_recovery`].
-pub struct RecoveryAuthoritySeed(Zeroizing<[u8; 32]>);
+/// The seed is held in zeroizing memory and is intentionally not `Clone`. It exposes no raw-byte
+/// accessor and no standalone `Serialize`/`Deserialize` implementation. It may be moved into a
+/// recovery import seed/context or moved into [`IdentityPayloadV2`], whose private wire
+/// serialization is the only encoded representation. `Debug` is redacted.
+///
+/// ```compile_fail
+/// use did_sdk::backup_v2::RecoveryAuthoritySeed;
+/// fn require_clone<T: Clone>() {}
+/// fn duplicate() {
+///     require_clone::<RecoveryAuthoritySeed>();
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use did_sdk::backup_v2::RecoveryAuthoritySeed;
+/// fn copy(seed: RecoveryAuthoritySeed) {
+///     let _ = seed.copy_for_recovery();
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use did_sdk::backup_v2::RecoveryAuthoritySeed;
+/// fn standalone_serialize(seed: RecoveryAuthoritySeed) {
+///     let _ = serde_json::to_string(&seed);
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use did_sdk::backup_v2::RecoveryAuthoritySeed;
+/// fn standalone_deserialize() {
+///     let _ = serde_json::from_str::<RecoveryAuthoritySeed>("\"AAAA\"");
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use did_sdk::backup_v2::RecoveryAuthoritySeed;
+/// fn raw_constructor() {
+///     let _ = RecoveryAuthoritySeed::from_seed_bytes([0u8; 32]);
+/// }
+/// ```
+pub struct RecoveryAuthoritySeed {
+    bytes: Option<Zeroizing<[u8; 32]>>,
+    #[cfg(test)]
+    zeroized: Arc<AtomicBool>,
+}
 
 impl RecoveryAuthoritySeed {
-    /// Wraps the current recovery authority's 32-byte Ed25519 seed.
+    /// Wraps the current recovery authority's 32-byte Ed25519 seed for internal receipt from the
+    /// Profile vault or identity payload.
     #[must_use]
-    pub fn from_seed_bytes(seed: [u8; 32]) -> Self {
-        Self(Zeroizing::new(seed))
+    pub(crate) fn from_seed_bytes(seed: [u8; 32]) -> Self {
+        Self::from_zeroizing(Zeroizing::new(seed))
     }
 
-    /// Copies the seed for an explicit foreground recovery/import context.
-    #[must_use]
-    pub fn copy_for_recovery(&self) -> Zeroizing<[u8; 32]> {
-        Zeroizing::new(*self.0)
+    fn from_zeroizing(bytes: Zeroizing<[u8; 32]>) -> Self {
+        Self {
+            bytes: Some(bytes),
+            #[cfg(test)]
+            zeroized: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// Consumes the seed into a zeroizing import allocation without copying it.
-    pub(crate) fn into_recovery_bytes(self) -> Zeroizing<[u8; 32]> {
-        self.0
+    pub(crate) fn into_recovery_bytes(mut self) -> Zeroizing<[u8; 32]> {
+        match self.bytes.take() {
+            Some(bytes) => bytes,
+            None => unreachable!("RecoveryAuthoritySeed must still own its seed bytes"),
+        }
     }
 
     /// Public Ed25519 `did:key` derived from this seed.
     #[must_use]
     pub fn recovery_authority_did_key(&self) -> String {
-        crate::crypto::encode_did_key(&crate::crypto::ed25519::public_key_from_seed(&self.0))
+        crate::crypto::encode_did_key(&crate::crypto::ed25519::public_key_from_seed(self.bytes()))
+    }
+
+    fn bytes(&self) -> &[u8; 32] {
+        match self.bytes.as_deref() {
+            Some(bytes) => bytes,
+            None => unreachable!("RecoveryAuthoritySeed must still own its seed bytes"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn zeroization_probe(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.zeroized)
     }
 }
 
-impl Clone for RecoveryAuthoritySeed {
-    fn clone(&self) -> Self {
-        Self(self.copy_for_recovery())
+impl Drop for RecoveryAuthoritySeed {
+    fn drop(&mut self) {
+        if let Some(mut bytes) = self.bytes.take() {
+            bytes.zeroize();
+            #[cfg(test)]
+            self.zeroized.store(true, Ordering::SeqCst);
+        }
     }
 }
 
 impl PartialEq for RecoveryAuthoritySeed {
     fn eq(&self, other: &Self) -> bool {
-        self.0[..] == other.0[..]
+        self.bytes() == other.bytes()
     }
 }
 
@@ -1241,33 +1307,44 @@ impl fmt::Debug for RecoveryAuthoritySeed {
     }
 }
 
-impl Serialize for RecoveryAuthoritySeed {
+fn encode_recovery_authority_seed(seed: &RecoveryAuthoritySeed) -> Zeroizing<String> {
+    Zeroizing::new(base64url_encode(&seed.bytes()[..]))
+}
+
+fn decode_recovery_authority_seed(value: &str) -> Result<RecoveryAuthoritySeed, String> {
+    let bytes =
+        Zeroizing::new(canonical_base64url_decode(value).map_err(|error| error.to_string())?);
+    if bytes.len() != 32 {
+        return Err("recovery_authority_seed must decode to exactly 32 bytes".into());
+    }
+    let mut seed = Zeroizing::new([0u8; 32]);
+    seed.copy_from_slice(&bytes);
+    Ok(RecoveryAuthoritySeed::from_zeroizing(seed))
+}
+
+struct PrivateRecoverySeedRef<'a>(&'a RecoveryAuthoritySeed);
+
+impl Serialize for PrivateRecoverySeedRef<'_> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        let encoded = Zeroizing::new(base64url_encode(&self.0[..]));
+        let encoded = encode_recovery_authority_seed(self.0);
         serializer.serialize_str(encoded.as_str())
     }
 }
 
-impl<'de> Deserialize<'de> for RecoveryAuthoritySeed {
+struct PrivateRecoverySeed(RecoveryAuthoritySeed);
+
+impl<'de> Deserialize<'de> for PrivateRecoverySeed {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
         let value = Zeroizing::new(String::deserialize(deserializer)?);
-        let bytes = Zeroizing::new(
-            canonical_base64url_decode(value.as_str()).map_err(serde::de::Error::custom)?,
-        );
-        if bytes.len() != 32 {
-            return Err(serde::de::Error::custom(
-                "recovery_authority_seed must decode to exactly 32 bytes",
-            ));
-        }
-        let mut seed = Zeroizing::new([0u8; 32]);
-        seed.copy_from_slice(&bytes);
-        Ok(Self(seed))
+        decode_recovery_authority_seed(value.as_str())
+            .map(Self)
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -1277,8 +1354,19 @@ impl<'de> Deserialize<'de> for RecoveryAuthoritySeed {
 /// and the current recovery authority's seed. It never carries HostSeed, HostKey material,
 /// HostState, Person authority A material, K_unlock, addresses, Provider/Service credentials or
 /// mail/Profile data.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+///
+/// This payload is intentionally not `Clone`; the seed it owns cannot be duplicated. Its
+/// `Serialize`/`Deserialize` implementations exist for the encrypted identity-payload wire only
+/// and serialize the seed through a private field wrapper.
+///
+/// ```compile_fail
+/// use did_sdk::backup_v2::IdentityPayloadV2;
+/// fn require_clone<T: Clone>() {}
+/// fn duplicate() {
+///     require_clone::<IdentityPayloadV2>();
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
 pub struct IdentityPayloadV2 {
     /// Always [`PERSON_BACKUP_IDENTITY_PAYLOAD_V2_PROFILE`].
     pub profile: String,
@@ -1291,11 +1379,6 @@ pub struct IdentityPayloadV2 {
     /// Positive identity version.
     pub identity_version: u64,
     /// Prior latest version; omitted for version 1 and present for later versions.
-    #[serde(
-        default,
-        deserialize_with = "deserialize_present",
-        skip_serializing_if = "Option::is_none"
-    )]
     pub parent_version: Option<u64>,
     /// Snapshot creation time (RFC3339).
     pub created_at: String,
@@ -1303,6 +1386,75 @@ pub struct IdentityPayloadV2 {
     pub person_control_state: PersonControlState,
     /// Current recovery authority Ed25519 seed.
     pub recovery_authority_seed: RecoveryAuthoritySeed,
+}
+
+#[derive(Serialize)]
+struct IdentityPayloadV2WireRef<'a> {
+    profile: &'a str,
+    backup_set_id: &'a str,
+    person_id: &'a PersonId,
+    host_id: &'a str,
+    identity_version: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_version: Option<u64>,
+    created_at: &'a str,
+    person_control_state: &'a PersonControlState,
+    recovery_authority_seed: PrivateRecoverySeedRef<'a>,
+}
+
+impl Serialize for IdentityPayloadV2 {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        IdentityPayloadV2WireRef {
+            profile: &self.profile,
+            backup_set_id: &self.backup_set_id,
+            person_id: &self.person_id,
+            host_id: &self.host_id,
+            identity_version: self.identity_version,
+            parent_version: self.parent_version,
+            created_at: &self.created_at,
+            person_control_state: &self.person_control_state,
+            recovery_authority_seed: PrivateRecoverySeedRef(&self.recovery_authority_seed),
+        }
+        .serialize(serializer)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityPayloadV2Wire {
+    profile: String,
+    backup_set_id: String,
+    person_id: PersonId,
+    host_id: String,
+    identity_version: u64,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    parent_version: Option<u64>,
+    created_at: String,
+    person_control_state: PersonControlState,
+    recovery_authority_seed: PrivateRecoverySeed,
+}
+
+impl<'de> Deserialize<'de> for IdentityPayloadV2 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = IdentityPayloadV2Wire::deserialize(deserializer)?;
+        Ok(Self {
+            profile: wire.profile,
+            backup_set_id: wire.backup_set_id,
+            person_id: wire.person_id,
+            host_id: wire.host_id,
+            identity_version: wire.identity_version,
+            parent_version: wire.parent_version,
+            created_at: wire.created_at,
+            person_control_state: wire.person_control_state,
+            recovery_authority_seed: wire.recovery_authority_seed.0,
+        })
+    }
 }
 
 fn canonical_identity_payload_v2_plaintext(
@@ -1349,7 +1501,7 @@ fn canonical_identity_payload_v2_plaintext(
             .map_err(|error| BackupV2Error::Serialization(error.to_string()))?,
     );
     json.push_str(",\"recovery_authority_seed\":\"");
-    let seed = Zeroizing::new(base64url_encode(&payload.recovery_authority_seed.0[..]));
+    let seed = encode_recovery_authority_seed(&payload.recovery_authority_seed);
     json.push_str(seed.as_str());
     json.push_str("\"}");
     let bytes = std::mem::take(&mut *json).into_bytes();
@@ -2302,6 +2454,7 @@ mod tests {
 
     use super::*;
     use std::sync::OnceLock;
+    use std::sync::atomic::Ordering;
 
     use crate::backup::PERSON_BACKUP_STORE_SNAPSHOT_PROFILE;
     use crate::backup_authorization::{
@@ -2526,10 +2679,7 @@ mod tests {
                 .recovery_authority_did_key(),
             did(&R_SEED)
         );
-        assert_eq!(
-            &payload_v2.recovery_authority_seed.copy_for_recovery()[..],
-            &R_SEED[..]
-        );
+        assert_eq!(&payload_v2.recovery_authority_seed.bytes()[..], &R_SEED[..]);
 
         let value = serde_json::to_value(&payload_v2).unwrap();
         let keys: BTreeSet<&str> = value
@@ -2629,6 +2779,21 @@ mod tests {
     }
 
     #[test]
+    fn recovery_seed_and_identity_payload_zeroize_on_drop() {
+        let seed = RecoveryAuthoritySeed::from_seed_bytes([0x5a; 32]);
+        let seed_probe = seed.zeroization_probe();
+        assert!(!seed_probe.load(Ordering::SeqCst));
+        drop(seed);
+        assert!(seed_probe.load(Ordering::SeqCst));
+
+        let payload = payload(1, None);
+        let payload_probe = payload.recovery_authority_seed.zeroization_probe();
+        assert!(!payload_probe.load(Ordering::SeqCst));
+        drop(payload);
+        assert!(payload_probe.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn identity_payload_v2_rejects_seed_and_pcs_mismatches() {
         let mut wrong_seed = payload(1, None);
         wrong_seed.recovery_authority_seed = RecoveryAuthoritySeed::from_seed_bytes([0x44; 32]);
@@ -2676,7 +2841,7 @@ mod tests {
         let original = payload(1, None);
         original.validate_against_binding(&binding).unwrap();
 
-        let mut stale_authority = original.clone();
+        let mut stale_authority = payload(1, None);
         stale_authority
             .person_control_state
             .active_host
@@ -2685,7 +2850,7 @@ mod tests {
         assert!(stale_authority.validate().is_ok());
         assert!(stale_authority.validate_against_binding(&binding).is_err());
 
-        let mut stale_host = original.clone();
+        let mut stale_host = payload(1, None);
         let new_host = did(&[0x72; 32]);
         stale_host.host_id = new_host.clone();
         stale_host.person_control_state.active_host.host_id = new_host;
@@ -2693,13 +2858,13 @@ mod tests {
         assert!(stale_host.validate().is_ok());
         assert!(stale_host.validate_against_binding(&binding).is_err());
 
-        let mut stale_hia = original.clone();
+        let mut stale_hia = payload(1, None);
         stale_hia.person_control_state.active_host.hia_id = format!("0x{}", "99".repeat(32));
         rehash_payload(&mut stale_hia);
         assert!(stale_hia.validate().is_ok());
         assert!(stale_hia.validate_against_binding(&binding).is_err());
 
-        let mut stale_host_key_binding = original.clone();
+        let mut stale_host_key_binding = payload(1, None);
         stale_host_key_binding
             .person_control_state
             .active_host
@@ -2712,7 +2877,7 @@ mod tests {
                 .is_err()
         );
 
-        let mut stale_epoch = original.clone();
+        let mut stale_epoch = payload(1, None);
         stale_epoch.person_control_state.epoch = 2;
         stale_epoch.person_control_state.previous_state_digest =
             Some(format!("blake2b:{}", "88".repeat(32)));
@@ -2720,7 +2885,7 @@ mod tests {
         assert!(stale_epoch.validate().is_ok());
         assert!(stale_epoch.validate_against_binding(&binding).is_err());
 
-        let mut stale_recovery = original.clone();
+        let mut stale_recovery = payload(1, None);
         let new_recovery_seed = [0x74; 32];
         stale_recovery.recovery_authority_seed =
             RecoveryAuthoritySeed::from_seed_bytes(new_recovery_seed);
@@ -2765,10 +2930,10 @@ mod tests {
         );
         let binding = collection_binding_for(&catalog);
         binding.validate().unwrap();
-        let payload = payload(1, None);
-        payload.validate_against_binding(&binding).unwrap();
+        let base_payload = payload(1, None);
+        base_payload.validate_against_binding(&binding).unwrap();
         let snapshot = catalog
-            .seal_identity_payload_v2_with_binding(material, &binding, &payload)
+            .seal_identity_payload_v2_with_binding(material, &binding, &base_payload)
             .unwrap();
         assert_eq!(snapshot.profile, PERSON_BACKUP_OBJECT_PROFILE);
         assert_eq!(snapshot.catalog_revision, 2);
@@ -2779,13 +2944,13 @@ mod tests {
         let opened = snapshot
             .open_v2_with_binding(material, &catalog_with_snapshot, &binding)
             .unwrap();
-        assert_eq!(opened, payload);
+        assert_eq!(opened, base_payload);
         assert_eq!(
             opened.recovery_authority_seed.recovery_authority_did_key(),
             opened.person_control_state.recovery_authority
         );
 
-        let mut stale_authority = payload.clone();
+        let mut stale_authority = payload(1, None);
         stale_authority
             .person_control_state
             .active_host
@@ -2802,7 +2967,11 @@ mod tests {
         let wrong_binding_owner = resign_binding(wrong_binding_owner);
         assert!(
             catalog
-                .seal_identity_payload_v2_with_binding(material, &wrong_binding_owner, &payload)
+                .seal_identity_payload_v2_with_binding(
+                    material,
+                    &wrong_binding_owner,
+                    &base_payload,
+                )
                 .is_err()
         );
 
@@ -2811,7 +2980,11 @@ mod tests {
         let wrong_initial_catalog = resign_binding(wrong_initial_catalog);
         assert!(
             catalog
-                .seal_identity_payload_v2_with_binding(material, &wrong_initial_catalog, &payload)
+                .seal_identity_payload_v2_with_binding(
+                    material,
+                    &wrong_initial_catalog,
+                    &base_payload,
+                )
                 .is_err()
         );
 
@@ -2912,7 +3085,7 @@ mod tests {
         let signature =
             sign_with_seed_bytes(&[0x71; 32], &wrong_owner.owner_signing_input().unwrap());
         wrong_owner.seal(&did(&[0x71; 32]), &signature).unwrap();
-        assert!(IdentitySnapshot::seal_v2(&wrong_owner, material, &payload).is_err());
+        assert!(IdentitySnapshot::seal_v2(&wrong_owner, material, &base_payload).is_err());
     }
 
     fn sign_with_seed_bytes(seed: &[u8; 32], message: &[u8]) -> Vec<u8> {

@@ -3534,6 +3534,8 @@ impl ProfileAdminOnly {
     /// The caller must pass a `PersonRecoveryRole::Current { index }` that it has verified against
     /// the current signed PCS. Initial and target-proof roles are rejected. No HostSeed, Person
     /// authority A, address, K_unlock, wrapping or mail material is reachable through this method.
+    /// The returned seed is move-only: it cannot be cloned, raw-accessed or serialized on its
+    /// own; move it into an identity payload or a recovery import seed.
     pub async fn export_backup_entries(
         &self,
         current_recovery: PersonRecoveryRole,
@@ -3570,6 +3572,9 @@ impl fmt::Debug for ProfileAdminOnly {
 }
 
 /// One entry of the ordinary identity-backup KeyVault allowlist.
+///
+/// Its seed is move-only (no `Clone` and no standalone serialization). It can be moved into the
+/// private-seed serialization of an identity payload or into a recovery import seed.
 pub struct ProfileBackupKeyEntry {
     /// Fixed `person-recovery/<pid32>/r<n>` KeyID.
     pub key_id: ProfileKeyId,
@@ -3619,8 +3624,9 @@ impl fmt::Display for RestoreJobId {
 /// Consuming one-import wrapper for the old recovery seed extracted from an identity backup.
 ///
 /// It is not `Clone` and exposes no seed bytes. Moving it into [`RecoveryImportContext`] consumes
-/// it; re-import requires a fresh backup-payload seed. The App must never clone the source
-/// `RecoveryAuthoritySeed` before this one-way conversion.
+/// it; re-import requires a fresh backup-payload seed. `RecoveryAuthoritySeed` is itself
+/// non-`Clone`, has no raw-byte accessor and no standalone serialization; the App must move the
+/// sole seed value from the verified identity payload or Profile admin export into this wrapper.
 ///
 /// ```compile_fail
 /// use did_sdk::profile_keyvault::{
