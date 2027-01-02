@@ -24,6 +24,7 @@ pub mod passphrase;
 pub mod person;
 pub mod person_control;
 pub mod profile;
+pub mod profile_keyvault;
 pub mod provider;
 pub mod recovery_factor;
 pub mod sd;

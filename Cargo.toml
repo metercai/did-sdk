@@ -29,6 +29,8 @@ test-host-provider = []
 # Compile the public chain-owner fixture root into the compiled Host trust-roots bootstrap bundle.
 # Production builds must not enable this feature; production roots are release-injected separately.
 development-chain-owner-roots = []
+# Compile the in-memory ProfileKeyVault test platform. Never enable in production.
+test-profile-keyvault = []
 
 [workspace.dependencies]
 async-trait = "0.1.91"
