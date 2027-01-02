@@ -11,11 +11,12 @@
 #![allow(missing_docs)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::Sha256;
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -26,14 +27,18 @@ use crate::keyvault_core::crypto::blake2::blake2b256;
 use crate::keyvault_core::crypto::decode_did_key_pubkey;
 use crate::keyvault_core::crypto::ed25519;
 use crate::keyvault_core::sd::{base64url_encode, canonical_base64url_decode, canonical_json};
+use crate::person_control::PersonControlState;
 use crate::recovery_factor::{CATALOG_SALT_BYTES, CollectionKeyMaterial};
 
 /// Catalog profile.
 pub const PERSON_BACKUP_CATALOG_PROFILE: &str = "aimail.person-backup.catalog";
 /// Shared object envelope profile.
 pub const PERSON_BACKUP_OBJECT_PROFILE: &str = "aimail.person-backup.object";
-/// Identity snapshot plaintext payload profile.
+/// Legacy identity snapshot plaintext payload profile.
 pub const PERSON_BACKUP_IDENTITY_SNAPSHOT_PROFILE: &str = "aimail.person-backup.identity-snapshot";
+/// Identity backup plaintext payload v2 profile (`08` §6.1).
+pub const PERSON_BACKUP_IDENTITY_PAYLOAD_V2_PROFILE: &str =
+    "aimail.person-backup.identity-payload/v2";
 /// Private data block plaintext payload profile.
 pub const PERSON_BACKUP_PRIVATE_BLOCK_PROFILE: &str = "aimail.person-backup.private-block";
 
@@ -212,6 +217,34 @@ fn validate_backup_set_id(value: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_canonical_backup_set_id(value: &str) -> Result<(), String> {
+    if value.len() != 43 {
+        return Err(
+            "backup_set_id must be the 43-character unpadded base64url collection handle".into(),
+        );
+    }
+    let bytes = canonical_base64url_decode(value)
+        .map_err(|_| "backup_set_id must be canonical unpadded base64url".to_string())?;
+    if bytes.len() != 32 {
+        return Err("backup_set_id must decode to exactly 32 bytes".into());
+    }
+    Ok(())
+}
+
+fn validate_exact_person_id(value: &str) -> Result<(), String> {
+    let Some(hex_part) = value.strip_prefix("person:") else {
+        return Err("person_id must be person:<32 lowercase hex>".into());
+    };
+    if hex_part.len() != 32
+        || !hex_part
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err("person_id must be person:<32 lowercase hex>".into());
+    }
+    Ok(())
+}
+
 fn validate_did_key(field: &str, value: &str) -> Result<(), String> {
     decode_did_key_pubkey(value)
         .map_err(|error| format!("{field} must be an Ed25519 did:key: {error}"))?;
@@ -256,6 +289,11 @@ fn validate_positive_date(value: &str) -> Result<(), String> {
     crate::vc::parse_rfc3339_nanos(&format!("{value}T00:00:00Z"))
         .map_err(|error| format!("invalid date: {error}"))?;
     Ok(())
+}
+
+/// Canonical catalog object reference: `catalog/{backup_set_id}/{catalog_revision}`.
+pub fn catalog_object_ref(backup_set_id: &str, catalog_revision: u64) -> String {
+    format!("catalog/{backup_set_id}/{catalog_revision}")
 }
 
 /// Canonical identity snapshot object reference.
@@ -953,6 +991,16 @@ impl BackupCatalog {
         )
     }
 
+    /// Seals a v2 identity payload at `catalog_revision + 1` using the bound collection's
+    /// writer authority and the existing identity envelope/AAD schedule.
+    pub fn seal_identity_payload_v2(
+        &self,
+        material: &CollectionKeyMaterial,
+        payload: &IdentityPayloadV2,
+    ) -> Result<IdentitySnapshot, BackupV2Error> {
+        IdentitySnapshot::seal_v2(self, material, payload)
+    }
+
     /// Seals a new private data block at `catalog_revision + 1` for this catalog.
     pub fn seal_private_block(
         &self,
@@ -1021,6 +1069,187 @@ impl IdentitySnapshotPayload {
         self.snapshot
             .validate()
             .map_err(|error| BackupV2Error::InvalidPayload(error.to_string()))?;
+        Ok(())
+    }
+}
+
+fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// 32-byte Ed25519 seed of the current Person recovery authority carried by identity payload v2.
+///
+/// The seed is held in zeroizing memory and rendered as a canonical unpadded base64url string
+/// only when the allowlisted identity payload itself is serialized. `Debug` is redacted and the
+/// bytes are never exposed directly; restoration obtains a zeroizing copy explicitly with
+/// [`RecoveryAuthoritySeed::copy_for_recovery`].
+pub struct RecoveryAuthoritySeed(Zeroizing<[u8; 32]>);
+
+impl RecoveryAuthoritySeed {
+    /// Wraps the current recovery authority's 32-byte Ed25519 seed.
+    #[must_use]
+    pub fn from_seed_bytes(seed: [u8; 32]) -> Self {
+        Self(Zeroizing::new(seed))
+    }
+
+    /// Copies the seed for an explicit foreground recovery/import context.
+    #[must_use]
+    pub fn copy_for_recovery(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(*self.0)
+    }
+
+    /// Public Ed25519 `did:key` derived from this seed.
+    #[must_use]
+    pub fn recovery_authority_did_key(&self) -> String {
+        crate::crypto::encode_did_key(&crate::crypto::ed25519::public_key_from_seed(&self.0))
+    }
+}
+
+impl Clone for RecoveryAuthoritySeed {
+    fn clone(&self) -> Self {
+        Self(self.copy_for_recovery())
+    }
+}
+
+impl PartialEq for RecoveryAuthoritySeed {
+    fn eq(&self, other: &Self) -> bool {
+        self.0[..] == other.0[..]
+    }
+}
+
+impl Eq for RecoveryAuthoritySeed {}
+
+impl fmt::Debug for RecoveryAuthoritySeed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("RecoveryAuthoritySeed(<redacted>)")
+    }
+}
+
+impl Serialize for RecoveryAuthoritySeed {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&base64url_encode(&self.0[..]))
+    }
+}
+
+impl<'de> Deserialize<'de> for RecoveryAuthoritySeed {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        let bytes = canonical_base64url_decode(&value).map_err(serde::de::Error::custom)?;
+        if bytes.len() != 32 {
+            return Err(serde::de::Error::custom(
+                "recovery_authority_seed must decode to exactly 32 bytes",
+            ));
+        }
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&bytes);
+        Ok(Self(Zeroizing::new(seed)))
+    }
+}
+
+/// Exact allowlisted plaintext payload of a v2 identity snapshot (`08` §6.1).
+///
+/// The closed object contains only the public PersonControlState, the envelope/binding fields
+/// and the current recovery authority's seed. It never carries HostSeed, HostKey material,
+/// HostState, Person authority A material, K_unlock, addresses, Provider/Service credentials or
+/// mail/Profile data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityPayloadV2 {
+    /// Always [`PERSON_BACKUP_IDENTITY_PAYLOAD_V2_PROFILE`].
+    pub profile: String,
+    /// Collection handle.
+    pub backup_set_id: String,
+    /// Person identifier.
+    pub person_id: PersonId,
+    /// Bound Host identifier.
+    pub host_id: String,
+    /// Positive identity version.
+    pub identity_version: u64,
+    /// Prior latest version; omitted for version 1 and present for later versions.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parent_version: Option<u64>,
+    /// Snapshot creation time (RFC3339).
+    pub created_at: String,
+    /// Complete public PersonControlState at export time.
+    pub person_control_state: PersonControlState,
+    /// Current recovery authority Ed25519 seed.
+    pub recovery_authority_seed: RecoveryAuthoritySeed,
+}
+
+impl IdentityPayloadV2 {
+    /// Validate the exact profile, allowlisted field relationships, PCS consistency and
+    /// seed-to-recovery-authority derivation.
+    pub fn validate(&self) -> Result<(), BackupV2Error> {
+        if self.profile != PERSON_BACKUP_IDENTITY_PAYLOAD_V2_PROFILE {
+            return Err(BackupV2Error::InvalidPayload(format!(
+                "unsupported identity payload profile: {}",
+                self.profile
+            )));
+        }
+        validate_canonical_backup_set_id(&self.backup_set_id)
+            .map_err(BackupV2Error::InvalidPayload)?;
+        validate_exact_person_id(self.person_id.as_str()).map_err(BackupV2Error::InvalidPayload)?;
+        validate_did_key("host_id", &self.host_id).map_err(BackupV2Error::InvalidPayload)?;
+        if self.identity_version == 0 {
+            return Err(BackupV2Error::InvalidPayload(
+                "identity_version must be greater than zero".into(),
+            ));
+        }
+        match self.parent_version {
+            None if self.identity_version == 1 => {}
+            None => {
+                return Err(BackupV2Error::InvalidPayload(
+                    "parent_version is required for identity versions above 1".into(),
+                ));
+            }
+            Some(_) if self.identity_version == 1 => {
+                return Err(BackupV2Error::InvalidPayload(
+                    "parent_version must be omitted for identity version 1".into(),
+                ));
+            }
+            Some(parent) if parent >= self.identity_version => {
+                return Err(BackupV2Error::InvalidPayload(
+                    "parent_version must be lower than identity_version".into(),
+                ));
+            }
+            Some(_) => {}
+        }
+        validate_created_at("created_at", &self.created_at)
+            .map_err(BackupV2Error::InvalidPayload)?;
+        self.person_control_state
+            .validate()
+            .map_err(|error| BackupV2Error::InvalidPayload(error.to_string()))?;
+        if self.person_control_state.person_id != self.person_id.as_str() {
+            return Err(BackupV2Error::InvalidPayload(
+                "person_control_state.person_id does not equal payload person_id".into(),
+            ));
+        }
+        if self.person_control_state.active_host.host_id != self.host_id {
+            return Err(BackupV2Error::InvalidPayload(
+                "person_control_state.active_host.host_id does not equal payload host_id".into(),
+            ));
+        }
+        if self.recovery_authority_seed.recovery_authority_did_key()
+            != self.person_control_state.recovery_authority
+        {
+            return Err(BackupV2Error::InvalidPayload(
+                "recovery_authority_seed does not derive the PCS recovery_authority".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -1234,6 +1463,162 @@ impl IdentitySnapshot {
         {
             return Err(BackupV2Error::InvalidPayload(
                 "identity snapshot payload does not match its envelope".into(),
+            ));
+        }
+        Ok(payload)
+    }
+
+    /// Seals an allowlisted v2 identity payload using the existing identity envelope, object
+    /// key derivation and AAD schedule.
+    ///
+    /// This is the bound-collection path: the current catalog must be owner-signed by the
+    /// collection writer authority derived from `material` and must carry that writer as its
+    /// `owner_authority`. The payload must belong to the catalog's collection/Person and its PCS
+    /// recovery authority must equal the catalog's bound recovery authority.
+    pub fn seal_v2(
+        catalog: &BackupCatalog,
+        material: &CollectionKeyMaterial,
+        payload: &IdentityPayloadV2,
+    ) -> Result<Self, BackupV2Error> {
+        catalog.validate_structure()?;
+        catalog.verify_owner_signature()?;
+        catalog.verify_material_identity(material)?;
+        if catalog.owner_authority != material.writer_authority() {
+            return Err(BackupV2Error::MaterialMismatch(
+                "catalog owner_authority is not the collection writer authority".into(),
+            ));
+        }
+        payload.validate()?;
+        if payload.backup_set_id != catalog.backup_set_id || payload.person_id != catalog.person_id
+        {
+            return Err(BackupV2Error::InvalidPayload(
+                "identity payload v2 backup_set_id/person_id does not match the catalog".into(),
+            ));
+        }
+        if payload.person_control_state.recovery_authority != catalog.recovery_authority {
+            return Err(BackupV2Error::InvalidPayload(
+                "identity payload v2 PCS recovery_authority does not match catalog recovery_authority"
+                    .into(),
+            ));
+        }
+        let catalog_revision = catalog.next_catalog_revision()?;
+        let plaintext = canonical_json(
+            &serde_json::to_value(payload)
+                .map_err(|error| BackupV2Error::Serialization(error.to_string()))?,
+        )
+        .into_bytes();
+        let digest = content_digest(&plaintext);
+        let size = plaintext.len() as u64;
+        let mut nonce_bytes = [0u8; BACKUP_V2_NONCE_LEN];
+        getrandom::fill(&mut nonce_bytes)
+            .map_err(|error| BackupV2Error::Crypto(format!("v2 object nonce: {error}")))?;
+        let nonce = base64url_encode(&nonce_bytes);
+        let context = object_context_bytes(
+            "identity_snapshot",
+            &catalog.backup_set_id,
+            &catalog.person_id,
+            Some(&payload.host_id),
+            Some(payload.identity_version),
+            payload.parent_version,
+            None,
+            None,
+            None,
+            catalog_revision,
+            &digest,
+            &nonce,
+            size,
+        );
+        let aad = object_aad(&context);
+        let key = derive_object_key(material.root_key(), &context)?;
+        let ciphertext = encrypt_aead(&key, &nonce_bytes, &plaintext, &aad)?;
+        let snapshot = Self {
+            profile: PERSON_BACKUP_OBJECT_PROFILE.into(),
+            backup_set_id: catalog.backup_set_id.clone(),
+            person_id: catalog.person_id.clone(),
+            host_id: payload.host_id.clone(),
+            identity_version: payload.identity_version,
+            parent_version: payload.parent_version,
+            catalog_revision,
+            created_at: payload.created_at.clone(),
+            digest,
+            size,
+            nonce,
+            ciphertext: base64url_encode(&ciphertext),
+        };
+        snapshot.validate_structure()?;
+        Ok(snapshot)
+    }
+
+    /// Opens and authenticates a v2 identity snapshot against a bound collection's signed
+    /// catalog and collection material.
+    ///
+    /// The current catalog must be owner-signed by the collection writer authority, and the
+    /// decrypted plaintext MUST be exactly [`IdentityPayloadV2`]. A legacy
+    /// `aimail.person-backup.identity-snapshot` payload is rejected by this new path.
+    pub fn open_v2(
+        &self,
+        material: &CollectionKeyMaterial,
+        catalog: &BackupCatalog,
+    ) -> Result<IdentityPayloadV2, BackupV2Error> {
+        self.validate_structure()?;
+        catalog.validate_structure()?;
+        catalog.verify_owner_signature()?;
+        catalog.verify_material_identity(material)?;
+        if catalog.owner_authority != material.writer_authority() {
+            return Err(BackupV2Error::MaterialMismatch(
+                "catalog owner_authority is not the collection writer authority".into(),
+            ));
+        }
+        if catalog.backup_set_id != self.backup_set_id || catalog.person_id != self.person_id {
+            return Err(BackupV2Error::CatalogLookup(
+                "snapshot backup_set_id/person_id does not match catalog".into(),
+            ));
+        }
+        let entry = catalog
+            .identity_ref(&self.host_id, self.identity_version)
+            .ok_or_else(|| {
+                BackupV2Error::CatalogLookup(
+                    "no catalog identity reference for this host/version".into(),
+                )
+            })?;
+        if entry.digest != self.digest
+            || entry.size != self.size
+            || entry.created_at != self.created_at
+            || entry.parent_version != self.parent_version
+            || entry.catalog_revision != self.catalog_revision
+            || entry.snapshot_ref != self.object_ref()
+        {
+            return Err(BackupV2Error::CatalogLookup(
+                "identity snapshot does not match its catalog reference".into(),
+            ));
+        }
+        let context = self.aad_context()?;
+        let aad = object_aad(&context);
+        let key = derive_object_key(material.root_key(), &context)?;
+        let nonce = decode_nonce(&self.nonce, invalid_snapshot)?;
+        let ciphertext = decode_ciphertext(&self.ciphertext, invalid_snapshot)?;
+        let plaintext = decrypt_aead(&key, &nonce, &ciphertext, &aad)?;
+        if content_digest(&plaintext) != self.digest || plaintext.len() as u64 != self.size {
+            return Err(BackupV2Error::DigestMismatch);
+        }
+        let payload: IdentityPayloadV2 = serde_json::from_slice(&plaintext)
+            .map_err(|error| BackupV2Error::InvalidPayload(error.to_string()))?;
+        payload.validate()?;
+        if payload.backup_set_id != self.backup_set_id
+            || payload.person_id != self.person_id
+            || payload.host_id != self.host_id
+            || payload.identity_version != self.identity_version
+            || payload.parent_version != self.parent_version
+            || payload.created_at != self.created_at
+        {
+            return Err(BackupV2Error::InvalidPayload(
+                "identity payload v2 does not match its envelope".into(),
+            ));
+        }
+        if payload.person_control_state.recovery_authority != catalog.recovery_authority {
+            return Err(BackupV2Error::InvalidPayload(
+                "identity payload v2 PCS recovery_authority does not match catalog recovery_authority"
+                    .into(),
             ));
         }
         Ok(payload)
@@ -1591,5 +1976,360 @@ impl BackupCatalogRevisionGuard {
         self.seen_revision = catalog.catalog_revision;
         self.seen_digest = Some(digest);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+    use std::sync::OnceLock;
+
+    use crate::backup::PERSON_BACKUP_STORE_SNAPSHOT_PROFILE;
+    use crate::host::host_id_from_key_seed;
+    use crate::person_control::PersonActiveHost;
+    use crate::recovery_factor::KUnlock;
+    use crate::{CanonicalNickname, NewProfilePassphrase, PassphraseContext};
+    use serde_json::{Value, json};
+
+    const NICKNAME: &str = "Alice";
+    const PASSPHRASE: &str = "wN4@qT8#xR2!vK7$";
+    const CATALOG_SALT: [u8; 16] = [0x5A; 16];
+    const CREATED_AT: &str = "2027-01-02T00:00:00Z";
+    const PERSON_ID: &str = "person:0123456789abcdef0123456789abcdef";
+    const A_SEED: [u8; 32] = [0x41; 32];
+    const R_SEED: [u8; 32] = [0x42; 32];
+    const HOST_SEED: [u8; 32] = [0x43; 32];
+
+    fn did(seed: &[u8; 32]) -> String {
+        host_id_from_key_seed(seed)
+    }
+
+    fn person_id() -> PersonId {
+        PersonId::parse(PERSON_ID).unwrap()
+    }
+
+    fn material() -> &'static CollectionKeyMaterial {
+        static MATERIAL: OnceLock<CollectionKeyMaterial> = OnceLock::new();
+        MATERIAL.get_or_init(|| {
+            let nickname = CanonicalNickname::parse(NICKNAME).unwrap();
+            let context = PassphraseContext::new(nickname.clone());
+            let passphrase = NewProfilePassphrase::new(PASSPHRASE, &context).unwrap();
+            let unlock = KUnlock::from_device_store_bytes([0x42; 32]);
+            CollectionKeyMaterial::derive(&nickname, &passphrase, &unlock, &CATALOG_SALT).unwrap()
+        })
+    }
+
+    fn person_control_state() -> PersonControlState {
+        let mut state = PersonControlState {
+            person_id: PERSON_ID.to_string(),
+            canonical_nickname: CanonicalNickname::parse(NICKNAME)
+                .unwrap()
+                .as_str()
+                .to_string(),
+            epoch: 1,
+            active_host: PersonActiveHost {
+                host_id: did(&HOST_SEED),
+                host_key_binding_hash: format!("blake2b:{}", "11".repeat(32)),
+                hia_id: format!("0x{}", "22".repeat(32)),
+                person_authority: did(&A_SEED),
+            },
+            recovery_authority: did(&R_SEED),
+            active_backup_set_id: None,
+            backup_head: None,
+            previous_state_digest: None,
+            state_digest: String::new(),
+        };
+        state.state_digest = state.compute_state_digest().unwrap();
+        state.validate().unwrap();
+        state
+    }
+
+    fn payload(identity_version: u64, parent_version: Option<u64>) -> IdentityPayloadV2 {
+        IdentityPayloadV2 {
+            profile: PERSON_BACKUP_IDENTITY_PAYLOAD_V2_PROFILE.to_string(),
+            backup_set_id: material().backup_set_id().to_string(),
+            person_id: person_id(),
+            host_id: did(&HOST_SEED),
+            identity_version,
+            parent_version,
+            created_at: CREATED_AT.to_string(),
+            person_control_state: person_control_state(),
+            recovery_authority_seed: RecoveryAuthoritySeed::from_seed_bytes(R_SEED),
+        }
+    }
+
+    fn bound_catalog() -> BackupCatalog {
+        let material = material();
+        let mut catalog = BackupCatalog::build(
+            material,
+            CATALOG_SALT,
+            person_id(),
+            material.writer_authority(),
+            did(&R_SEED),
+            CREATED_AT,
+        )
+        .unwrap();
+        sign_catalog_with_writer(&mut catalog);
+        catalog
+    }
+
+    fn sign_catalog_with_writer(catalog: &mut BackupCatalog) {
+        let material = material();
+        let input = catalog.owner_signing_input().unwrap();
+        let signature = material.sign_writer_request(&input);
+        catalog
+            .seal(&material.writer_authority(), &signature)
+            .unwrap();
+    }
+
+    fn legacy_snapshot() -> BackupStoreSnapshot {
+        BackupStoreSnapshot {
+            profile: PERSON_BACKUP_STORE_SNAPSHOT_PROFILE.to_string(),
+            keyvault: Vec::new(),
+            credentials: Vec::new(),
+            documents: Vec::new(),
+            did_documents: Vec::new(),
+            local_dids: Vec::new(),
+            did_records: Vec::new(),
+            active_identity: None,
+        }
+    }
+
+    fn collect_keys(value: &Value, keys: &mut BTreeSet<String>) {
+        if let Some(object) = value.as_object() {
+            for (key, child) in object {
+                keys.insert(key.clone());
+                collect_keys(child, keys);
+            }
+        } else if let Some(items) = value.as_array() {
+            for child in items {
+                collect_keys(child, keys);
+            }
+        }
+    }
+
+    #[test]
+    fn identity_payload_v2_is_exact_allowlisted_and_seed_is_redacted() {
+        let payload_v2 = payload(1, None);
+        payload_v2.validate().unwrap();
+        assert!(payload_v2.person_control_state.validate().is_ok());
+        assert_eq!(
+            payload_v2
+                .recovery_authority_seed
+                .recovery_authority_did_key(),
+            did(&R_SEED)
+        );
+        assert_eq!(
+            &payload_v2.recovery_authority_seed.copy_for_recovery()[..],
+            &R_SEED[..]
+        );
+
+        let value = serde_json::to_value(&payload_v2).unwrap();
+        let keys: BTreeSet<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            BTreeSet::from([
+                "backup_set_id",
+                "created_at",
+                "host_id",
+                "identity_version",
+                "person_control_state",
+                "person_id",
+                "profile",
+                "recovery_authority_seed",
+            ])
+        );
+        assert!(value.get("parent_version").is_none());
+        let seed_string = value["recovery_authority_seed"].as_str().unwrap();
+        assert_eq!(seed_string, base64url_encode(&R_SEED));
+        assert_eq!(seed_string.len(), 43);
+        assert!(!seed_string.contains('='));
+
+        let mut all_keys = BTreeSet::new();
+        collect_keys(&value, &mut all_keys);
+        for forbidden in [
+            "host_seed",
+            "host_state",
+            "host_key_seed",
+            "host_key_private_key",
+            "host_key_binding",
+            "address_keys",
+            "address_key_agreement",
+            "person_authority_seed",
+            "person_authority_private_key",
+            "a_seed",
+            "k_unlock",
+            "passphrase",
+            "collection_passphrase",
+            "writer_seed",
+            "access_seed",
+            "credentials",
+            "keyvault",
+            "documents",
+            "local_dids",
+            "did_records",
+            "active_identity",
+            "provider_credentials",
+            "service_relationships",
+            "mail",
+            "calendar",
+            "snapshot",
+        ] {
+            assert!(
+                !all_keys.contains(forbidden),
+                "identity payload v2 leaked forbidden key {forbidden}"
+            );
+        }
+        assert!(
+            !all_keys.contains("host_key_binding") && all_keys.contains("host_key_binding_hash")
+        );
+
+        let debug = format!("{payload_v2:?}");
+        assert!(debug.contains("RecoveryAuthoritySeed(<redacted>)"));
+        assert!(!debug.contains(&base64url_encode(&R_SEED)));
+        assert!(!debug.contains(&hex::encode(R_SEED)));
+        assert_eq!(
+            format!("{:?}", payload_v2.recovery_authority_seed),
+            "RecoveryAuthoritySeed(<redacted>)"
+        );
+
+        // v2 payloads carry parent_version only for versions above 1, and never as null.
+        let version_two = payload(2, Some(1));
+        version_two.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&version_two).unwrap()["parent_version"],
+            json!(1)
+        );
+        assert!(payload(1, Some(1)).validate().is_err());
+        assert!(payload(2, None).validate().is_err());
+        assert!(payload(2, Some(2)).validate().is_err());
+
+        let mut padded = value.clone();
+        let padded_seed = format!("{}=", base64url_encode(&R_SEED));
+        padded["recovery_authority_seed"] = Value::String(padded_seed);
+        assert!(serde_json::from_value::<IdentityPayloadV2>(padded).is_err());
+        let mut unknown = value.clone();
+        unknown["host_seed"] = json!("00");
+        assert!(serde_json::from_value::<IdentityPayloadV2>(unknown).is_err());
+        let mut null_parent = value;
+        null_parent["parent_version"] = Value::Null;
+        assert!(serde_json::from_value::<IdentityPayloadV2>(null_parent).is_err());
+    }
+
+    #[test]
+    fn identity_payload_v2_rejects_seed_and_pcs_mismatches() {
+        let mut wrong_seed = payload(1, None);
+        wrong_seed.recovery_authority_seed = RecoveryAuthoritySeed::from_seed_bytes([0x44; 32]);
+        assert!(wrong_seed.validate().is_err());
+
+        let mut wrong_pcs_recovery = payload(1, None);
+        wrong_pcs_recovery.person_control_state.recovery_authority = did(&[0x45; 32]);
+        wrong_pcs_recovery.person_control_state.state_digest = wrong_pcs_recovery
+            .person_control_state
+            .compute_state_digest()
+            .unwrap();
+        wrong_pcs_recovery.person_control_state.validate().unwrap();
+        assert!(wrong_pcs_recovery.validate().is_err());
+
+        let mut wrong_host = payload(1, None);
+        wrong_host.host_id = did(&[0x46; 32]);
+        assert!(wrong_host.validate().is_err());
+
+        let mut wrong_person = payload(1, None);
+        wrong_person.person_id =
+            PersonId::parse("person:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        assert!(wrong_person.validate().is_err());
+
+        let mut wrong_profile = payload(1, None);
+        wrong_profile.profile = PERSON_BACKUP_IDENTITY_SNAPSHOT_PROFILE.to_string();
+        assert!(wrong_profile.validate().is_err());
+
+        let mut wrong_handle = payload(1, None);
+        wrong_handle.backup_set_id = "A".repeat(44);
+        assert!(wrong_handle.validate().is_err());
+    }
+
+    #[test]
+    fn identity_payload_v2_seal_open_roundtrip_and_legacy_refusal() {
+        let material = material();
+        let catalog = bound_catalog();
+        assert_eq!(
+            catalog.owner_authority,
+            material.writer_authority(),
+            "bound catalog owner must be the collection writer authority"
+        );
+        let payload = payload(1, None);
+        let snapshot = IdentitySnapshot::seal_v2(&catalog, material, &payload).unwrap();
+        assert_eq!(snapshot.profile, PERSON_BACKUP_OBJECT_PROFILE);
+        assert_eq!(snapshot.catalog_revision, 2);
+        assert_eq!(snapshot.parent_version, None);
+
+        let mut catalog_with_snapshot = catalog.append_identity_snapshot(&snapshot).unwrap();
+        sign_catalog_with_writer(&mut catalog_with_snapshot);
+        let opened = snapshot.open_v2(material, &catalog_with_snapshot).unwrap();
+        assert_eq!(opened, payload);
+        assert_eq!(
+            opened.recovery_authority_seed.recovery_authority_did_key(),
+            opened.person_control_state.recovery_authority
+        );
+
+        // The legacy reader must not accept a v2 payload either.
+        assert!(snapshot.open(material, &catalog_with_snapshot).is_err());
+
+        // A legacy-profile snapshot cannot be opened through the new v2 path.
+        let legacy_catalog = bound_catalog();
+        let legacy = IdentitySnapshot::seal(
+            &legacy_catalog,
+            material,
+            did(&HOST_SEED),
+            1,
+            None,
+            CREATED_AT,
+            legacy_snapshot(),
+        )
+        .unwrap();
+        let mut legacy_catalog = legacy_catalog.append_identity_snapshot(&legacy).unwrap();
+        sign_catalog_with_writer(&mut legacy_catalog);
+        assert!(matches!(
+            legacy.open_v2(material, &legacy_catalog),
+            Err(BackupV2Error::InvalidPayload(_))
+        ));
+
+        // A recovery-authority signature over a writer-owned catalog is not accepted by the
+        // new writer-only path.
+        let mut recovery_catalog = catalog_with_snapshot.clone();
+        let recovery_input = recovery_catalog.owner_signing_input().unwrap();
+        let recovery_signature = sign_with_seed_bytes(&[0x42; 32], &recovery_input);
+        recovery_catalog
+            .seal(&did(&R_SEED), &recovery_signature)
+            .unwrap();
+        assert!(snapshot.open_v2(material, &recovery_catalog).is_err());
+
+        // A valid owner signature by a non-writer authority is not accepted by the new
+        // writer-only path.
+        let mut wrong_owner = BackupCatalog::build(
+            material,
+            CATALOG_SALT,
+            person_id(),
+            did(&[0x71; 32]),
+            did(&R_SEED),
+            CREATED_AT,
+        )
+        .unwrap();
+        let signature =
+            sign_with_seed_bytes(&[0x71; 32], &wrong_owner.owner_signing_input().unwrap());
+        wrong_owner.seal(&did(&[0x71; 32]), &signature).unwrap();
+        assert!(IdentitySnapshot::seal_v2(&wrong_owner, material, &payload).is_err());
+    }
+
+    fn sign_with_seed_bytes(seed: &[u8; 32], message: &[u8]) -> Vec<u8> {
+        crate::crypto::ed25519::sign_with_seed(seed, message)
     }
 }
